@@ -250,12 +250,30 @@ FIGHT_VIDEO: dict[str, tuple[str, int | None, int | None]] = {
     "Zhang Weili vs. Joanna Jędrzejczyk I": ("vSMQ-_Nnk-A", None, None),
 }
 
+# display_name (ala 'fight') -> fights.id del combate exacto. Comprobados el
+# 28-nov-2026 contra fights + events: mismas dos esquinas y el evento del subtitle.
+# Hace falta el id porque varias son revanchas: por el par de luchadores, la
+# tarjeta podía llevar a la otra pelea. seed() vuelve a comprobar las esquinas.
+FIGHT_ID: dict[str, int] = {
+    "Forrest Griffin vs. Stephan Bonnar I": 11188,   # TUF 1 Finale
+    "Matt Hughes vs. Frank Trigg II": 11181,         # UFC 52
+    "Mark Coleman vs. Pete Williams": 11474,         # UFC 17
+    "Maurício Rua vs. Dan Henderson I": 9859,        # UFC 139
+    "Diego Sanchez vs. Clay Guida": 10489,           # TUF: US vs. UK Finale
+    "Jon Jones vs. Alexander Gustafsson I": 9214,    # UFC 165
+    "Cub Swanson vs. Doo Ho Choi": 7656,             # UFC 206
+    "Robbie Lawler vs. Rory MacDonald II": 8350,     # UFC 189
+    "Anderson Silva vs. Chael Sonnen I": 10222,      # UFC 117
+    "Israel Adesanya vs. Kelvin Gastelum": 6564,     # UFC 236
+    "Zhang Weili vs. Joanna Jędrzejczyk I": 6102,    # UFC 248
+}
+
 UPSERT = """
     INSERT INTO hall_of_fame
         (wing, display_name, inductee_year, fighter_id, fighter_a_id, fighter_b_id,
          subtitle, photo_url, photo_focus, bio, video_id, video_start, video_end,
-         sort_order)
-    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+         sort_order, fight_id)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
     ON CONFLICT (wing, display_name) DO UPDATE SET
         inductee_year = EXCLUDED.inductee_year,
         fighter_id    = EXCLUDED.fighter_id,
@@ -268,14 +286,15 @@ UPSERT = """
         video_id      = EXCLUDED.video_id,
         video_start   = EXCLUDED.video_start,
         video_end     = EXCLUDED.video_end,
-        sort_order    = EXCLUDED.sort_order
+        sort_order    = EXCLUDED.sort_order,
+        fight_id      = EXCLUDED.fight_id
 """
 
 # Order of the UPSERT parameters, shared by build_rows() and its tests.
 COLUMNS: tuple[str, ...] = (
     "wing", "display_name", "inductee_year", "fighter_id", "fighter_a_id", "fighter_b_id",
     "subtitle", "photo_url", "photo_focus", "bio", "video_id", "video_start", "video_end",
-    "sort_order",
+    "sort_order", "fight_id",
 )
 
 
@@ -364,15 +383,39 @@ def build_rows(index: dict[str, int]) -> tuple[list[dict[str, object]], dict[str
         rows.append(row(wing="fight", display_name=display_name, inductee_year=year,
                         fighter_a_id=a_id, fighter_b_id=b_id, subtitle=subtitle, bio=bio,
                         video_id=video_id, video_start=video_start, video_end=video_end,
-                        sort_order=order))
+                        sort_order=order, fight_id=FIGHT_ID.get(display_name)))
 
     return rows, counts, unmatched
+
+
+def _check_fight_ids(connection, rows: list[dict[str, object]]) -> int:
+    """Null every fight_id whose fight is missing or is not between the row's two corners.
+
+    A wrong link is worse than none: the card would open another fight. Returns how
+    many were dropped (each one logged)."""
+    wanted = [int(r["fight_id"]) for r in rows if r["fight_id"] is not None]
+    if not wanted:
+        return 0
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT id, fighter_red_id, fighter_blue_id FROM fights WHERE id = ANY(%s)", (wanted,))
+        corners = {int(fid): {red, blue} for fid, red, blue in cursor.fetchall()}
+    rejected = 0
+    for row in rows:
+        fight_id = row["fight_id"]
+        if fight_id is None:
+            continue
+        if corners.get(int(fight_id)) != {row["fighter_a_id"], row["fighter_b_id"]}:
+            LOGGER.error("Pelea del Salón con fight_id %s que no es de sus esquinas (o no existe): %s",
+                         fight_id, row["display_name"])
+            row["fight_id"] = None
+            rejected += 1
+    return rejected
 
 
 def seed(connection) -> tuple[dict[str, int], list[str]]:
     index = _build_folded_index(connection)
     rows, link_counts, unmatched = build_rows(index)
-    counts = {"upserted": 0, **link_counts}
+    counts = {"upserted": 0, **link_counts, "fight_id_rejected": _check_fight_ids(connection, rows)}
     with connection.cursor() as cursor:
         for values in rows:
             cursor.execute(UPSERT, tuple(values[column] for column in COLUMNS))

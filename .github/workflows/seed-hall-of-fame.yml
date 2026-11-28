@@ -1,11 +1,12 @@
 name: Seed Hall of Fame
 
-# Aplica las migraciones del Salón (014 y 031, aditivas e idempotentes), seedea el
+# Aplica las migraciones del Salón (014, 031 y 034, aditivas e idempotentes), seedea el
 # Salón de la Fama (src/scrapers/seed_hall_of_fame.py) y mide qué fotos vienen
 # recortadas (src/scrapers/measure_photo_cutout.py).
 #   - 014: ADD COLUMN IF NOT EXISTS bio.
 #   - 031: video_id/video_start/video_end y photo_focus en hall_of_fame, y la tabla
 #     photo_cutout (con su GRANT a mma_app_readonly).
+#   - 034: fight_id en hall_of_fame (el combate exacto de cada pelea del Ala de Combate).
 #   - El seed: upsert idempotente por (wing, display_name) que refresca los enlaces
 #     a fighters y escribe subtitle/photo_url/photo_focus/bio y el vídeo de cada
 #     pelea del Ala de Combate. El seed MANDA: lo editado a mano en esas columnas
@@ -49,6 +50,10 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
       - name: Apply migration 031 (additive, idempotent)
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/031_salon_video_recortes.sql
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      - name: Apply migration 034 (additive, idempotent)
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/034_hall_of_fame_fight_id.sql
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
       - name: Seed Hall of Fame

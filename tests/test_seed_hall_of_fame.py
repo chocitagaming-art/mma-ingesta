@@ -233,3 +233,115 @@ def test_migration_031_is_additive_and_grants_the_web_role():
     added = re.findall(r"ADD CONSTRAINT (\w+)", code)
     assert added and all(f"DROP CONSTRAINT IF EXISTS {name}" in code for name in added)
     assert not re.search(r"\b(DROP TABLE|DROP COLUMN|TRUNCATE|DELETE FROM|UPDATE)\b", code)
+
+
+# ---------------------------------------------------------------- fight_id (034)
+
+MIGRATION_034 = ROOT / "db" / "migrations" / "034_hall_of_fame_fight_id.sql"
+
+# Checked on 28-nov-2026 against fights + events: same pair of corners and the
+# event of the subtitle. Several are rematches, so the pair alone is not enough.
+EXPECTED_FIGHT_IDS = {
+    "Forrest Griffin vs. Stephan Bonnar I": 11188,
+    "Matt Hughes vs. Frank Trigg II": 11181,
+    "Mark Coleman vs. Pete Williams": 11474,
+    "Maurício Rua vs. Dan Henderson I": 9859,
+    "Diego Sanchez vs. Clay Guida": 10489,
+    "Jon Jones vs. Alexander Gustafsson I": 9214,
+    "Cub Swanson vs. Doo Ho Choi": 7656,
+    "Robbie Lawler vs. Rory MacDonald II": 8350,
+    "Anderson Silva vs. Chael Sonnen I": 10222,
+    "Israel Adesanya vs. Kelvin Gastelum": 6564,
+    "Zhang Weili vs. Joanna Jędrzejczyk I": 6102,
+}
+
+
+def test_every_fight_links_to_its_exact_fight(rows):
+    fights = {name: r["fight_id"] for (wing, name), r in rows.items() if wing == "fight"}
+    assert fights == EXPECTED_FIGHT_IDS
+
+
+def test_only_fights_carry_a_fight_id(rows):
+    for (wing, _name), row in rows.items():
+        if wing != "fight":
+            assert row["fight_id"] is None
+
+
+def _seed_with_fights(fakedb, fight_rows):
+    index = _full_index()
+
+    def respond(sql, params):
+        if "FROM fighters" in sql:
+            return [(fid, key) for key, fid in index.items()]
+        if "FROM fights" in sql:
+            return fight_rows(index)
+        return []
+
+    conn = fakedb.Connection(respond)
+    counts, _unmatched = s.seed(conn)
+    upserts = [dict(zip(s.COLUMNS, p)) for cur in conn.cursors for sql, p in cur.executed
+               if "INSERT INTO hall_of_fame" in sql]
+    return counts, {u["display_name"]: u for u in upserts}
+
+
+def _corner_ids(index, display_name):
+    fight = next(f for f in s.FIGHT if f[1] == display_name)
+    return index[fold(fight[2])], index[fold(fight[3])]
+
+
+def test_seed_keeps_a_fight_id_whose_corners_match(fakedb):
+    def fight_rows(index):
+        # Corners may come in either order (red/blue is not A/B).
+        out = []
+        for name, fid in EXPECTED_FIGHT_IDS.items():
+            a, b = _corner_ids(index, name)
+            out.append((fid, b, a))
+        return out
+
+    counts, upserts = _seed_with_fights(fakedb, fight_rows)
+    assert {n: upserts[n]["fight_id"] for n in EXPECTED_FIGHT_IDS} == EXPECTED_FIGHT_IDS
+    assert counts["fight_id_rejected"] == 0
+
+
+def test_seed_drops_a_fight_id_that_points_to_other_fighters(fakedb, caplog):
+    wrong = "Jon Jones vs. Alexander Gustafsson I"
+
+    def fight_rows(index):
+        out = []
+        for name, fid in EXPECTED_FIGHT_IDS.items():
+            a, b = _corner_ids(index, name)
+            out.append((fid, a, 1 if name == wrong else b))
+        return out
+
+    counts, upserts = _seed_with_fights(fakedb, fight_rows)
+    assert upserts[wrong]["fight_id"] is None
+    assert counts["fight_id_rejected"] == 1
+    assert wrong in caplog.text
+
+
+def test_seed_drops_a_fight_id_missing_from_fights(fakedb):
+    missing = "Mark Coleman vs. Pete Williams"
+
+    def fight_rows(index):
+        return [(fid, *_corner_ids(index, name)) for name, fid in EXPECTED_FIGHT_IDS.items() if name != missing]
+
+    counts, upserts = _seed_with_fights(fakedb, fight_rows)
+    assert upserts[missing]["fight_id"] is None
+    assert counts["fight_id_rejected"] == 1
+
+
+def test_migration_034_is_additive_and_atomic():
+    sql = MIGRATION_034.read_text(encoding="utf-8")
+    code = "\n".join(line for line in sql.splitlines() if not line.lstrip().startswith("--"))
+    assert "ADD COLUMN IF NOT EXISTS fight_id INTEGER REFERENCES fights(id) ON DELETE SET NULL" in code
+    assert code.strip().startswith("BEGIN;") and code.strip().endswith("COMMIT;")
+    assert "lock_timeout" in code
+    assert not re.search(r"\b(DROP TABLE|DROP COLUMN|TRUNCATE|DELETE FROM|UPDATE)\b", code)
+
+
+def test_workflow_applies_034_before_the_seed():
+    runs = [step.get("run", "") for step in _seed_workflow_steps()]
+    applies_034 = next(i for i, r in enumerate(runs) if "034_hall_of_fame_fight_id.sql" in r)
+    seeds = next(i for i, r in enumerate(runs) if "src.scrapers.seed_hall_of_fame" in r)
+    assert applies_034 < seeds
+    assert "-v ON_ERROR_STOP=1" in runs[applies_034]
