@@ -73,3 +73,15 @@ def test_clean_summary_no_toca_leer_en_medio_ni_palabras_que_lo_contienen(raw):
 
 def test_clean_summary_que_solo_tiene_leer_queda_vacio():
     assert news._clean_summary("&nbsp;<a href='x'> Leer </a>") is None
+
+
+def test_clean_summary_quita_etiquetas_que_llegan_escapadas():
+    # Real case (news 837, 28-nov): Marca sent the link escaped, so it only
+    # became a tag after unescape and stayed glued to the summary.
+    raw = "tras su traspiés en el UFC Casa Blanca&lt;a href=&quot; &quot;&gt; &lt;/a&gt;"
+    assert news._clean_summary(raw) == "tras su traspiés en el UFC Casa Blanca"
+
+
+def test_clean_summary_quita_leer_dentro_de_un_enlace_escapado():
+    raw = "Holloway avisa&nbsp; &lt;a href=&quot;https://marca.com/x&quot;&gt;Leer&lt;/a&gt;"
+    assert news._clean_summary(raw) == "Holloway avisa"

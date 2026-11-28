@@ -577,6 +577,8 @@ def _clean_summary(value: object) -> str | None:
     text = re.sub(r"<[^>]+>", " ", text)
     # Two passes: Marca sometimes double-escapes ("&amp;nbsp;").
     text = unescape(unescape(text))
+    # Escaped markup ("&lt;a href=...&gt;") only becomes a tag after unescape.
+    text = re.sub(r"<[^>]+>", " ", text)
     text = " ".join(text.split())
     text = TRAILING_READ_MORE_RE.sub("", text).strip()
     return text[:MAX_SUMMARY_LENGTH] or None
