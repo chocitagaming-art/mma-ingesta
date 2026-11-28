@@ -250,3 +250,14 @@ def test_run_limit_and_record_sink(fakedb):
     assert len(seen) == 2
     assert len(sink) == 2
     assert all(r["resolved"] for r in sink)
+
+
+# ---------------------------------------------------------------- User-Agent [i0]
+
+
+def test_wiki_user_agent_is_the_project_bot_identity():
+    # The owner's email must never leave this machine: Wikipedia gets the
+    # project's public bot identity, nothing personal.
+    from src.scrapers.backfill_event_images_wiki import WIKI_HEADERS
+
+    assert WIKI_HEADERS == {"User-Agent": "MMAStatusBot/1.0 (+https://mmastatus.app)"}
