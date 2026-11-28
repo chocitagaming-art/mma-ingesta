@@ -57,7 +57,7 @@ jobs:
         # here, so a pinned version that stopped resolving (new Python, no wheel)
         # would have taken every scraper cron down with CI still green.
         run: |
-          python -m pip install --upgrade pip
+          python -m pip install pip==26.1.2
           pip install -r requirements.txt -r requirements-service.txt -r requirements-scrapers.txt -r requirements-dev.txt
       - name: Lint — bugs reales (BLOQUEANTE)
         # F7: la categoria F de ruff (imports sin usar, nombres indefinidos,
