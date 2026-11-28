@@ -42,7 +42,7 @@ jobs:
       # El seed solo necesita el driver de Postgres y dotenv (config = dataclass +
       # dotenv; matching = stdlib). La medida de fotos añade requests (descarga) y
       # Pillow (canal alfa); Pillow está en requirements-scrapers.txt para el CI.
-      - run: pip install psycopg2-binary python-dotenv requests pillow
+      - run: pip install psycopg2-binary==2.9.12 python-dotenv==1.2.2 requests==2.34.2 pillow==12.2.0
       - name: Apply migration 014 (additive, idempotent)
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/014_hall_of_fame_bio.sql
         env:

@@ -47,10 +47,9 @@ LOGGER = logging.getLogger(__name__)
 
 WIKI_API = "https://en.wikipedia.org/w/api.php"
 WIKI_ARTICLE = "https://en.wikipedia.org/wiki/{title}"
-# Wikipedia asks for a descriptive User-Agent with contact info.
-WIKI_HEADERS = {
-    "User-Agent": "mma-ingesta/1.0 (poster backfill; contact gpicomanville@gmail.com)"
-}
+# Wikipedia asks robots to identify themselves. The project's public bot
+# identity, never a personal address (the repo is public) [i0].
+WIKI_HEADERS = {"User-Agent": "MMAStatusBot/1.0 (+https://mmastatus.app)"}
 
 _UFC_NUM_RE = re.compile(r"\bufc\s*(\d{2,4})\b", re.IGNORECASE)
 _ROMAN = {"ii": 2, "iii": 3, "iv": 4, "v": 5}
