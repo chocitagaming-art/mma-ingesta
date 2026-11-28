@@ -6,7 +6,8 @@ el 5-sep-2026 Shevchenko vació el de peso mosca femenino por lesión (ESPN) y l
 página siguió publicándola como campeona. Nuestra propia tabla `fights` ya sabía la
 verdad —Natalia Silva vs Wang Cong con `is_title_fight = true` en UFC 332—, pero el
 scraper no la mira, así que escribía a la campeona equivocada cada noche. Borrarlo a
-mano no servía: el cron lo rehacía.
+mano no servía: el cron lo rehacía. (Esa corrección ya cumplió y se borró el
+28-nov-2026; hoy no hay ninguna viva.)
 
 LAS TRES REGLAS QUE HACEN QUE ESTO NO SE PUDRA. Una corrección manual es deuda, y la
 deuda que nadie mira se convierte en una mentira nueva:
@@ -61,22 +62,10 @@ class Correccion:
 
 # --------------------------------------------------------------------------- vivas
 
-CORRECCIONES: list[Correccion] = [
-    Correccion(
-        motivo=(
-            "Shevchenko se lesionó y vació el título de peso mosca femenino. ufc.com/rankings "
-            "sigue publicándola como campeona. Nuestra propia tabla fights ya lo refleja: "
-            "el evento 1092 (UFC 332, 3-oct-2026) tiene Natalia Silva vs Wang Cong con "
-            "is_title_fight = true. Se retirará sola en cuanto ufc.com corone a la ganadora."
-        ),
-        fuente="https://www.espn.com/mma/story/_/id/49839558/shevchenko-injured-vacates-silva-wang-vie-belt-ufc-332",
-        desde=date(2026, 9, 5),
-        caduca=date(2026, 11, 1),  # UFC 332 es el 3-oct; un mes de margen para que ufc.com se ponga al día
-        division="womens_flyweight",
-        accion="sin_campeon",
-        solo_si_campeon_es="Valentina Shevchenko",
-    ),
-]
+# Vacía a propósito: la de peso mosca femenino (Shevchenko, sep-2026) caducó el
+# 1-nov-2026 y se borró el 28-nov. La lista no se quita: el mecanismo sigue
+# listo para la próxima vez que ufc.com vaya con retraso.
+CORRECCIONES: list[Correccion] = []
 
 
 # --------------------------------------------------------------------------- lógica
@@ -175,7 +164,7 @@ def _sin_campeon(filas: list[dict], c: Correccion, counts: Counter) -> list[dict
             return filas
 
     # Se quita SOLO la fila de campeón de esa división. La misma persona puede seguir
-    # clasificada en otra (Shevchenko sigue siendo la nº1 libra por libra sin cinturón).
+    # clasificada en otra (p. ej. una excampeona que sigue en el libra por libra).
     quitadas = [
         f for f in filas
         if not (_campo(f, "division") == c.division and _campo(f, "is_champion"))

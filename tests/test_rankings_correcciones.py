@@ -164,14 +164,26 @@ def test_las_correcciones_del_repo_estan_bien_formadas():
         )
 
 
+def _zombis(correcciones: list[Correccion], hoy: date) -> list[Correccion]:
+    """Las caducadas hace más de 30 días (el mes de gracia para retirarlas)."""
+    return [c for c in correcciones if (hoy - c.caduca).days > 30]
+
+
+def test_el_vigilante_de_zombis_detecta_una_caducada_hace_mas_de_un_mes():
+    """El vigilante tiene que funcionar aunque el fichero esté vacío: si no, el test de
+    abajo saldría verde por no tener nada que mirar, no porque todo esté en orden."""
+    caducada = _correccion(caduca=date(2026, 11, 1))
+    assert _zombis([caducada], hoy=date(2026, 12, 1)) == [], "30 días justos: aún en gracia"
+    assert _zombis([caducada], hoy=date(2026, 12, 2)) == [caducada], "31 días: zombi"
+
+
 def test_no_se_acumulan_correcciones_zombis():
     """Las correcciones caducadas hace mucho se borran, no se dejan de recuerdo.
 
     Sin este test, el fichero se llena de excepciones muertas y nadie sabe cuáles
     siguen vivas. Se da un mes de gracia tras la caducidad para retirarlas con calma.
     """
-    hoy = date.today()
-    zombis = [c for c in CORRECCIONES if (hoy - c.caduca).days > 30]
+    zombis = _zombis(CORRECCIONES, hoy=date.today())
     assert not zombis, (
         "correcciones caducadas hace más de 30 días, hay que borrarlas: "
         + ", ".join(f"{c.division} (caducó {c.caduca})" for c in zombis)
@@ -203,30 +215,3 @@ def test_funciona_con_el_RankingRecord_de_verdad():
 
     assert [f.fighter_name for f in resultado] == ["Natalia Silva"]
     assert counts["correcciones_aplicadas"] == 1
-
-
-def test_la_correccion_del_repo_limpia_el_ranking_real_de_hoy():
-    """La comprobación que vale: la corrección que está EN EL FICHERO, sobre el volcado
-    que ufc.com sirve hoy, deja la división de peso mosca femenino sin campeona."""
-    from src.scrapers.repositories.rankings import RankingRecord
-
-    hoy = date(2026, 9, 12)
-    filas = [
-        RankingRecord(fighter_id=6260, promotion_id=1, division="womens_flyweight",
-                      rank_position=0, snapshot_date=hoy, is_champion=True,
-                      fighter_name="Valentina Shevchenko", rank_change=None),
-        RankingRecord(fighter_id=7003, promotion_id=1, division="womens_flyweight",
-                      rank_position=1, snapshot_date=hoy, is_champion=False,
-                      fighter_name="Natalia Silva", rank_change=None),
-        RankingRecord(fighter_id=6260, promotion_id=1, division="womens_pound_for_pound",
-                      rank_position=1, snapshot_date=hoy, is_champion=False,
-                      fighter_name="Valentina Shevchenko", rank_change=None),
-    ]
-    counts: Counter = Counter()
-
-    resultado = aplicar_correcciones(filas, hoy=hoy, counts=counts)  # sin pasar correcciones: usa las del repo
-
-    campeonas = [f for f in resultado if f.division == "womens_flyweight" and f.is_champion]
-    assert campeonas == [], "el título está vacante: no puede haber campeona"
-    p4p = [f for f in resultado if f.division == "womens_pound_for_pound"]
-    assert len(p4p) == 1, "sigue siendo la nº1 libra por libra"
