@@ -250,10 +250,7 @@ def _entry_to_article(source: str, entry) -> FeedArticle | None:
     url = _clean_text(getattr(entry, "link", None))
     if not title or not url:
         return None
-    summary = _clean_text(getattr(entry, "summary", None) or getattr(entry, "description", None))
-    if summary:
-        summary = re.sub(r"<[^>]+>", " ", summary)
-        summary = " ".join(summary.split())[:MAX_SUMMARY_LENGTH]
+    summary = _clean_summary(getattr(entry, "summary", None) or getattr(entry, "description", None))
     published_at = _parse_published_at(
         getattr(entry, "published", None)
         or getattr(entry, "updated", None)
@@ -565,6 +562,24 @@ def _clean_text(value: object) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+# Marca closes every <description> with "&nbsp;<a href=...> Leer </a>"; once
+# the tags are gone only a trailing "Leer" (or "Leer más") is left. [i4]
+TRAILING_READ_MORE_RE = re.compile(r"\s*\bLeer(?:\s+más)?\s*$")
+
+
+def _clean_summary(value: object) -> str | None:
+    """Feed HTML -> plain text: no tags, entities decoded, no trailing "Leer"."""
+    text = _clean_text(value)
+    if not text:
+        return None
+    text = re.sub(r"<[^>]+>", " ", text)
+    # Two passes: Marca sometimes double-escapes ("&amp;nbsp;").
+    text = unescape(unescape(text))
+    text = " ".join(text.split())
+    text = TRAILING_READ_MORE_RE.sub("", text).strip()
+    return text[:MAX_SUMMARY_LENGTH] or None
 
 
 def _calculate_relevance(category: str, fighter_id: int | None) -> int:
