@@ -102,6 +102,43 @@ def test_resolve_title_search_accepts_headliner_surname_overlap():
     )
 
 
+def test_resolve_title_fight_night_trim_redirect_to_list_falls_through_to_search():
+    # 30-nov-2026: the bonuses of 1088, 1094, 1095 and 1100 never loaded. The DB
+    # name ("Prochazka") differs from Wikipedia's ("Procházka"), so the exact
+    # lookup misses; the trimmed "UFC Fight Night" REDIRECTS to "List of UFC
+    # events", which was accepted, and the search (which finds the article)
+    # never ran.
+    name = "UFC Fight Night: Prochazka vs. Stirling"
+    fetch = make_fetch_json(
+        pages={"UFC Fight Night": "List of UFC events"},
+        search_results=["UFC Fight Night: Procházka vs. Stirling"],
+    )
+    assert resolve_wiki_title(fetch, name) == "UFC Fight Night: Procházka vs. Stirling"
+
+
+def test_resolve_title_series_article_is_not_an_event():
+    # 30-nov-2026, event 1088: "Noche UFC" (what is left after trimming
+    # "Noche UFC: Silva vs. Delgado") exists, but it is the SERIES article, with
+    # no bonuses. Only a trimmed name with a number ("UFC 328") names one event.
+    fetch = make_fetch_json(
+        pages={"Noche UFC": "Noche UFC"},
+        search_results=["UFC Fight Night: Silva vs. Delgado"],
+    )
+    assert (
+        resolve_wiki_title(fetch, "Noche UFC: Silva vs. Delgado")
+        == "UFC Fight Night: Silva vs. Delgado"
+    )
+
+
+def test_resolve_title_never_accepts_a_list_article():
+    # Any exact hit that lands on a "List of ..." article is a redirect to an
+    # index, never an event page.
+    fetch = make_fetch_json(
+        pages={EVENT_NAME: "List of UFC events"}, search_results=["UFC 328"]
+    )
+    assert resolve_wiki_title(fetch, EVENT_NAME) == "UFC 328"
+
+
 def test_resolve_title_returns_none_when_nothing_validates():
     fetch = make_fetch_json(search_results=["List of UFC events", "Dana White"])
     assert resolve_wiki_title(fetch, EVENT_NAME) is None

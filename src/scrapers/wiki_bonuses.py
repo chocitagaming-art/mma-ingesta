@@ -159,17 +159,28 @@ def _search_title(fetch_json: FetchJson, event_name: str) -> str | None:
 def resolve_wiki_title(fetch_json: FetchJson, event_name: str) -> str | None:
     """English-Wikipedia article title for a DB event name, or None.
 
-    exact -> exact without the ':' subtitle -> token-validated search.
+    exact -> exact without the ':' subtitle (only if it keeps a number, as
+    in "UFC 328") -> token-validated search. "List of ..." hits are never accepted.
     """
     title = _query_exact_title(fetch_json, event_name)
-    if title:
+    if _is_event_article(title):
         return title
     trimmed = event_name.split(":", 1)[0].strip()
-    if trimmed and trimmed != event_name:
+    # Only a trimmed name with a number ("UFC 328") names ONE event. Without
+    # one it is a series: "UFC Fight Night" REDIRECTS to "List of UFC events"
+    # and "Noche UFC" is the series article (30-nov-2026: why the bonuses of
+    # 1088, 1095 and 1100 never loaded). Those go straight to the search.
+    if trimmed and trimmed != event_name and any(ch.isdigit() for ch in trimmed):
         title = _query_exact_title(fetch_json, trimmed)
-        if title:
+        if _is_event_article(title):
             return title
     return _search_title(fetch_json, event_name)
+
+
+def _is_event_article(title: str | None) -> bool:
+    """An exact hit that landed on an index ("List of UFC events", reached by
+    redirect) is never an event's article."""
+    return bool(title) and not str(title).lower().startswith("list of ")
 
 
 def fetch_page_html(fetch_json: FetchJson, title: str) -> str | None:
