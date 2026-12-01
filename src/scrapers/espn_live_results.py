@@ -17,7 +17,9 @@ competition.details[] entries whose type.text is "Unofficial Winner Decision" |
 "Unofficial Winner Submission" | "Unofficial Winner Kotko" (sic, = KO/TKO).
 
 Method codes written (PROVISIONAL, see below): 'Decision' / 'Submission' /
-'KO/TKO' / 'DQ'. Chosen against the frontend's formatMethod + win-method buckets
+'KO/TKO' / 'DQ', plus 'NC' for a no contest (x-i8, winner NULL; a draw is
+written as 'Decision' with winner NULL). Chosen against the frontend's
+formatMethod + win-method buckets
 (mma-app src/lib/format.ts, fighters.detail.ts): all four render a proper
 Spanish label AND bucket correctly ('SUB' or 'U-DEC' would fall to raw text /
 'other'; 'DQ' belongs in 'other'). ESPN never distinguishes unanimous/split, so
@@ -31,8 +33,11 @@ Data-quality contract with ufcstats (the better source):
   - conversely backfill_results treats these provisional codes
     (ESPN_PROVISIONAL_METHODS) as upgradeable, so the next daily run replaces
     them with ufcstats detail ('U-DEC', 'KO/TKO - Punches', ...) and fixes the
-    winner, round and time along the way. Draws/NCs are skipped here entirely
-    (no winner flag -> nothing written) and left to ufcstats.
+    winner, round and time along the way. A bout with no winner flag is written
+    ONLY when the core API status leaf says 'draw' (-> 'Decision', winner NULL)
+    or 'no-contest' (-> 'NC', winner NULL); otherwise it is skipped and left to
+    ufcstats (x-i8). Both are provisional too: ufcstats later writes
+    M-DEC/S-DEC and CNC/Overturned.
 
 Cheap guard for the 10-minute cron: the scoreboard is fetched FIRST and the
 process exits without even connecting to the DB when no event of the window
@@ -146,18 +151,54 @@ _METHOD_BY_STATUS_PREFIX = (
     ("disqualification", "DQ"),
 )
 
+# x-i8: a completed bout with NO winner flagged on either corner. The status
+# leaf's result.name is the only thing that tells a draw / no contest apart from
+# a winner ESPN has not scored yet. Measured 2026-12-01 on five real cases: both
+# draws carry {id 269, name 'draw'} and all three no contests (Overturned
+# included) {id 277, name 'no-contest'}. EXACT whitelist, no prefixes: anything
+# else means "not decided yet" and nothing is written.
+_WINNERLESS_OUTCOME_BY_STATUS = {
+    "draw": "draw",
+    "no-contest": "nc",
+}
+# outcome -> provisional method written with winner_id NULL.
+#   draw -> 'Decision': the web already renders a NULL-winner decision as
+#           «EMPATE · Decisión» and ufcstats later upgrades it to M-DEC/S-DEC.
+#           A new 'Draw' code would read «EMPATE · Empate».
+#   nc   -> 'NC': isNoContestMethod (mma-app fight-result.ts) recognises it and
+#           formatMethod renders «Sin resultado»; ufcstats later replaces it
+#           with CNC/Overturned.
+METHOD_BY_WINNERLESS_OUTCOME = {
+    "draw": "Decision",
+    "nc": "NC",
+}
+
 # The provisional codes this module writes; backfill_results treats a stored
-# method equal to one of these as still-fillable from ufcstats. Built from BOTH
-# maps on purpose: a code only the status leaf writes ('DQ') and missing here
-# would be written FROZEN, and the ufcstats UPDATE that could no longer touch
-# it is also the only one that fixes the winner, the round and the approximate
-# live end_time. Guarded by test_every_code_this_module_writes_is_provisional.
+# method equal to one of these as still-fillable from ufcstats. Built from ALL
+# THREE maps on purpose: a code only the status leaf writes ('DQ', 'NC') and
+# missing here would be written FROZEN, and the ufcstats UPDATE that could no
+# longer touch it is also the only one that fixes the winner, the round and the
+# approximate live end_time. Guarded by
+# test_every_code_this_module_writes_is_provisional.
 ESPN_PROVISIONAL_METHODS = tuple(
     sorted(
         set(METHOD_BY_DETAIL.values())
         | {method for _, method in _METHOD_BY_STATUS_PREFIX}
+        | set(METHOD_BY_WINNERLESS_OUTCOME.values())
     )
 )
+
+# Per-process memo: competition_id -> 'draw' | 'nc' once the status leaf said
+# so. The bounded loop runs refresh_live_results every 20 s in ONE process, and
+# without this a draw on the prelims would hit the leaf ~1.000 times for the
+# rest of the night. Only DECIDED outcomes are remembered: an empty result is
+# asked again on the next pass, because ESPN may still publish it.
+_SEALED_WINNERLESS: dict[str, str] = {}
+
+
+def forget_winnerless_outcomes() -> None:
+    """Clear the per-process memo (tests)."""
+    _SEALED_WINNERLESS.clear()
 
 # ESPN marca una pelea cancelada/aplazada a mitad de evento con state='post'
 # (completed=False) y un status_type.name como STATUS_CANCELED/STATUS_POSTPONED.
@@ -425,6 +466,18 @@ def method_from_status(payload: dict[str, Any] | None) -> str | None:
     return None
 
 
+def winnerless_outcome_from_status(payload: dict[str, Any] | None) -> str | None:
+    """'draw' | 'nc' from the status leaf of a bout with no winner, else None.
+
+    Kept apart from method_from_status on purpose: that one must keep returning
+    None for these two tokens (a draw is never a winner's method), and the
+    meaning here is different — it decides whether a winnerless bout is FINAL.
+    """
+    result = (payload or {}).get("result") or {}
+    name = str(result.get("name") or "").strip().lower()
+    return _WINNERLESS_OUTCOME_BY_STATUS.get(name)
+
+
 def _competitor_id(competitor: dict[str, Any]) -> str | None:
     value = competitor.get("id")
     return str(value) if value not in (None, "") else None
@@ -573,10 +626,14 @@ def _process_fight(
     elif fight.winner_espn_id == fight.blue_espn_id:
         winner_id, winner_name = blue_id, fight.blue_name
     else:
-        # Draw / NC / winner not scored yet: writing method with a NULL winner
-        # would fabricate a draw in the app, so leave the bout to ufcstats.
-        counts["fights_no_winner"] += 1
-        LOGGER.info("  no winner flagged for %s vs %s; skipping", fight.red_name, fight.blue_name)
+        # Draw / NC / winner not scored yet. The scoreboard cannot tell them
+        # apart, and a method with a NULL winner reads as a DRAW in the app, so
+        # only the status leaf's explicit 'draw' / 'no-contest' unlocks a write
+        # (x-i8). Anything else is left to the next pass and to ufcstats.
+        _process_winnerless_fight(
+            connection, fight, fight_id, counts, dry_run=dry_run,
+            status_session=status_session, event_espn_id=event_espn_id,
+        )
         return
     # PLAN B DEL MÉTODO. El scoreboard trae el método en details[], pero ese
     # array viene topado a 10 entradas y la del "Unofficial Winner" se cae por
@@ -622,6 +679,61 @@ def _process_fight(
         counts["fights_updated"] += 1
         return
     if fill_fight_result(connection, fight_id, winner_id, method, fight.end_round, end_time):
+        counts["fights_updated"] += 1
+    else:
+        counts["fights_already_filled"] += 1
+
+
+def _process_winnerless_fight(
+    connection, fight: LiveFight, fight_id: int, counts, *, dry_run: bool,
+    status_session=None, event_espn_id: str | None = None,
+) -> None:
+    """x-i8: write a draw ('Decision') or a no contest ('NC') with winner NULL.
+
+    Only when the status leaf says so explicitly (winnerless_outcome_from_status).
+    Without a session there is no leaf, so nothing is written, exactly as before.
+    Both codes are in ESPN_PROVISIONAL_METHODS, so ufcstats still replaces them
+    (M-DEC/S-DEC, CNC/Overturned) through backfill_results the next day.
+    """
+    # parse_scoreboard leaves competition_id='' when ESPN sends no id: such a
+    # bout can neither be asked about nor remembered without mixing it up.
+    if not fight.competition_id:
+        counts["fights_no_winner"] += 1
+        return
+    outcome = _SEALED_WINNERLESS.get(fight.competition_id)
+    if outcome is None and status_session is not None and event_espn_id:
+        payload = fetch_competition_status(
+            status_session, event_espn_id, fight.competition_id
+        )
+        outcome = winnerless_outcome_from_status(payload)
+        if outcome is not None:
+            _SEALED_WINNERLESS[fight.competition_id] = outcome
+    if outcome is None:
+        counts["fights_no_winner"] += 1
+        LOGGER.info(
+            "  no winner flagged for %s vs %s; skipping", fight.red_name, fight.blue_name
+        )
+        return
+    method = METHOD_BY_WINNERLESS_OUTCOME[outcome]
+    # A draw is a decision, so elapsed_end_time gives the exact 5:00; a no
+    # contest goes through the same clock heuristic as any stoppage.
+    end_time = elapsed_end_time(
+        fight.end_time, method, last_in_progress_clock(connection, fight_id)
+    )
+    LOGGER.info(
+        "  LIVE %s vs %s — %s [core-status] R%s %s (reloj ESPN %s) (fight %s%s)",
+        fight.red_name, fight.blue_name,
+        "EMPATE" if outcome == "draw" else "SIN RESULTADO",
+        fight.end_round, end_time, fight.end_time, fight_id,
+        ", dry-run" if dry_run else "",
+    )
+    written_key = "fights_draw_written" if outcome == "draw" else "fights_nc_written"
+    if dry_run:
+        counts[written_key] += 1
+        counts["fights_updated"] += 1
+        return
+    if fill_fight_result(connection, fight_id, None, method, fight.end_round, end_time):
+        counts[written_key] += 1
         counts["fights_updated"] += 1
     else:
         counts["fights_already_filled"] += 1
@@ -805,7 +917,8 @@ def refresh_live_results(dates: str | None = None, dry_run: bool = False) -> Cou
 SUMMARY_KEYS = [
     "scoreboard_events", "live_events", "events_matched", "events_unmatched",
     "fights_updated", "fights_already_filled", "fights_pending",
-    "fights_no_winner", "fights_unmatched", "fighters_unresolved", "event_errors",
+    "fights_no_winner", "fights_draw_written", "fights_nc_written",
+    "fights_unmatched", "fighters_unresolved", "event_errors",
     "live_stats_written", "live_stats_skipped_final", "live_stats_unresolved",
     "live_stats_cancelled", "live_samples_written",
 ]

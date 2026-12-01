@@ -8,12 +8,15 @@ linescores}, status {period, displayClock, type} y details[] con el
 
 Contrato de calidad: ESPN solo RELLENA NULLs (COALESCE con el valor almacenado
 ganando), escribe códigos provisionales ('Decision'/'Submission'/'KO/TKO'/'DQ')
-que el frontend formatea y agrupa bien, y nunca escribe nada sin ganador
-(empates/NC quedan para ufcstats).
+que el frontend formatea y agrupa bien. Sin ganador solo escribe cuando el leaf
+`status` dice explícitamente empate ('Decision', ganador NULL) o «sin
+resultado» ('NC'); lo demás queda para ufcstats (x-i8).
 """
 
 from collections import Counter
 from datetime import date, datetime, timezone
+
+import pytest
 
 from src.scrapers.espn import _build_exact_name_index, _build_normalized_name_index
 from src.scrapers.espn_live_results import (
@@ -182,8 +185,12 @@ def test_method_from_details_ignores_noise_and_logs_unknown():
     assert method_from_details([{"type": {"text": "Unofficial Winner Doctor Stoppage"}}]) is None
 
 
-def test_espn_provisional_methods_are_the_four_written_codes():
-    assert set(ESPN_PROVISIONAL_METHODS) == {"Decision", "Submission", "KO/TKO", "DQ"}
+def test_espn_provisional_methods_are_the_five_written_codes():
+    # 'NC' entra con x-i8: el «sin resultado» del directo, que ufcstats cambia
+    # luego por CNC/Overturned.
+    assert set(ESPN_PROVISIONAL_METHODS) == {
+        "Decision", "Submission", "KO/TKO", "DQ", "NC",
+    }
 
 
 def test_every_code_this_module_writes_is_provisional():
@@ -195,7 +202,15 @@ def test_every_code_this_module_writes_is_provisional():
     provisional, y ese mismo UPDATE es el único que corrige también el ganador,
     el asalto y el tiempo aproximado del directo.
     """
-    written = set(METHOD_BY_DETAIL.values()) | {m for _, m in _METHOD_BY_STATUS_PREFIX}
+    # Tercer camino desde x-i8: la rama sin ganador (empate y «sin resultado»).
+    from src.scrapers.espn_live_results import METHOD_BY_WINNERLESS_OUTCOME
+
+    written = (
+        set(METHOD_BY_DETAIL.values())
+        | {m for _, m in _METHOD_BY_STATUS_PREFIX}
+        | set(METHOD_BY_WINNERLESS_OUTCOME.values())
+    )
+    assert "NC" in written  # sin esto el test no mide el camino nuevo
     missing = written - set(ESPN_PROVISIONAL_METHODS)
     assert not missing, f"{sorted(missing)} se escribirían congelados"
 
@@ -418,7 +433,10 @@ def test_process_events_dry_run_never_writes(fakedb):
     assert conn.rollbacks == 1
 
 
-def test_draw_or_unscored_fight_writes_nothing(fakedb):
+def test_winnerless_fight_without_a_status_session_writes_nothing(fakedb):
+    """Sin sesión de la core API no hay leaf `status` que diga si es empate,
+    «sin resultado» o un ganador aún sin anotar, así que no se escribe nada.
+    Con sesión, los empates y NC sí se escriben (x-i8, tests de abajo)."""
     draw = _competition(
         "401999999",
         _competitor("4350812", "Ilia Topuria", False),
@@ -435,7 +453,7 @@ def test_draw_or_unscored_fight_writes_nothing(fakedb):
     }
     conn = fakedb.Connection(_responder)
     counts = process_events(conn, parse_scoreboard(scoreboard), promotion_id=1, dry_run=False)
-    # Sin ganador señalado no se escribe método: un empate/NC lo decide ufcstats.
+    # Sin ganador señalado y sin leaf no se escribe método.
     assert counts["fights_no_winner"] == 1
     assert fakedb.mutating_statements(conn) == []
 
@@ -977,3 +995,235 @@ def test_without_a_session_the_plan_b_is_a_no_op(fakedb):
         counts, dry_run=False,
     )
     assert counts["fights_updated"] == 1
+
+
+# ------------------------------------------- x-i8: empates y «sin resultado»
+#
+# Medido el 1-dic-2026 en la core API de ESPN (identificado como MMAStatusBot):
+# los dos empates (Medić–Holland 14-nov y Kareckaitė–Gatto 10-oct) traen
+# result {id 269, name 'draw'} y los tres no contest (Perez–Sumudaerji,
+# Aspinall–Gane y el Overturned de Osbourne–Idiris) {id 277, name 'no-contest'},
+# todos con STATUS_FINAL y winner=False en los dos rincones. Hasta x-i8 el
+# directo se los saltaba («fights_no_winner») y la fila esperaba a ufcstats.
+
+DRAW_STATUS = {
+    "type": {"name": "STATUS_FINAL", "state": "post", "completed": True},
+    "result": {"id": 269, "name": "draw", "displayName": "Draw"},
+}
+NO_CONTEST_STATUS = {
+    "type": {"name": "STATUS_FINAL", "state": "post", "completed": True},
+    "result": {"id": 277, "name": "no-contest", "displayName": "No Contest"},
+}
+
+
+@pytest.fixture(autouse=True)
+def _forget_sealed_winnerless():
+    """The per-process memo of sealed draws/NCs must not leak between tests."""
+    from src.scrapers import espn_live_results
+
+    espn_live_results.forget_winnerless_outcomes()
+    yield
+    espn_live_results.forget_winnerless_outcomes()
+
+
+def _completed_fight_without_winner(
+    comp_id="401920001", detail_text=None, clock="5:00"
+):
+    """Completada, los dos rincones con winner=False (como sirve ESPN un empate/NC)."""
+    scoreboard = {
+        "leagues": [{"slug": "ufc"}],
+        "events": [{
+            "id": "600059185", "name": "UFC 317: Topuria vs. Oliveira",
+            "date": "2025-06-28T23:00Z",
+            "competitions": [_competition(
+                comp_id,
+                _competitor("4350812", "Ilia Topuria", False),
+                _competitor("2504169", "Charles Oliveira", False),
+                detail_text, 3, clock,
+            )],
+        }],
+    }
+    fight = parse_scoreboard(scoreboard)[0].fights[0]
+    assert fight.winner_espn_id is None, "el caso es justo el de sin ganador"
+    return fight
+
+
+def _updates(conn):
+    return [
+        params for cur in conn.cursors for sql, params in cur.executed
+        if sql.strip().upper().startswith("UPDATE")
+    ]
+
+
+def test_winnerless_outcome_maps_draw_and_no_contest():
+    from src.scrapers.espn_live_results import winnerless_outcome_from_status
+
+    assert winnerless_outcome_from_status({"result": {"name": "draw"}}) == "draw"
+    assert winnerless_outcome_from_status({"result": {"name": "no-contest"}}) == "nc"
+    assert winnerless_outcome_from_status(DRAW_STATUS) == "draw"
+    assert winnerless_outcome_from_status(NO_CONTEST_STATUS) == "nc"
+    # Lista blanca EXACTA: nada de prefijos ni de adivinar.
+    assert winnerless_outcome_from_status({}) is None
+    assert winnerless_outcome_from_status(None) is None
+    assert winnerless_outcome_from_status({"result": {}}) is None
+    for token in ("decision---unanimous", "draw---majority"):
+        assert winnerless_outcome_from_status({"result": {"name": token}}) is None
+    assert winnerless_outcome_from_status({"result": {"name": "kotko"}}) is None
+
+
+def test_completed_draw_writes_decision_with_null_winner(fakedb):
+    fight = _completed_fight_without_winner()
+    session = _FakeStatusSession({"401920001": DRAW_STATUS})
+    conn, counts = _process_one(fight, session, fakedb)
+
+    assert len(session.requested) == 1
+    updates = _updates(conn)
+    assert len(updates) == 1
+    # fill_fight_result: (winner_id, method, end_round, end_time, fight_id, ...)
+    # 'Decision' con ganador NULL es lo que la web ya rotula «EMPATE · Decisión»,
+    # y una decisión agota el asalto: hora de fin 5:00 exacta.
+    assert updates[0][:5] == (None, "Decision", 3, "5:00", 11)
+    assert counts["fights_draw_written"] == 1
+    assert counts["fights_updated"] == 1
+    assert counts["fights_no_winner"] == 0
+
+
+def test_completed_no_contest_writes_NC(fakedb):
+    fight = _completed_fight_without_winner(comp_id="401920002", clock="2:27")
+    session = _FakeStatusSession({"401920002": NO_CONTEST_STATUS})
+    conn, counts = _process_one(fight, session, fakedb)
+
+    updates = _updates(conn)
+    assert len(updates) == 1
+    winner_id, method, end_round = updates[0][:3]
+    assert (winner_id, method, end_round) == (None, "NC", 3)
+    assert updates[0][4] == 11
+    assert counts["fights_nc_written"] == 1
+    assert counts["fights_updated"] == 1
+    assert counts["fights_no_winner"] == 0
+
+
+def test_winnerless_with_empty_status_result_writes_nothing(fakedb):
+    # Ganador aún sin anotar: el leaf no trae `result`. No se inventa nada.
+    fight = _completed_fight_without_winner()
+    session = _FakeStatusSession({"401920001": {"type": {"name": "STATUS_FINAL"}}})
+    conn, counts = _process_one(fight, session, fakedb)
+    assert fakedb.mutating_statements(conn) == []
+    assert counts["fights_no_winner"] == 1
+    assert counts["fights_draw_written"] == 0
+    assert counts["fights_nc_written"] == 0
+
+
+def test_winnerless_with_a_winning_result_writes_nothing(fakedb):
+    # El leaf ya dice «decisión unánime» pero el marcador aún no marca ganador:
+    # escribir 'Decision' con ganador NULL fabricaría un EMPATE en la web.
+    fight = _completed_fight_without_winner()
+    session = _FakeStatusSession(
+        {"401920001": {"result": {"name": "decision---unanimous"}}}
+    )
+    conn, counts = _process_one(fight, session, fakedb)
+    assert fakedb.mutating_statements(conn) == []
+    assert counts["fights_no_winner"] == 1
+
+
+def test_winnerless_status_fetch_failure_writes_nothing(fakedb):
+    fight = _completed_fight_without_winner()
+    session = _FakeStatusSession({})  # el leaf no contesta
+    conn, counts = _process_one(fight, session, fakedb)
+    assert len(session.requested) == 1
+    assert fakedb.mutating_statements(conn) == []
+    assert counts["fights_no_winner"] == 1
+
+
+def test_winnerless_status_is_fetched_once_per_competition(fakedb):
+    # El bucle pasa cada 20 s: sin el recordatorio, un empate en preliminares
+    # costaría ~1.000 peticiones al leaf el resto de la noche.
+    fight = _completed_fight_without_winner()
+    session = _FakeStatusSession({"401920001": DRAW_STATUS})
+    _process_one(fight, session, fakedb)
+    conn, counts = _process_one(fight, session, fakedb)
+    assert len(session.requested) == 1
+    # La segunda pasada sigue sabiendo que es un empate (escritura idempotente).
+    assert _updates(conn)[0][:2] == (None, "Decision")
+    assert counts["fights_no_winner"] == 0
+
+
+def test_a_fight_without_competition_id_never_borrows_a_remembered_outcome(fakedb):
+    # parse_scoreboard deja competition_id='' si ESPN no manda id. Un empate
+    # recordado bajo '' no puede contagiarse a otra pelea sin id.
+    from src.scrapers import espn_live_results
+
+    espn_live_results._SEALED_WINNERLESS[""] = "draw"
+    fight = _completed_fight_without_winner(comp_id="")
+    conn, counts = _process_one(fight, _FakeStatusSession({}), fakedb)
+    assert fakedb.mutating_statements(conn) == []
+    assert counts["fights_no_winner"] == 1
+
+
+def test_an_unscored_fight_is_asked_again_on_the_next_pass(fakedb):
+    # Lo que NO se recuerda: un leaf sin resultado se vuelve a pedir, porque
+    # ESPN aún puede publicar el empate o el ganador.
+    fight = _completed_fight_without_winner()
+    session = _FakeStatusSession({"401920001": {"type": {"name": "STATUS_FINAL"}}})
+    _process_one(fight, session, fakedb)
+    _process_one(fight, session, fakedb)
+    assert len(session.requested) == 2
+
+
+def test_winnerless_dry_run_never_writes(fakedb):
+    from src.scrapers.espn_live_results import _process_fight
+
+    fight = _completed_fight_without_winner()
+    conn = fakedb.Connection(_responder)
+    counts: Counter = Counter()
+    fighters = [FighterMatchRecord(*row) for row in FIGHTER_ROWS]
+    _process_fight(
+        conn, 5, fight,
+        _build_exact_name_index(fighters), _build_normalized_name_index(fighters),
+        counts, dry_run=True,
+        status_session=_FakeStatusSession({"401920001": DRAW_STATUS}),
+        event_espn_id="600059185",
+    )
+    assert fakedb.mutating_statements(conn) == []
+    assert counts["fights_draw_written"] == 1
+
+
+def test_process_events_writes_a_draw_through_the_stats_session(fakedb, monkeypatch):
+    # De punta a punta por process_events, que es por donde entra el bucle.
+    from src.scrapers import espn_live_results
+
+    monkeypatch.setattr(espn_live_results, "_process_live_stats", lambda *a, **k: None)
+    draw = _competition(
+        "401920001",
+        _competitor("4350812", "Ilia Topuria", False),
+        _competitor("2504169", "Charles Oliveira", False),
+        None, 3, "5:00",
+    )
+    scoreboard = {"events": [{
+        "id": "600059185", "name": "UFC 317: Topuria vs. Oliveira",
+        "date": "2025-06-28T23:00Z", "competitions": [draw],
+    }]}
+    conn = fakedb.Connection(_responder)
+    counts = process_events(
+        conn, parse_scoreboard(scoreboard), promotion_id=1, dry_run=False,
+        stats_session=_FakeStatusSession({"401920001": DRAW_STATUS}),
+    )
+    assert counts["fights_draw_written"] == 1
+    assert _updates(conn)[0][:2] == (None, "Decision")
+    assert conn.commits == 1
+
+
+def test_the_new_counters_reach_the_summary():
+    from src.scrapers.espn_live_results import SUMMARY_KEYS
+
+    assert "fights_draw_written" in SUMMARY_KEYS
+    assert "fights_nc_written" in SUMMARY_KEYS
+
+
+def test_backfill_upgrades_a_live_NC():
+    # Si 'NC' no fuera provisional, ufcstats no podría cambiarlo por
+    # CNC/Overturned: el UPDATE de _fill_event solo toca NULL o provisionales.
+    from src.scrapers.backfill_results import _Bout
+
+    assert _Bout(1, 101, 102, "A", "B", method="NC").needs_result() is True
+    assert _Bout(1, 101, 102, "A", "B", method="CNC").needs_result() is False
