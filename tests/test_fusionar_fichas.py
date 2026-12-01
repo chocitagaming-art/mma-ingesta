@@ -446,6 +446,135 @@ def test_aplicar_con_evento_en_directo_aborta(fakedb, one_pair):
 
 
 # --------------------------------------------------------------------------
+# SEMANTICS of the write SQL, executed for real on an in-memory SQLite
+# --------------------------------------------------------------------------
+# The fakedb tests above only see the shape of the SQL: a CASE that swapped
+# the corners would still pass them. Until the Postgres tests run on a
+# disposable database, these run the very statements of merge_statements and
+# field_statements (only %(x)s -> :x translated) on SQLite, which keeps the
+# CHECK that matters (fights_winner_is_participant) and evaluates CASE, EXISTS
+# and IS NOT DISTINCT FROM like Postgres. They do not replace the Postgres
+# layer (no FK catalog, no transfer_espn_assets, no backup tables).
+
+S_DUP, S_KEEP, S_RIVAL = 9152, 1807, 6543
+
+SQLITE_DDL = f"""
+CREATE TABLE fighters (id INTEGER PRIMARY KEY, {', '.join(c for c in ff.FIGHTER_COLUMNS)}, updated_at);
+CREATE TABLE fights (
+    id INTEGER PRIMARY KEY, fighter_red_id INTEGER, fighter_blue_id INTEGER, winner_id INTEGER,
+    updated_at,
+    CHECK (fighter_red_id <> fighter_blue_id),
+    CHECK (winner_id IS NULL OR winner_id = fighter_red_id OR winner_id = fighter_blue_id)
+);
+CREATE TABLE fight_stats (id INTEGER PRIMARY KEY, fight_id, fighter_id, sig, UNIQUE (fight_id, fighter_id));
+CREATE TABLE fight_stats_rounds (id INTEGER PRIMARY KEY, fight_id, fighter_id, round, UNIQUE (fight_id, fighter_id, round));
+CREATE TABLE weigh_ins (id INTEGER PRIMARY KEY, fight_id, fighter_id, UNIQUE (fight_id, fighter_id));
+CREATE TABLE fight_bonuses (id INTEGER PRIMARY KEY, event_id, fight_id, fighter_id, bonus_type);
+CREATE UNIQUE INDEX potn ON fight_bonuses (event_id, bonus_type, fighter_id) WHERE fighter_id IS NOT NULL;
+CREATE TABLE rankings (id INTEGER PRIMARY KEY, fighter_id, promotion_id, division, rank_position, snapshot_date,
+    UNIQUE (fighter_id, promotion_id, division, snapshot_date));
+CREATE TABLE news (id INTEGER PRIMARY KEY, fighter_id);
+CREATE TABLE hall_of_fame (id INTEGER PRIMARY KEY, fighter_id, fighter_a_id, fighter_b_id);
+"""
+
+
+@pytest.fixture
+def lite():
+    import sqlite3
+
+    sqlite3.register_adapter(Decimal, str)
+    sqlite3.register_adapter(date, date.isoformat)
+    db = sqlite3.connect(":memory:")
+    db.create_function("now", 0, lambda: "now")
+    db.executescript(SQLITE_DDL)
+    db.executemany(
+        "INSERT INTO fighters (id, name, nickname, instagram_url) VALUES (?, ?, ?, ?)",
+        [(S_KEEP, "Bruno Silva", "Blindado", None),
+         (S_DUP, "Bruno Silva", None, "https://www.instagram.com/dup/"),
+         (S_RIVAL, "Jafel Filho", None, None)],
+    )
+    yield db
+    db.close()
+
+
+def _run_lite(db, statements):
+    for sql, params in statements:
+        sql = re.sub(r"%\((\w+)\)s", r":\1", sql)
+        # SQLite wants AS before a DELETE/UPDATE alias; Postgres takes both.
+        sql = re.sub(r"\b(DELETE FROM|UPDATE|FROM) (\w+) (t|k|d)\b", r"\1 \2 AS \3", sql)
+        db.execute(sql, params)
+
+
+def _lite_merge(impose=None):
+    return ff.Merge(
+        task="t",
+        duplicate=ff.Identity(S_DUP, ("Bruno Silva",), date(1990, 3, 16)),
+        keeper=ff.Identity(S_KEEP, ("Bruno Silva",), date(1990, 3, 16)),
+        impose=impose or {},
+    )
+
+
+def test_sql_esquinas_y_ganador_van_al_keeper_y_el_rival_no_se_mueve(lite):
+    lite.executemany(
+        "INSERT INTO fights (id, fighter_red_id, fighter_blue_id, winner_id) VALUES (?, ?, ?, ?)",
+        [(1, S_RIVAL, S_DUP, S_DUP),      # dup in blue, won
+         (2, S_DUP, S_RIVAL, S_RIVAL),    # dup in red, lost
+         (3, S_DUP, S_RIVAL, None),       # no winner yet (the 21251)
+         (4, S_KEEP, S_RIVAL, S_KEEP)],   # keeper's own fight
+    )
+    _run_lite(lite, ff.merge_statements(_lite_merge()))
+    rows = lite.execute("SELECT id, fighter_red_id, fighter_blue_id, winner_id FROM fights ORDER BY id").fetchall()
+    assert rows == [
+        (1, S_RIVAL, S_KEEP, S_KEEP),
+        (2, S_KEEP, S_RIVAL, S_RIVAL),
+        (3, S_KEEP, S_RIVAL, None),
+        (4, S_KEEP, S_RIVAL, S_KEEP),
+    ]
+
+
+def test_sql_choques_gana_el_keeper_y_lo_demas_se_mueve(lite):
+    lite.executemany("INSERT INTO fight_stats (fight_id, fighter_id, sig) VALUES (?, ?, ?)",
+                     [(5, S_KEEP, 10), (5, S_DUP, 99), (6, S_DUP, 7)])
+    lite.executemany("INSERT INTO fight_stats_rounds (fight_id, fighter_id, round) VALUES (?, ?, ?)",
+                     [(6, S_DUP, r) for r in (1, 2, 3)] + [(5, S_KEEP, 1), (5, S_DUP, 1)])
+    lite.executemany("INSERT INTO weigh_ins (fight_id, fighter_id) VALUES (?, ?)", [(6, S_DUP), (6, S_RIVAL)])
+    lite.executemany("INSERT INTO fight_bonuses (event_id, fight_id, fighter_id, bonus_type) VALUES (?, ?, ?, ?)",
+                     [(9, 6, S_DUP, "POTN"), (8, 4, S_KEEP, "POTN"), (8, 5, S_DUP, "POTN")])
+    lite.executemany(
+        "INSERT INTO rankings (fighter_id, promotion_id, division, rank_position, snapshot_date) VALUES (?, 1, 'flyweight', ?, ?)",
+        [(S_KEEP, 7, "2026-11-01"), (S_DUP, 8, "2026-11-01"), (S_DUP, 9, "2026-11-08")],
+    )
+    lite.execute("INSERT INTO news (fighter_id) VALUES (?)", (S_DUP,))
+    lite.execute("INSERT INTO hall_of_fame (fighter_a_id, fighter_b_id) VALUES (?, ?)", (S_DUP, S_RIVAL))
+    _run_lite(lite, ff.merge_statements(_lite_merge()))
+
+    def rows(sql):
+        return lite.execute(sql).fetchall()
+
+    assert rows("SELECT fight_id, fighter_id, sig FROM fight_stats ORDER BY fight_id") == [(5, S_KEEP, 10), (6, S_KEEP, 7)]
+    assert rows("SELECT count(*) FROM fight_stats_rounds WHERE fighter_id = 1807") == [(4,)]
+    assert rows("SELECT fighter_id FROM weigh_ins ORDER BY fighter_id") == [(S_KEEP,), (S_RIVAL,)]
+    assert rows("SELECT event_id, fighter_id FROM fight_bonuses ORDER BY event_id") == [(8, S_KEEP), (9, S_KEEP)]
+    assert rows("SELECT rank_position, snapshot_date FROM rankings ORDER BY snapshot_date") == [
+        (7, "2026-11-01"), (9, "2026-11-08")]
+    assert rows("SELECT fighter_id FROM news") == [(S_KEEP,)]
+    assert rows("SELECT fighter_a_id, fighter_b_id FROM hall_of_fame") == [(S_KEEP, S_RIVAL)]
+    for table in ("fights", "fight_stats", "fight_stats_rounds", "weigh_ins", "fight_bonuses", "rankings", "news"):
+        assert rows(f"SELECT count(*) FROM {table} WHERE fighter_id = {S_DUP}" if table != "fights"
+                    else f"SELECT count(*) FROM fights WHERE {S_DUP} IN (fighter_red_id, fighter_blue_id, winner_id)") == [(0,)]
+
+
+def test_sql_rellena_los_null_del_keeper_y_lo_impuesto_gana(lite):
+    lite.execute("UPDATE fighters SET trains_at = 'Fight Ready' WHERE id = ?", (S_KEEP,))
+    lite.execute("UPDATE fighters SET trains_at = 'Other Gym' WHERE id = ?", (S_DUP,))
+    _run_lite(lite, ff.field_statements(_lite_merge({"nickname": "Bulldog", "wins": 15})))
+    row = lite.execute("SELECT nickname, wins, instagram_url, trains_at FROM fighters WHERE id = ?",
+                       (S_KEEP,)).fetchone()
+    # imposed > keeper's own value > duplicate's value (only into a NULL)
+    assert row == ("Bulldog", 15, "https://www.instagram.com/dup/", "Fight Ready")
+
+
+# --------------------------------------------------------------------------
 # real Postgres (disposable database only)
 # --------------------------------------------------------------------------
 
