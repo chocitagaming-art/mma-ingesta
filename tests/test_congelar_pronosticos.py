@@ -28,6 +28,7 @@ escribe en PRODUCCION (ya paso).
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -374,6 +375,29 @@ FILAS_1105 = [
 ]
 
 
+# A row as _existing() SELECTs it: (fight_id, source, red, blue, p_red, reason,
+# detail, frozen_at, origin). RESTO = everything after p_red, for a plain row.
+CONGELADO_EL = datetime(2026, 12, 4, 20, 0, tzinfo=timezone.utc)
+RESTO = (None, {}, CONGELADO_EL, "viernes")
+
+
+def congelada(fc, **cambios):
+    """The stored row for a Forecast, with some columns changed."""
+    fila = dict(
+        fight_id=fc.fight_id,
+        source=fc.source,
+        red=fc.red_fighter_id,
+        blue=fc.blue_fighter_id,
+        p_red=fc.p_red,
+        reason=fc.reason,
+        detail=fc.detail,
+        frozen_at=CONGELADO_EL,
+        origin=fc.origin,
+    )
+    fila.update(cambios)
+    return tuple(fila.values())
+
+
 class Base:
     """Fake DB: fights of the event and, optionally, rows already frozen."""
 
@@ -450,8 +474,8 @@ def test_aplicar_escribe_con_do_nothing(entorno, fakedb):
 
 def test_no_sobrescribe(entorno, fakedb, capsys):
     entorno.setenv("DATABASE_URL_OWNER", "postgres://dueno")
-    # Already frozen with other odds: (fight_id, source, red, blue, p_red)
-    base = Base(fakedb, congeladas=[(21251, "casas", 1807, 7007, 0.55)])
+    # Already frozen with other odds.
+    base = Base(fakedb, congeladas=[(21251, "casas", 1807, 7007, 0.55) + RESTO])
     entorno.setattr(cp, "_connect", base.connect)
     assert cp.main(["casas", "--evento", "1105", "--aplicar"]) == 0
     assert base.escrituras() == []
@@ -460,8 +484,8 @@ def test_no_sobrescribe(entorno, fakedb, capsys):
 
 def test_igual_no_se_reescribe(entorno, fakedb, capsys):
     entorno.setenv("DATABASE_URL_OWNER", "postgres://dueno")
-    p = cp.devig(1.6, 2.374)
-    base = Base(fakedb, congeladas=[(21251, "casas", 1807, 7007, p)])
+    (fc,) = cp.freeze_casas(cp.fights_from_rows(FILAS_1105[:1]), "viernes")
+    base = Base(fakedb, congeladas=[congelada(fc)])
     entorno.setattr(cp, "_connect", base.connect)
     assert cp.main(["casas", "--evento", "1105", "--aplicar"]) == 0
     assert base.escrituras() == []
@@ -470,9 +494,121 @@ def test_igual_no_se_reescribe(entorno, fakedb, capsys):
 
 def test_reemplazar_actualiza(entorno, fakedb):
     entorno.setenv("DATABASE_URL_OWNER", "postgres://dueno")
-    base = Base(fakedb, congeladas=[(21251, "casas", 1807, 7007, 0.55)])
+    base = Base(fakedb, congeladas=[(21251, "casas", 1807, 7007, 0.55) + RESTO])
     entorno.setattr(cp, "_connect", base.connect)
     assert cp.main(["casas", "--evento", "1105", "--aplicar", "--reemplazar"]) == 0
+    (escrita,) = base.escrituras()
+    assert "do update set" in escrita.lower()
+
+
+# --- 8b. --reemplazar corrige TODA la fila, no solo la p ----------------------
+def _ours(reason="frase corregida", **kw):
+    datos = dict(
+        fight_id=21251,
+        source="ours",
+        red_fighter_id=1807,
+        blue_fighter_id=7007,
+        p_red=0.65,
+        reason=reason,
+        detail={},
+        origin="viernes",
+    )
+    datos.update(kw)
+    return cp.Forecast(**datos)
+
+
+def _existente(fc, **cambios):
+    fila = congelada(fc, **cambios)
+    return {(fila[0], fila[1]): fila[2:]}
+
+
+def test_reemplazar_corrige_la_frase_con_la_misma_p():
+    nuevo = _ours("frase corregida")
+    existente = _existente(nuevo, reason="frase con errata")
+    escribir, notas = cp.plan_writes([nuevo], existente, True)
+    assert escribir == [nuevo], notas
+    assert "frase" in notas[0] and "DISTINTO" in notas[0], notas
+
+
+def test_sin_reemplazar_la_frase_distinta_avisa_y_no_toca():
+    nuevo = _ours("frase corregida")
+    existente = _existente(nuevo, reason="frase con errata")
+    escribir, notas = cp.plan_writes([nuevo], existente, False)
+    assert escribir == []
+    assert "DISTINTO" in notas[0] and "frase" in notas[0] and "--reemplazar" in notas[0]
+
+
+@pytest.mark.parametrize(
+    "columna, guardado, campo",
+    [
+        ("detail", {"methods": {"red": {"p": 0.6}}}, "detalle"),
+        ("origin", "archivo:prediccion-1099", "origen"),
+        ("red", 9999, "esquinas"),
+    ],
+)
+def test_reemplazar_corrige_cualquier_columna(columna, guardado, campo):
+    nuevo = _ours(detail={"methods": {"red": {"p": 0.65}}})
+    escribir, notas = cp.plan_writes(
+        [nuevo], _existente(nuevo, **{columna: guardado}), True
+    )
+    assert escribir == [nuevo], notas
+    assert campo in notas[0], notas
+
+
+def test_detalle_igual_aunque_cambie_el_orden_de_las_claves():
+    nuevo = _ours(detail={"a": 1, "b": {"x": 0.5, "y": [1, 2]}})
+    guardado = {"b": {"y": [1, 2], "x": 0.5}, "a": 1}
+    escribir, notas = cp.plan_writes([nuevo], _existente(nuevo, detail=guardado), True)
+    assert escribir == [] and "igual" in notas[0], notas
+
+
+def test_detalle_guardado_como_texto_json_tambien_se_compara():
+    nuevo = _ours(detail={"a": 1})
+    escribir, _ = cp.plan_writes([nuevo], _existente(nuevo, detail='{"a": 1}'), True)
+    assert escribir == []
+
+
+def test_congelado_el_mismo_instante_en_otra_zona_es_igual():
+    # 23:48 CET is 22:48 UTC: the same moment, not a change.
+    nuevo = _ours(frozen_at="2026-10-29T23:48:00+01:00")
+    guardado = datetime(2026, 10, 29, 22, 48, tzinfo=timezone.utc)
+    escribir, notas = cp.plan_writes(
+        [nuevo], _existente(nuevo, frozen_at=guardado), True
+    )
+    assert escribir == [] and "igual" in notas[0], notas
+
+
+def test_reemplazar_corrige_la_hora_de_congelado():
+    nuevo = _ours(frozen_at="2026-10-29T23:48:00+01:00")
+    escribir, notas = cp.plan_writes(
+        [nuevo], _existente(nuevo, frozen_at=CONGELADO_EL), True
+    )
+    assert escribir == [nuevo] and "congelado_el" in notas[0], notas
+
+
+def test_sin_congelado_el_no_se_compara_la_hora():
+    # Without --congelado-el the row would get NOW(): re-running must stay a no-op.
+    nuevo = _ours(frozen_at=None)
+    escribir, notas = cp.plan_writes([nuevo], _existente(nuevo), True)
+    assert escribir == [] and "igual" in notas[0], notas
+
+
+def test_reemplazar_la_frase_desde_main(entorno, fakedb, tmp_path):
+    entorno.setenv("DATABASE_URL_OWNER", "postgres://dueno")
+    desde = tmp_path / "nuestro.json"
+    fila = {
+        "fight_id": 21251,
+        "red_fighter_id": 1807,
+        "blue_fighter_id": 7007,
+        "p_red": 0.65,
+        "reason": "frase corregida",
+    }
+    desde.write_text(json.dumps({"fights": [fila]}), encoding="utf-8")
+    viejo = _ours("frase con errata")
+    base = Base(fakedb, congeladas=[congelada(viejo)])
+    entorno.setattr(cp, "_connect", base.connect)
+    orden = ["nuestro", "--evento", "1105", "--desde", str(desde), "--aplicar"]
+    assert cp.main(orden + ["--reemplazar"]) == 0
     (escrita,) = base.escrituras()
     assert "do update set" in escrita.lower()
 

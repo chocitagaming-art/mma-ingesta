@@ -24,7 +24,10 @@ SUBORDENES
 
 REGLAS (decididas por el dueno el 1-dic-2026)
   * INMUTABLE. Se inserta con ON CONFLICT DO NOTHING. Si ya hay una fila y es
-    distinta, se AVISA y no se toca; solo --reemplazar la sobrescribe.
+    distinta, se AVISA y no se toca; solo --reemplazar la sobrescribe. Cuenta
+    TODA la fila (esquinas, p, frase, detalle, origen y, si se pasa,
+    --congelado-el): con --reemplazar se arregla una errata en la frase aunque
+    la p sea la misma.
   * En seco por defecto: sin --aplicar solo lee (rol de solo lectura y
     transaccion READ ONLY) y ensena lo que haria. Con --aplicar escribe con
     DATABASE_URL_OWNER, y sin esa clave NO cae a DATABASE_URL: aborta.
@@ -76,6 +79,7 @@ import re
 import sys
 import unicodedata
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -791,12 +795,54 @@ def _json_default(value):
         return str(value)
 
 
+def _canonical_detail(detail: Any) -> str:
+    """The detail as canonical JSON text, so key order or a jsonb that comes back
+    as text does not count as a change."""
+    if isinstance(detail, str):
+        detail = json.loads(detail)
+    return json.dumps(
+        detail or {}, ensure_ascii=False, default=_json_default, sort_keys=True
+    )
+
+
+def _instant(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
+    return value
+
+
+def row_differences(fc: Forecast, old: tuple) -> list[str]:
+    """The columns where `fc` differs from the stored row. old = (red, blue,
+    p_red, reason, detail, frozen_at, origin), as _existing() returns it.
+    frozen_at only counts when it was given: without --congelado-el the row
+    would get NOW(), and re-running the same load must stay a no-op."""
+    red, blue, p_red, reason, detail, frozen_at, origin = old
+    diffs = []
+    if (red, blue) != (fc.red_fighter_id, fc.blue_fighter_id):
+        diffs.append("esquinas")
+    if abs(float(p_red) - fc.p_red) >= SAME_P:
+        diffs.append("p %.4f -> %.4f" % (float(p_red), fc.p_red))
+    if (reason or None) != (fc.reason or None):
+        diffs.append("frase")
+    if _canonical_detail(detail) != _canonical_detail(fc.detail):
+        diffs.append("detalle")
+    if fc.frozen_at is not None and _instant(frozen_at) != _instant(fc.frozen_at):
+        diffs.append("congelado_el")
+    if origin != fc.origin:
+        diffs.append("origen")
+    return diffs
+
+
 def plan_writes(
     forecasts: list[Forecast],
     existing: dict[tuple[int, str], tuple],
     replace_rows: bool,
 ) -> tuple[list[Forecast], list[str]]:
-    """Which rows to send. existing = {(fight_id, source): (red, blue, p_red)}."""
+    """Which rows to send. existing = {(fight_id, source): (red, blue, p_red,
+    reason, detail, frozen_at, origin)}. EVERY column counts: with
+    --reemplazar a typo in the reason can be fixed even if p is the same."""
     to_write, notes = [], []
     for fc in forecasts:
         key = (fc.fight_id, fc.source)
@@ -806,21 +852,16 @@ def plan_writes(
             to_write.append(fc)
             notes.append("%s: nuevo" % label)
             continue
-        same = (old[0], old[1]) == (fc.red_fighter_id, fc.blue_fighter_id) and abs(
-            float(old[2]) - fc.p_red
-        ) < SAME_P
-        if same:
+        diffs = row_differences(fc, old)
+        if not diffs:
             notes.append("%s: igual que lo congelado, no se toca" % label)
         elif replace_rows:
             to_write.append(fc)
-            notes.append(
-                "%s: DISTINTO, se reemplaza (%.4f -> %.4f)"
-                % (label, float(old[2]), fc.p_red)
-            )
+            notes.append("%s: DISTINTO, se reemplaza (%s)" % (label, "; ".join(diffs)))
         else:
             notes.append(
-                "%s: DISTINTO de lo congelado (%.4f, ahora %.4f); NO se toca (usa --reemplazar)"
-                % (label, float(old[2]), fc.p_red)
+                "%s: DISTINTO de lo congelado (%s); NO se toca (usa --reemplazar)"
+                % (label, "; ".join(diffs))
             )
     return to_write, notes
 
@@ -870,10 +911,14 @@ def _existing(cur, fight_ids: list[int]) -> dict[tuple[int, str], tuple]:
     if not fight_ids:
         return {}
     cur.execute(
-        "SELECT fight_id, source, red_fighter_id, blue_fighter_id, p_red FROM fight_forecasts WHERE fight_id = ANY(%s)",
+        "SELECT fight_id, source, red_fighter_id, blue_fighter_id, p_red, reason,"
+        " detail, frozen_at, origin FROM fight_forecasts WHERE fight_id = ANY(%s)",
         (fight_ids,),
     )
-    return {(int(r[0]), r[1]): (r[2], r[3], float(r[4])) for r in cur.fetchall()}
+    return {
+        (int(r[0]), r[1]): (r[2], r[3], float(r[4])) + tuple(r[5:9])
+        for r in cur.fetchall()
+    }
 
 
 def _stored_for_event(cur, event_id: int) -> list[Forecast]:
