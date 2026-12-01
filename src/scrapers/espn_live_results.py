@@ -193,6 +193,12 @@ ESPN_PROVISIONAL_METHODS = tuple(
 # without this a draw on the prelims would hit the leaf ~1.000 times for the
 # rest of the night. Only DECIDED outcomes are remembered: an empty result is
 # asked again on the next pass, because ESPN may still publish it.
+# The 10-minute backup cron (live-results.yml -> main -> refresh_live_results)
+# ALSO writes draws and NCs: refresh_live_results always passes its session as
+# stats_session. Only the memo differs: each cron run is a fresh process, so it
+# asks the leaf again once per winnerless fight while the window lasts (~6 GETs
+# per hour and fight, harmless). Only callers of process_events without a
+# session (tests) skip the winnerless branch.
 _SEALED_WINNERLESS: dict[str, str] = {}
 
 
