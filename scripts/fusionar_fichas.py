@@ -185,8 +185,18 @@ BATCHES: dict[str, list[Merge | FieldFix]] = {
                 # ESPN 4333158 checked on 1-dec-2026: «Bruno Silva "Blindado"»,
                 # born 13/7/1989, Middleweight, Evolucao Thai.
                 "headshot_url": ESPN_HEADSHOT.format("4333158"),
-                # SILVA_BRUNO_L_06-06 is Bulldog's (1807 fought on 6-jun-2026).
-                "full_body_url": None,
+                # The 7007 carried Bulldog's SILVA_BRUNO_L_06-06 photo and his
+                # 88.9 leg reach. Never NULL them: enrich_fullbody (daily)
+                # refills any NULL of full_body_url / leg_reach_cm / trains_at
+                # from the slug of the NAME, without skipping repeated names,
+                # and /athlete/bruno-silva is Bulldog's page. Blindado's own
+                # values, ufc.com /athlete/bruno-silva-blindado on 1-dec-2026:
+                # hero photo of 30-mar-2024 (fight 4057), leg reach 42.00 in.
+                "full_body_url": (
+                    "https://www.ufc.com/images/styles/athlete_bio_full_body/s3/2024-10/4/"
+                    "SILVA_BRUNO_L_3-30.png?itok=6v11Ste_"
+                ),
+                "leg_reach_cm": Decimal("106.7"),
             },
         ),
     ],

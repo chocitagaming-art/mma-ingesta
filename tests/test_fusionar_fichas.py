@@ -20,6 +20,7 @@ import os
 import re
 import uuid
 from datetime import date, datetime, timezone
+from decimal import Decimal
 
 import pytest
 
@@ -224,6 +225,42 @@ def test_los_lotes_reales_son_validos():
     }
     assert not merged_ids & ff.NEVER_MERGE
     assert set(ff.BATCHES) == {"u-i6b", "u-i6c", "u-i6d"}
+
+
+def _field_fix(fighter_id: int) -> ff.FieldFix:
+    return next(
+        op for ops in ff.BATCHES.values() for op in ops
+        if isinstance(op, ff.FieldFix) and op.fighter.fighter_id == fighter_id
+    )
+
+
+def test_7007_lleva_la_foto_el_alcance_y_el_gimnasio_de_blindado():
+    # ufc.com /athlete/bruno-silva-blindado, read on 1-dec-2026: hero photo of
+    # his 30-mar-2024 fight (fight 4057, the 7007's), leg reach 42.00 in.
+    fields = _field_fix(7007).set_fields
+    assert fields["full_body_url"] == (
+        "https://www.ufc.com/images/styles/athlete_bio_full_body/s3/2024-10/4/"
+        "SILVA_BRUNO_L_3-30.png?itok=6v11Ste_"
+    )
+    assert fields["leg_reach_cm"] == Decimal("106.7")
+    assert fields["trains_at"] == "Evolucao Thai - Curitiba"
+
+
+def test_un_homonimo_que_conserva_el_nombre_no_queda_a_null_para_enrich_fullbody():
+    # enrich_fullbody (daily cron) picks every fighter with one of these three
+    # NULL, guesses the ufc.com slug from the NAME and does not skip repeated
+    # names: a NULL here on a homonym that keeps its name is refilled the next
+    # morning with the other person's page (that is how the 7007 got dirty).
+    enrich_fullbody_columns = ("full_body_url", "leg_reach_cm", "trains_at")
+    for ops in ff.BATCHES.values():
+        for op in ops:
+            if not isinstance(op, ff.FieldFix) or op.fighter.fighter_id not in ff.NEVER_MERGE:
+                continue
+            if "name" in op.set_fields:
+                continue  # a new name means a different slug
+            nulled = [c for c in enrich_fullbody_columns
+                      if c in op.set_fields and op.set_fields[c] is None]
+            assert nulled == [], f"{op.fighter.fighter_id} deja a NULL {nulled}"
 
 
 def test_campos_impuestos_solo_de_la_lista_blanca(fakedb):
