@@ -738,7 +738,8 @@ gh() {
     echo "gh $*" >> "$LOG"
     case "$MODO_LISTA" in
       falla) return 1 ;;
-      primera-falla) if [ ! -e "$MARCA_LISTA" ]; then : > "$MARCA_LISTA"; return 1; fi ;;
+      primera-falla)
+        if [ ! -e "$MARCA_LISTA" ]; then : > "$MARCA_LISTA"; return 1; fi ;;
     esac
     local vivos=0
     [ -n "$EN_CURSO" ] && vivos=$((vivos + 1))
@@ -979,7 +980,8 @@ def test_cualquier_patron_de_fallos_acaba_en_A_mas_B_o_en_rojo(tmp_path, workflo
 
     malos = []
     for (resp_a, resp_b, modo), linea in zip(casos, resultados):
-        campos = dict(par.split("=", 1) for par in linea.removeprefix("FIN ").split(" "))
+        pares = linea.removeprefix("FIN ").split(" ")
+        campos = dict(par.split("=", 1) for par in pares)
         caso = f"A=[{resp_a}] B=[{resp_b}] lista={modo}: {linea}"
         en_rojo = campos["rc"] != "0"
         bien = campos["en_curso"] == DURACION_A and campos["pendiente"] == DURACION_B
@@ -1009,4 +1011,67 @@ def test_la_funcion_de_reintento_es_la_misma_en_los_dos_pasos():
     assert copias[0].strip(), "la funcion de reintento esta vacia"
     assert copias[0] == copias[1], (
         "las dos copias de la funcion de reintento han divergido: cambia las dos"
+    )
+
+
+# ------------------------------- 8. lo que el despertador de Cloudflare dispara
+#
+# `despertador/worker.js` (x-i11) lanza workflows de este repo por
+# workflow_dispatch desde FUERA de GitHub, con su propio cron. Si alguien
+# renombra un workflow, o le pone un input obligatorio, el Worker empieza a
+# recibir 404 o 422 y nadie se entera hasta que falta un centinela un sabado.
+# Y nunca puede nombrar al bucle ni a la captura: eso solo lo decide el
+# centinela, despues de mirar si ya hay uno vivo.
+
+WORKER = RAIZ / "despertador" / "worker.js"
+NUNCA_DESDE_FUERA = {"live-event-loop.yml", "capture-live-samples.yml"}
+
+
+def _workflows_que_nombra_el_worker() -> set[str]:
+    codigo = "\n".join(
+        linea
+        for linea in WORKER.read_text(encoding="utf-8").splitlines()
+        if not linea.lstrip().startswith(("//", "*", "/*"))
+    )
+    return set(re.findall(r"""["']([\w.-]+\.yml)["']""", codigo))
+
+
+def test_el_despertador_nombra_justo_sus_tres_workflows():
+    assert _workflows_que_nombra_el_worker() == {
+        "live-sentinel.yml",
+        "refresh-faceoffs.yml",
+        "refresh-weighins.yml",
+    }
+
+
+def test_el_despertador_nunca_nombra_al_bucle_ni_a_la_captura():
+    prohibidos = _workflows_que_nombra_el_worker() & NUNCA_DESDE_FUERA
+    assert not prohibidos, (
+        f"despertador/worker.js nombra {sorted(prohibidos)}. El bucle y la "
+        "captura solo los lanza el centinela, tras contar los vivos: un "
+        "dispatch de fuera EXPULSA al relevo en cola (11-jul-2026)."
+    )
+
+
+@pytest.mark.parametrize("workflow", sorted(
+    {"live-sentinel.yml", "refresh-faceoffs.yml", "refresh-weighins.yml"}
+))
+def test_lo_que_despierta_el_worker_acepta_un_dispatch_sin_inputs(workflow):
+    """El Worker manda `{"ref": "main"}` y nada mas."""
+    assert workflow in _workflows_que_nombra_el_worker()
+    fichero = WORKFLOWS / workflow
+    assert fichero.is_file(), (
+        f"el despertador lanza {workflow} y ese fichero ya no existe: "
+        "renombralo tambien en despertador/worker.js y vuelve a desplegarlo."
+    )
+    datos = _yaml(fichero)
+    disparadores = datos.get("on", datos.get(True))
+    assert "workflow_dispatch" in disparadores, (
+        f"{workflow} ya no acepta workflow_dispatch: el despertador recibiria un 422."
+    )
+    entradas = (disparadores["workflow_dispatch"] or {}).get("inputs") or {}
+    obligatorias = [n for n, e in entradas.items() if (e or {}).get("required") is True]
+    assert not obligatorias, (
+        f"{workflow} tiene inputs obligatorios {obligatorias} y el despertador "
+        "no manda ninguno."
     )
