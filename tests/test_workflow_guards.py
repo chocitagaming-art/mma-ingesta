@@ -736,6 +736,18 @@ gh() {
   fi
   if [ "$1 $2" = "run list" ]; then
     echo "gh $*" >> "$LOG"
+    # Only the step's own workflow is modelled. In production a count of any
+    # other one (the sentinel itself is in progress) would read ">= 1" and take
+    # a rejected A for "it got in": fail loudly instead of answering.
+    local arg prev="" wf=""
+    for arg in "$@"; do
+      [ "$prev" = "-w" ] && wf="$arg"
+      prev="$arg"
+    done
+    if [ "$wf" != "$WF_ESPERADO" ]; then
+      echo "gh falso: run list de '$wf', el paso lanza '$WF_ESPERADO'" >&2
+      return 98
+    fi
     case "$MODO_LISTA" in
       falla) return 1 ;;
       primera-falla)
@@ -773,9 +785,10 @@ def _bash() -> str:
     return bash
 
 
-def _entorno(tmp_path: Path) -> dict[str, str]:
+def _entorno(tmp_path: Path, workflow: str) -> dict[str, str]:
     return {
         "PATH": os.environ["PATH"],
+        "WF_ESPERADO": workflow,
         "A": DURACION_A,
         "B": DURACION_B,
         "DUR_A": DURACION_A,
@@ -797,7 +810,7 @@ def _ejecutar_paso(
 ):
     """Ejecuta el `run` del paso que dispara `workflow` como lo haria Actions
     (`bash -e` con pipefail), con el `gh` falso de arriba."""
-    entorno = _entorno(tmp_path)
+    entorno = _entorno(tmp_path, workflow)
     entorno.update(RESP_A=resp_a, RESP_B=resp_b, MODO_LISTA=modo_lista)
     proceso = subprocess.run(
         [_bash(), "-eo", "pipefail", "-c",
@@ -885,6 +898,13 @@ def test_dispatch_aceptado_pero_respuesta_perdida_no_relanza(tmp_path, workflow)
     dispatches = _dispatches(lineas)
     assert len(dispatches) == 2, f"no tenia que repetir el A: {dispatches}"
     assert f"duration_minutes={DURACION_B}" in dispatches[1]
+    # The count that said "it got in" has to be of THIS workflow and of the
+    # runs that have not finished: counting the sentinel itself, or only the
+    # in_progress ones, would decide on the wrong runs.
+    recuentos = [linea for linea in lineas if linea.startswith("gh run list")]
+    assert len(recuentos) == 1, recuentos
+    assert f" -w {workflow} " in recuentos[0], recuentos[0]
+    assert 'select(.status != "completed")' in recuentos[0], recuentos[0]
     assert f"en_curso={DURACION_A} pendiente={DURACION_B} expulsados=0" in estado
     assert "si entro" in proceso.stdout
     assert "Directo lanzado" in escrito
@@ -945,7 +965,7 @@ def test_cualquier_patron_de_fallos_acaba_en_A_mas_B_o_en_rojo(tmp_path, workflo
     con el A en curso y el B pendiente. Y si el `gh run list` funciona, nunca
     hay un run de mas que expulse a nadie: eso es el "run doble"."""
     guion = _guion_del_paso(workflow)
-    entorno = _entorno(tmp_path)
+    entorno = _entorno(tmp_path, workflow)
     palabras = _palabras_de_un_dispatch()
     casos = [
         (resp_a, resp_b, modo)
