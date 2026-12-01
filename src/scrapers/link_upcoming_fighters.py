@@ -131,11 +131,15 @@ def _resolve(session, name: str) -> tuple[EspnAthlete, tuple[int, int, int]] | N
     🪤 NO AFLOJES ESTA BUSQUEDA POR NOMBRE. Se intento el 2-ago-2026 y salio
     mal en menos de una hora. La cartelera del 1087 decia "Jose Montanha da
     Silva" y ESPN no encuentra ese nombre; probando variantes mas cortas,
-    "Jose Montanha" SI devuelve un atleta (5351808) que ademas pasa
-    `token_subset_match`. Parece el mismo hombre y NO LO ES: el que pelea es
-    4389073, "Henrique da Silva Lopes", apodo "Montanha" — nacido en 1985 y no
-    en 1996, 5-2-0 y no 6-1-0. Lo zanja el calendario de ESPN, donde el evento
-    600060621 aparece en el de 4389073 y no en el del otro.
+    "Jose Montanha" devuelve un atleta (5351808) que pasa
+    `token_subset_match`, y por otra via aparecio 4389073 "Henrique da Silva
+    Lopes", apodo "Montanha". Son DOS personas distintas, y aqui se llego a
+    escribir que el que pelea era 4389073: era al reves. ufc.com
+    (/athlete/jose-montanha-da-silva, comprobado el 1-dic-2026: 7-1-0, Gile
+    Ribeiro Team, Nova Olimpia) es 5351808, nacido en 1996 (ficha 9115, la de
+    los combates). 4389073 nacio en 1985, va 5-2-0, no tiene combates UFC y su
+    ficha (9110) acabo con los datos de la otra copiados (tarea u-i6d).
+    Confundirlos ensucio dos fichas: eso es lo que cuesta un nombre parecido.
 
     Un nombre parecido no es una persona. Esta funcion CREA fichas y las suelda
     a un combate, asi que es una ruta de IDENTIDAD, y la politica del proyecto
