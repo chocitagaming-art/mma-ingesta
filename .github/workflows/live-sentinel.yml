@@ -229,19 +229,69 @@ jobs:
         run: |
           echo "Velada: $NOMBRE — job A $A min, job B $B min"
 
+          # >>> reintento (IDENTICO en "Lanzar el bucle" y "Lanzar la captura cruda"; un test lo exige)
+          # Un 502 suelto de la API dejaba la noche sin bucle o sin plan B: el
+          # centinela lanza UNA vez por velada. Uso: reintentar <vivos_si_entro> gh workflow run ...
+          # Hasta 3 intentos. Tras cada fallo espera (15, 30, 30 s) y MIRA con
+          # `gh run list` si el dispatch entro igual (GitHub lo acepta y la
+          # respuesta se pierde): si ya hay <vivos_si_entro> runs sin terminar
+          # (1 tras el A, 2 tras el B; el guard de arriba dejo 0), no se repite.
+          # Si no se puede contar, se reintenta igual y ya no se vuelve a fiar
+          # de los recuentos de este paso: dentro de esta secuencia un dispatch
+          # de mas solo SUSTITUYE al pendiente (el B expulsa al A' duplicado, el
+          # B' al B). Lo que pierde la velada es quedarse sin bucle. Probado
+          # sobre todas las combinaciones en tests/test_workflow_guards.py.
+          RECUENTO_FIABLE=1
+          reintentar() {
+            local umbral="$1" wf="$5" espera vivos
+            shift
+            for espera in 15 30 30; do
+              if "$@"; then return 0; fi
+              echo "::warning title=Centinela::Fallo el dispatch de $wf; en ${espera} s miro si entro igual"
+              sleep "$espera"
+              if [ "$RECUENTO_FIABLE" = 1 ] && vivos=$(gh run list -R "${{ github.repository }}" \
+                  -w "$wf" --limit 20 \
+                  --json status --jq '[.[] | select(.status != "completed")] | length'); then
+                if [ "$vivos" -ge "$umbral" ] 2>/dev/null; then
+                  echo "::warning title=Centinela::El dispatch de $wf si entro ($vivos runs vivos): no se repite"
+                  return 0
+                fi
+              else
+                RECUENTO_FIABLE=0
+                echo "::warning title=Centinela::Sin recuento fiable de $wf; se reintenta a ciegas"
+              fi
+            done
+            echo "::error title=Centinela::Fallaron los 3 intentos de lanzar $wf"
+            return 1
+          }
+          # <<< reintento
+
           # A y B al mismo grupo de concurrency: B queda EN COLA y arranca solo
           # cuando A muere. Son exactamente 1 en curso + 1 pendiente, que es el
           # maximo que GitHub admite. Un tercero cancelaria el relevo.
-          gh workflow run live-event-loop.yml -R "${{ github.repository }}" \
-            -f duration_minutes="$A" -f interval_seconds=20 -f dates=""
-          gh workflow run live-event-loop.yml -R "${{ github.repository }}" \
-            -f duration_minutes="$B" -f interval_seconds=20 -f dates=""
+          # Un A fallido NO impide lanzar el B: cada `reintentar` va dentro de un
+          # `&&`, que `bash -e` no corta. Medio directo es mejor que ninguno,
+          # pero entonces el paso sale en ROJO y notify-on-failure avisa.
+          OK_A=no; OK_B=no
+          reintentar 1 gh workflow run live-event-loop.yml -R "${{ github.repository }}" \
+            -f duration_minutes="$A" -f interval_seconds=20 -f dates="" && OK_A=si
+          reintentar 2 gh workflow run live-event-loop.yml -R "${{ github.repository }}" \
+            -f duration_minutes="$B" -f interval_seconds=20 -f dates="" && OK_B=si
 
-          {
-            echo "### Directo lanzado — bucle"
-            echo "- **$NOMBRE** (id $EVENT_ID)"
-            echo "- bucle A ${A} min + relevo B ${B} min, cada 20 s"
-          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$OK_A$OK_B" = sisi ]; then
+            {
+              echo "### Directo lanzado — bucle"
+              echo "- **$NOMBRE** (id $EVENT_ID)"
+              echo "- bucle A ${A} min + relevo B ${B} min, cada 20 s"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "### FALLO al lanzar el bucle"
+              echo "- **$NOMBRE** (id $EVENT_ID)"
+              echo "- bucle A ${A} min: $OK_A · relevo B ${B} min: $OK_B"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
       - name: Lanzar la captura cruda (plan B)
         # `!cancelled()` tambien aqui, y por el motivo mas fuerte de los dos: si
@@ -256,15 +306,64 @@ jobs:
         run: |
           # La captura cruda es el unico plan B real: si el bucle fallara, sin
           # ella la serie de la velada se pierde para siempre.
-          gh workflow run capture-live-samples.yml -R "${{ github.repository }}" \
-            -f duration_minutes="$A" -f interval_seconds=120 -f dates=""
-          gh workflow run capture-live-samples.yml -R "${{ github.repository }}" \
-            -f duration_minutes="$B" -f interval_seconds=120 -f dates=""
 
-          {
-            echo "### Directo lanzado — captura cruda"
-            echo "- captura A ${A} min + B ${B} min, cada 120 s"
-          } >> "$GITHUB_STEP_SUMMARY"
+          # >>> reintento (IDENTICO en "Lanzar el bucle" y "Lanzar la captura cruda"; un test lo exige)
+          # Un 502 suelto de la API dejaba la noche sin bucle o sin plan B: el
+          # centinela lanza UNA vez por velada. Uso: reintentar <vivos_si_entro> gh workflow run ...
+          # Hasta 3 intentos. Tras cada fallo espera (15, 30, 30 s) y MIRA con
+          # `gh run list` si el dispatch entro igual (GitHub lo acepta y la
+          # respuesta se pierde): si ya hay <vivos_si_entro> runs sin terminar
+          # (1 tras el A, 2 tras el B; el guard de arriba dejo 0), no se repite.
+          # Si no se puede contar, se reintenta igual y ya no se vuelve a fiar
+          # de los recuentos de este paso: dentro de esta secuencia un dispatch
+          # de mas solo SUSTITUYE al pendiente (el B expulsa al A' duplicado, el
+          # B' al B). Lo que pierde la velada es quedarse sin bucle. Probado
+          # sobre todas las combinaciones en tests/test_workflow_guards.py.
+          RECUENTO_FIABLE=1
+          reintentar() {
+            local umbral="$1" wf="$5" espera vivos
+            shift
+            for espera in 15 30 30; do
+              if "$@"; then return 0; fi
+              echo "::warning title=Centinela::Fallo el dispatch de $wf; en ${espera} s miro si entro igual"
+              sleep "$espera"
+              if [ "$RECUENTO_FIABLE" = 1 ] && vivos=$(gh run list -R "${{ github.repository }}" \
+                  -w "$wf" --limit 20 \
+                  --json status --jq '[.[] | select(.status != "completed")] | length'); then
+                if [ "$vivos" -ge "$umbral" ] 2>/dev/null; then
+                  echo "::warning title=Centinela::El dispatch de $wf si entro ($vivos runs vivos): no se repite"
+                  return 0
+                fi
+              else
+                RECUENTO_FIABLE=0
+                echo "::warning title=Centinela::Sin recuento fiable de $wf; se reintenta a ciegas"
+              fi
+            done
+            echo "::error title=Centinela::Fallaron los 3 intentos de lanzar $wf"
+            return 1
+          }
+          # <<< reintento
+
+          # Captura A y B a su propio grupo de concurrency, con la misma regla
+          # del unico pendiente que el bucle. Un A fallido no impide el B.
+          OK_A=no; OK_B=no
+          reintentar 1 gh workflow run capture-live-samples.yml -R "${{ github.repository }}" \
+            -f duration_minutes="$A" -f interval_seconds=120 -f dates="" && OK_A=si
+          reintentar 2 gh workflow run capture-live-samples.yml -R "${{ github.repository }}" \
+            -f duration_minutes="$B" -f interval_seconds=120 -f dates="" && OK_B=si
+
+          if [ "$OK_A$OK_B" = sisi ]; then
+            {
+              echo "### Directo lanzado — captura cruda"
+              echo "- captura A ${A} min + B ${B} min, cada 120 s"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "### FALLO al lanzar la captura cruda"
+              echo "- captura A ${A} min: $OK_A · captura B ${B} min: $OK_B"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
       - name: Ensayo — el plan y los dos recuentos, sin disparar
         # SIN el requisito de `hay_evento`, a diferencia de antes: un ensayo

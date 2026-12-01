@@ -40,12 +40,17 @@ LO QUE SE ROMPIO Y ESTO IMPIDE QUE VUELVA (noche del UFC 330, 15-ago-2026):
    que este workflow esta vigilado, el arreglo deja de casar SIN QUE NADA
    FALLE. La seccion 4 es lo unico que ata ese cabo.
 
-Estos tests leen el YAML, no lo ejecutan. No tocan la red ni la base de datos.
+Estos tests leen el YAML; solo la seccion 7 ejecuta el `run` de dos pasos, con
+un `gh` falso. No tocan la red ni la base de datos.
 """
 
 from __future__ import annotations
 
+import itertools
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -662,4 +667,346 @@ def test_nadie_cita_notify_on_failure_por_numero_de_linea():
         + "\n".join(culpables)
         + "\nCitalo por nombre: el job `notify`, el job `cerrar`, el paso "
         "`Abrir o comentar Issue de fallo`, su `on: workflow_run: workflows:`..."
+    )
+
+
+# ------------------------------------------- 7. el reintento de los dispatches
+#
+# Un `gh workflow run` que falla una vez (un 502 de la API, un corte de red del
+# runner) dejaba la velada sin bucle o sin plan B: el centinela solo lanza una
+# vez por velada y nadie vuelve a lanzar. Ahora cada dispatch pasa por una
+# funcion de reintento: 3 intentos, y tras cada fallo una espera (15, 30 y 30 s)
+# y un `gh run list` que mira si el dispatch "fallido" entro de verdad.
+#
+# POR QUE MIRAR ANTES DE REINTENTAR: si GitHub acepta el dispatch pero la
+# respuesta se pierde, reintentar a ciegas mete uno de mas en el grupo de
+# concurrency. Y si el `gh run list` falla, se reintenta igual: dentro de esta
+# secuencia de dos disparos un dispatch de mas solo SUSTITUYE al pendiente por
+# otro (el B expulsa al A' duplicado, o el B' al B). Lo que pierde la velada es
+# quedarse SIN bucle, no un duplicado. Los tests de abajo lo comprueban sobre
+# todas las combinaciones posibles.
+#
+# Estos tests SI ejecutan el `run` del paso, con bash y un `gh` y un `sleep`
+# falsos definidos como funciones: no tocan la red ni GitHub. El `gh` falso
+# lleva un MODELO del grupo de concurrency: uno en curso + un pendiente, y cada
+# dispatch aceptado con alguien ya en curso EXPULSA al pendiente.
+
+LANZAMIENTOS = {
+    "live-event-loop.yml": "20",
+    "capture-live-samples.yml": "120",
+}
+DURACION_A = "185"
+DURACION_B = "120"
+MARCA_INICIO = "# >>> reintento"
+MARCA_FIN = "# <<< reintento"
+
+# Respuestas del `gh workflow run` falso, una por intento:
+#   ok       GitHub lo acepta y la respuesta llega         (sale 0)
+#   perdida  GitHub lo acepta pero la respuesta se pierde  (sale 1)
+#   rechazo  GitHub no lo acepta                           (sale 1)
+# Cada dispatch (A o B, por su duracion) consume su propia cola; agotada, `ok`.
+# El `gh run list` falso cuenta los runs vivos del modelo, segun MODO_LISTA:
+#   ok | falla (siempre) | primera-falla (falla la primera vez y luego no).
+_GH_FALSO = r"""
+EN_CURSO=""; PENDIENTE=""; EXPULSADOS=0; DISPATCHES=0
+gh() {
+  if [ "$1 $2" = "workflow run" ]; then
+    DISPATCHES=$((DISPATCHES + 1))
+    echo "gh $*" >> "$LOG"
+    local arg dur="" resp
+    for arg in "$@"; do
+      case "$arg" in duration_minutes=*) dur="${arg#duration_minutes=}" ;; esac
+    done
+    if [ "$dur" = "$DUR_A" ]; then
+      resp="${RESP_A%% *}"; RESP_A="${RESP_A#"$resp"}"; RESP_A="${RESP_A# }"
+    else
+      resp="${RESP_B%% *}"; RESP_B="${RESP_B#"$resp"}"; RESP_B="${RESP_B# }"
+    fi
+    [ -n "$resp" ] || resp=ok
+    if [ "$resp" != rechazo ]; then
+      if [ -z "$EN_CURSO" ]; then
+        EN_CURSO="$dur"
+      else
+        [ -n "$PENDIENTE" ] && EXPULSADOS=$((EXPULSADOS + 1))
+        PENDIENTE="$dur"
+      fi
+    fi
+    [ "$resp" = ok ]
+    return
+  fi
+  if [ "$1 $2" = "run list" ]; then
+    echo "gh $*" >> "$LOG"
+    case "$MODO_LISTA" in
+      falla) return 1 ;;
+      primera-falla) if [ ! -e "$MARCA_LISTA" ]; then : > "$MARCA_LISTA"; return 1; fi ;;
+    esac
+    local vivos=0
+    [ -n "$EN_CURSO" ] && vivos=$((vivos + 1))
+    [ -n "$PENDIENTE" ] && vivos=$((vivos + 1))
+    echo "$vivos"
+    return 0
+  fi
+  echo "gh falso: llamada inesperada: $*" >&2
+  return 99
+}
+sleep() { echo "sleep $*" >> "$LOG"; }
+"""
+
+_ESTADO_FINAL = (
+    'trap \'echo "FIN rc=$? en_curso=$EN_CURSO pendiente=$PENDIENTE '
+    'expulsados=$EXPULSADOS dispatches=$DISPATCHES" >> "$RESULTADOS"\' EXIT\n'
+)
+
+
+def _guion_del_paso(workflow: str) -> str:
+    paso = _unico_paso_que_dispara(SENTINEL, workflow)
+    guion = paso["run"].replace("${{ github.repository }}", "dueno/repo")
+    assert "${{" not in guion, "el run tiene otra expresion que este test no sustituye"
+    return guion
+
+
+def _bash() -> str:
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("no hay bash en este equipo")
+    return bash
+
+
+def _entorno(tmp_path: Path) -> dict[str, str]:
+    return {
+        "PATH": os.environ["PATH"],
+        "A": DURACION_A,
+        "B": DURACION_B,
+        "DUR_A": DURACION_A,
+        "NOMBRE": "UFC de prueba",
+        "EVENT_ID": "42",
+        "GITHUB_STEP_SUMMARY": (tmp_path / "resumen.md").as_posix(),
+        "LOG": (tmp_path / "llamadas.log").as_posix(),
+        "RESULTADOS": (tmp_path / "resultados.log").as_posix(),
+        "MARCA_LISTA": (tmp_path / "marca-lista").as_posix(),
+    }
+
+
+def _ejecutar_paso(
+    tmp_path: Path,
+    workflow: str,
+    resp_a: str = "",
+    resp_b: str = "",
+    modo_lista: str = "ok",
+):
+    """Ejecuta el `run` del paso que dispara `workflow` como lo haria Actions
+    (`bash -e` con pipefail), con el `gh` falso de arriba."""
+    entorno = _entorno(tmp_path)
+    entorno.update(RESP_A=resp_a, RESP_B=resp_b, MODO_LISTA=modo_lista)
+    proceso = subprocess.run(
+        [_bash(), "-eo", "pipefail", "-c",
+         _GH_FALSO + _ESTADO_FINAL + _guion_del_paso(workflow)],
+        env=entorno,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    log = Path(entorno["LOG"])
+    resumen = Path(entorno["GITHUB_STEP_SUMMARY"])
+    lineas = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+    escrito = resumen.read_text(encoding="utf-8") if resumen.exists() else ""
+    estado = Path(entorno["RESULTADOS"]).read_text(encoding="utf-8").strip()
+    return proceso, lineas, escrito, estado
+
+
+def _dispatches(lineas: list[str]) -> list[str]:
+    return [linea for linea in lineas if linea.startswith("gh workflow run")]
+
+
+def _esperas(lineas: list[str]) -> list[str]:
+    return [linea for linea in lineas if linea.startswith("sleep")]
+
+
+@pytest.mark.parametrize("workflow", LANZAMIENTOS)
+def test_sin_fallos_lanza_lo_mismo_que_antes_y_no_espera(tmp_path, workflow):
+    """El reintento no cambia QUE se lanza: los dos dispatches, A y B, con sus
+    mismos parametros, ninguna espera y ni un `gh run list` de mas."""
+    proceso, lineas, escrito, estado = _ejecutar_paso(tmp_path, workflow)
+    intervalo = LANZAMIENTOS[workflow]
+
+    assert proceso.returncode == 0, proceso.stderr
+    assert lineas == [
+        f"gh workflow run {workflow} -R dueno/repo -f duration_minutes={DURACION_A} "
+        f"-f interval_seconds={intervalo} -f dates=",
+        f"gh workflow run {workflow} -R dueno/repo -f duration_minutes={DURACION_B} "
+        f"-f interval_seconds={intervalo} -f dates=",
+    ]
+    assert "Directo lanzado" in escrito
+    assert f"en_curso={DURACION_A} pendiente={DURACION_B}" in estado
+
+
+@pytest.mark.parametrize("workflow", LANZAMIENTOS)
+def test_dos_rechazos_se_reintentan_con_15_y_30_segundos(tmp_path, workflow):
+    """Un tropiezo de la API no se lleva la velada: al tercer intento entra."""
+    proceso, lineas, escrito, estado = _ejecutar_paso(
+        tmp_path, workflow, resp_a="rechazo rechazo ok"
+    )
+
+    assert proceso.returncode == 0, proceso.stderr
+    assert _esperas(lineas) == ["sleep 15", "sleep 30"]
+    dispatches = _dispatches(lineas)
+    assert len(dispatches) == 4, "3 intentos del A + 1 del B"
+    assert f"duration_minutes={DURACION_A}" in dispatches[2]
+    assert f"duration_minutes={DURACION_B}" in dispatches[3]
+    assert "Directo lanzado" in escrito
+    assert f"en_curso={DURACION_A} pendiente={DURACION_B} expulsados=0" in estado
+
+
+@pytest.mark.parametrize("workflow", LANZAMIENTOS)
+def test_tres_rechazos_de_todo_dejan_el_paso_en_rojo(tmp_path, workflow):
+    """Tres intentos por dispatch y no mas, y el paso FALLA: un verde aqui seria
+    mentir, y ademas el resumen no puede decir 'Directo lanzado'."""
+    proceso, lineas, escrito, _ = _ejecutar_paso(
+        tmp_path, workflow, resp_a="rechazo " * 9, resp_b="rechazo " * 9
+    )
+
+    assert proceso.returncode != 0
+    assert len(_dispatches(lineas)) == 6, "3 intentos del A + 3 del B"
+    assert _esperas(lineas) == ["sleep 15", "sleep 30", "sleep 30"] * 2
+    assert "Directo lanzado" not in escrito
+    assert "::error" in proceso.stdout
+
+
+@pytest.mark.parametrize("workflow", LANZAMIENTOS)
+def test_dispatch_aceptado_pero_respuesta_perdida_no_relanza(tmp_path, workflow):
+    """EL RUN DOBLE QUE EL PARCHE DEL 29-NOV NO MIRABA. GitHub registra el A
+    pero la respuesta no llega: el `gh run list` lo ve y el A no se repite."""
+    proceso, lineas, escrito, estado = _ejecutar_paso(
+        tmp_path, workflow, resp_a="perdida"
+    )
+
+    assert proceso.returncode == 0, proceso.stderr
+    dispatches = _dispatches(lineas)
+    assert len(dispatches) == 2, f"no tenia que repetir el A: {dispatches}"
+    assert f"duration_minutes={DURACION_B}" in dispatches[1]
+    assert f"en_curso={DURACION_A} pendiente={DURACION_B} expulsados=0" in estado
+    assert "si entro" in proceso.stdout
+    assert "Directo lanzado" in escrito
+
+
+@pytest.mark.parametrize("workflow", LANZAMIENTOS)
+def test_si_A_agota_intentos_igual_se_lanza_B_y_el_paso_sale_rojo(tmp_path, workflow):
+    """Con `bash -e`, si el A agotaba sus intentos el B no se lanzaba nunca.
+    Medio directo es mejor que ninguno, pero el paso tiene que salir en ROJO
+    para que notify-on-failure avise."""
+    proceso, lineas, escrito, estado = _ejecutar_paso(
+        tmp_path, workflow, resp_a="rechazo rechazo rechazo"
+    )
+
+    assert proceso.returncode != 0
+    dispatches = _dispatches(lineas)
+    assert len(dispatches) == 4, "3 intentos del A + 1 del B"
+    assert f"duration_minutes={DURACION_B}" in dispatches[3]
+    assert f"en_curso={DURACION_B} pendiente= " in estado
+    assert "::error" in proceso.stdout
+    assert "Directo lanzado" not in escrito
+
+
+@pytest.mark.parametrize("workflow", LANZAMIENTOS)
+def test_run_list_que_falla_reintenta(tmp_path, workflow):
+    """Si ni siquiera se puede contar, se reintenta igual: el duplicado que
+    pueda salir lo expulsa el B, y quedarse sin bucle no tiene arreglo."""
+    proceso, lineas, escrito, estado = _ejecutar_paso(
+        tmp_path, workflow, resp_a="rechazo", modo_lista="falla"
+    )
+
+    assert proceso.returncode == 0, proceso.stderr
+    assert len(_dispatches(lineas)) == 3, "2 intentos del A + 1 del B"
+    assert f"en_curso={DURACION_A} pendiente={DURACION_B}" in estado
+    assert "Directo lanzado" in escrito
+
+
+def _palabras_de_un_dispatch() -> list[str]:
+    """Todas las respuestas distintas que puede recibir UN dispatch en sus 3
+    intentos. Lo que venga despues del primer `ok` no se consume nunca, asi que
+    basta con: hasta dos fallos y un `ok`, o tres fallos (15 palabras)."""
+    fallos = ("perdida", "rechazo")
+    palabras = []
+    for n in range(3):
+        palabras += [" ".join((*p, "ok")) for p in itertools.product(fallos, repeat=n)]
+    palabras += [" ".join(p) for p in itertools.product(fallos, repeat=3)]
+    return palabras
+
+
+@pytest.mark.parametrize("workflow", LANZAMIENTOS)
+def test_cualquier_patron_de_fallos_acaba_en_A_mas_B_o_en_rojo(tmp_path, workflow):
+    """LA PROPIEDAD QUE IMPORTA, sobre TODAS las combinaciones: los 3 intentos
+    del A y los 3 del B, cada uno aceptado o rechazado y con la respuesta
+    entregada o perdida, y el `gh run list` funcionando, fallando siempre o
+    fallando solo la primera vez (15 x 15 x 3 = 675 casos).
+
+    En todos, o el paso sale en ROJO (y avisa), o el grupo acaba exactamente
+    con el A en curso y el B pendiente. Y si el `gh run list` funciona, nunca
+    hay un run de mas que expulse a nadie: eso es el "run doble"."""
+    guion = _guion_del_paso(workflow)
+    entorno = _entorno(tmp_path)
+    palabras = _palabras_de_un_dispatch()
+    casos = [
+        (resp_a, resp_b, modo)
+        for modo in ("ok", "falla", "primera-falla")
+        for resp_a in palabras
+        for resp_b in palabras
+    ]
+
+    # Todo en UN bash, con un subshell por caso: arrancar un bash por caso
+    # cuesta minutos en Windows. `paso` lleva su propio `set -eo pipefail`
+    # porque el bash de fuera no puede llevarlo (el primer rojo lo pararia).
+    cuerpo = ["paso() {", "set -eo pipefail", guion, "}"]
+    for n, (resp_a, resp_b, modo) in enumerate(casos):
+        cuerpo.append(
+            f"( RESP_A='{resp_a}'; RESP_B='{resp_b}'; MODO_LISTA='{modo}'; "
+            f"MARCA_LISTA=\"$MARCA_LISTA-{n}\"\n{_ESTADO_FINAL}paso ) > /dev/null 2>&1"
+        )
+    # A un fichero y no por `-c`: Windows corta la linea de ordenes a 32 KB.
+    guion_casos = tmp_path / "casos.sh"
+    # El `true` final: si no, el bash sale con el codigo del ultimo caso.
+    guion_casos.write_text(_GH_FALSO + "\n".join(cuerpo) + "\ntrue\n", encoding="utf-8")
+    proceso = subprocess.run(
+        [_bash(), guion_casos.as_posix()],
+        env=entorno,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert proceso.returncode == 0, proceso.stderr
+    resultados = Path(entorno["RESULTADOS"]).read_text(encoding="utf-8").splitlines()
+    assert len(resultados) == len(casos), proceso.stderr
+
+    malos = []
+    for (resp_a, resp_b, modo), linea in zip(casos, resultados):
+        campos = dict(par.split("=", 1) for par in linea.removeprefix("FIN ").split(" "))
+        caso = f"A=[{resp_a}] B=[{resp_b}] lista={modo}: {linea}"
+        en_rojo = campos["rc"] != "0"
+        bien = campos["en_curso"] == DURACION_A and campos["pendiente"] == DURACION_B
+        if not (en_rojo or bien):
+            malos.append(f"VERDE SIN A+B: {caso}")
+        if modo == "ok" and campos["expulsados"] != "0":
+            malos.append(f"RUN DOBLE con la lista sana: {caso}")
+        if int(campos["dispatches"]) > 6:
+            malos.append(f"mas de 3 intentos por dispatch: {caso}")
+
+    assert not malos, f"{len(malos)} casos mal:\n" + "\n".join(malos[:20])
+
+
+def test_la_funcion_de_reintento_es_la_misma_en_los_dos_pasos():
+    """Son dos pasos (bucle y captura) y en Actions cada paso es su propio
+    shell, asi que la funcion va copiada. Una copia que se arregla y la otra no
+    es como se quedo ciego el guard de la captura hasta el 16-ago."""
+    copias = []
+    for workflow in LANZAMIENTOS:
+        guion = _unico_paso_que_dispara(SENTINEL, workflow)["run"]
+        assert guion.count(MARCA_INICIO) == 1 and guion.count(MARCA_FIN) == 1, (
+            f"el paso que lanza {workflow} no tiene la funcion de reintento "
+            f"entre '{MARCA_INICIO}' y '{MARCA_FIN}'"
+        )
+        copias.append(guion.split(MARCA_INICIO, 1)[1].split(MARCA_FIN, 1)[0])
+
+    assert copias[0].strip(), "la funcion de reintento esta vacia"
+    assert copias[0] == copias[1], (
+        "las dos copias de la funcion de reintento han divergido: cambia las dos"
     )
