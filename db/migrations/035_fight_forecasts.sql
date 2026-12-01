@@ -33,6 +33,15 @@
 -- silencio. Si un script de limpieza o de fusión de fichas borra un combate o
 -- un luchador con pronóstico, fallará con la violación de la clave: hay que
 -- repuntar antes fight_forecasts (como se hace con fights y fight_stats).
+-- A 1-dic-2026 NINGUNO lo hace todavía, y hay que añadirlo antes de la primera
+-- fusión o limpieza posterior a cargar el archivo (u-i6f, en la tanda de
+-- fusiones): un UPDATE de red_fighter_id/blue_fighter_id del duplicado al que
+-- se conserva (con su prueba) en scripts/fusionar_fichas.py y en
+-- src/scrapers/merge_duplicate_fighters.py, consolidate_fighters.py y
+-- reconcile.py; y en src/scrapers/cleanup_orphan_fights.py y
+-- scripts/clean_duplicate_fights.py, si borran un combate con pronóstico, mover
+-- antes sus filas al combate que se queda. Si se repunta fights SIN repuntar
+-- esta tabla, la fila pasa a ser «otra pareja» y quien la lee la descarta.
 
 BEGIN;
 

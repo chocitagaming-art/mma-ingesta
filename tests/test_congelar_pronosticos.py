@@ -652,6 +652,22 @@ def test_migracion_035_aditiva_y_legible_por_la_web():
         assert peligrosa not in plano, peligrosa
 
 
+def test_la_035_nombra_los_scripts_que_deben_repuntarla():
+    # The FKs have no ON DELETE on purpose: a fighter merge or a fight cleanup
+    # with a frozen forecast fails until it repoints fight_forecasts. The
+    # header names them so u-i6f (and whoever touches them) cannot miss it.
+    cabecera = MIGRACION_035.read_text(encoding="utf-8").split("BEGIN;")[0]
+    for script in (
+        "fusionar_fichas.py",
+        "merge_duplicate_fighters.py",
+        "consolidate_fighters.py",
+        "reconcile.py",
+        "cleanup_orphan_fights.py",
+        "clean_duplicate_fights.py",
+    ):
+        assert script in cabecera, script
+
+
 def test_las_columnas_del_script_existen_en_la_035():
     sql = MIGRACION_035.read_text(encoding="utf-8").lower()
     for columna in cp.INSERT_COLUMNS:
