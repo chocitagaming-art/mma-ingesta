@@ -41,13 +41,21 @@ REGLAS (decididas por el dueno el 1-dic-2026)
 
 EL ARCHIVO (1089/1093/1099 y 1095/1096; la 1100 NO se carga: no hay pronostico)
   - 1089, 1093 y 1099: desde medicion_<N>.json, que es lo que ya se midio
-    (nuestro del jueves, modelo y bet365 del jueves sin margen) + los ficheros
-    del modelo de su carpeta modelo/ para las esquinas y el detalle.
+    (nuestro, modelo y bet365 sin margen) + los ficheros del modelo de su
+    carpeta modelo/ para las esquinas y el detalle.
   - 1095 y 1096: la version PUBLICADA (la de viernes-6nov en la 1095 y la final
     en la 1096, no la pre-revision): su linea «Cifras», card.json, odds.json
     (bet365 del VIERNES) y los ficheros del modelo. Los de prediccion-1095/
     modelo/ llevan los ids del 4-nov: se traducen con idmap_4nov_to_now.json y,
     ademas, cada fichero se comprueba por pareja y por probabilidad.
+  --congelado-el es OBLIGATORIO en `archivo` (sin el, cada fila quedaria con la
+  hora de la carga) y lleva zona horaria. Es el final de la captura de cuotas
+  de ese dia (captured_at_local de su odds.json; la 1095, el de viernes-6nov):
+    1089  2026-10-16T22:53:00+02:00  --momento viernes
+    1093  2026-10-22T22:32:00+02:00  --momento jueves
+    1095  2026-11-06T21:46:00+01:00  --momento viernes
+    1096  2026-11-13T21:58:00+01:00  --momento viernes
+    1099  2026-10-29T23:48:00+01:00  --momento jueves
   Las rutas se pasan como argumentos: este repo es publico y no lleva rutas
   privadas. Ejemplos (desde mma-ingesta, con D = la carpeta docs/ARCHIVO/veladas):
 
@@ -1013,6 +1021,23 @@ def _print_measure(forecasts: list[Forecast], fights: dict[int, DbFight]) -> Non
 
 
 # --------------------------------------------------------------------------- CLI
+def _iso_with_tz(value: str) -> str:
+    """argparse type for --congelado-el: ISO 8601 WITH its offset. A naive hour
+    would be read in the session's time zone, one more hour of doubt."""
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            "%r no es una fecha ISO 8601 con zona horaria "
+            "(p. ej. 2026-10-29T23:48:00+01:00)" % value
+        ) from None
+    if moment.tzinfo is None:
+        raise argparse.ArgumentTypeError(
+            "%r no lleva zona horaria (p. ej. +01:00)" % value
+        )
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="congelar_pronosticos",
@@ -1020,7 +1045,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="orden", required=True)
 
-    def common(p: argparse.ArgumentParser, writes: bool = True) -> None:
+    def common(
+        p: argparse.ArgumentParser, writes: bool = True, frozen_required: bool = False
+    ) -> None:
         p.add_argument("--evento", type=int, required=True)
         if writes:
             p.add_argument(
@@ -1037,8 +1064,15 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument(
                 "--congelado-el",
                 dest="congelado_el",
+                type=_iso_with_tz,
+                required=frozen_required,
                 default=None,
-                help="ISO 8601; por defecto, ahora",
+                help="ISO 8601 con zona horaria; "
+                + (
+                    "la hora de la captura de cuotas"
+                    if frozen_required
+                    else "por defecto, ahora"
+                ),
             )
 
     common(
@@ -1051,7 +1085,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--desde", required=True, help="JSON con fight_id, esquinas, p_red y reason"
     )
     archivo = sub.add_parser("archivo", help="una velada pasada desde sus ficheros")
-    common(archivo)
+    common(archivo, frozen_required=True)
     archivo.add_argument("--medicion", help="medicion_<N>.json (1089/1093/1099)")
     archivo.add_argument(
         "--pagina", help="la pagina PUBLICADA de la velada (1095/1096)"

@@ -859,3 +859,52 @@ def test_archivo_publicado_anota_el_id_viejo_del_fichero_del_modelo():
         "anchorFightIdAlGuardar": 18000,
     }
     assert modelo["context"]["anchorFightId"] == 18000, "no se toca el fichero leido"
+
+
+# --- 11. La hora de congelado del archivo -------------------------------------
+ARCHIVO_1099 = ["archivo", "--evento", "1099", "--medicion", "m.json"]
+ARCHIVO_1099 += ["--momento", "jueves"]
+
+
+def test_archivo_exige_congelado_el(capsys):
+    # Without it every archive row would get NOW(): the load day, not the forecast's.
+    with pytest.raises(SystemExit):
+        cp.build_parser().parse_args(ARCHIVO_1099)
+    assert "--congelado-el" in capsys.readouterr().err
+
+
+def test_archivo_con_congelado_el_se_acepta():
+    args = cp.build_parser().parse_args(
+        ARCHIVO_1099 + ["--congelado-el", "2026-10-29T23:48:00+01:00"]
+    )
+    assert args.congelado_el == "2026-10-29T23:48:00+01:00"
+
+
+@pytest.mark.parametrize("valor", ["2026-10-29T23:48:00", "29-oct a las 23:48"])
+def test_congelado_el_sin_zona_horaria_se_rechaza(valor, capsys):
+    # A naive hour would be read in the session's time zone: one more hour of doubt.
+    with pytest.raises(SystemExit):
+        cp.build_parser().parse_args(ARCHIVO_1099 + ["--congelado-el", valor])
+    assert "zona" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("orden", ["modelo", "casas"])
+def test_el_flujo_del_viernes_sigue_sin_congelado_el(orden):
+    assert (
+        cp.build_parser().parse_args([orden, "--evento", "1105"]).congelado_el is None
+    )
+
+
+def test_el_docstring_da_la_hora_de_cada_velada_del_archivo():
+    # End of that day's odds capture (odds.json, captured_at_local).
+    for evento, hora in {
+        1089: "2026-10-16T22:53:00+02:00",
+        1093: "2026-10-22T22:32:00+02:00",
+        1095: "2026-11-06T21:46:00+01:00",
+        1096: "2026-11-13T21:58:00+01:00",
+        1099: "2026-10-29T23:48:00+01:00",
+    }.items():
+        linea = [
+            ln for ln in cp.__doc__.splitlines() if ln.strip().startswith(str(evento))
+        ]
+        assert any(hora in ln for ln in linea), (evento, hora)
