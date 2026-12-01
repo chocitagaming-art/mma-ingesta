@@ -37,6 +37,9 @@ everything, backup included):
   5. 0 rows may still point to the duplicate (every FK column, dynamic) and
      only then the duplicate is deleted; table totals must have dropped by
      exactly the planned collisions, and the pair's expectations must hold.
+A field fix (``FieldFix``, no merge) backs up its row and sets its fields;
+with ``espn_id`` it also gives that id to a record that has none, after
+checking no other record holds it, and clears espn_history_checked_at.
 
 WHAT THE DRY RUN DOES (default): a READ ONLY session. Same checks, per-table
 counts (duplicate / keeper / collisions), the keeper's fields before and
@@ -146,6 +149,11 @@ class FieldFix:
     task: str
     fighter: Identity
     set_fields: dict[str, Any]
+    # ESPN athlete id for a record that has none (checked by hand). Not in
+    # set_fields because espn_id is an identity key: it gets its own checks
+    # (no other record holds it, this one has no other) and clears
+    # espn_history_checked_at so the history cron sweeps the career.
+    espn_id: str | None = None
 
 
 ESPN_HEADSHOT = "https://a.espncdn.com/i/headshots/mma/players/full/{}.png"
@@ -198,6 +206,12 @@ BATCHES: dict[str, list[Merge | FieldFix]] = {
                 ),
                 "leg_reach_cm": Decimal("106.7"),
             },
+            # Same ESPN 4333158 as the headshot. Nobody holds it (as espn_id
+            # or as espn source_id, 1-dec-2026). Without it link_upcoming,
+            # which looks fighters up by espn_id, would create a new
+            # espn/4333158 record the next time he is booked (the road that
+            # created the 9152), and the ESPN history cron skips him.
+            espn_id="4333158",
         ),
     ],
     # Keeper = the ufcstats record (its (source, source_id) is the importer's
@@ -309,6 +323,8 @@ def validate_operations(ops: list[Merge | FieldFix]) -> list[str]:
         else:
             label = str(op.fighter.fighter_id)
             fields = op.set_fields
+            if op.espn_id is not None and not re.fullmatch(r"[0-9]+", op.espn_id):
+                errors.append(f"{label}: espn_id {op.espn_id!r} no es un id de ESPN")
         bad = set(fields) - ALLOWED_FIELDS
         if bad:
             errors.append(f"{label}: campos no permitidos {sorted(bad)}")
@@ -392,6 +408,15 @@ def _set_statement(fighter_id: int, values: dict[str, Any]) -> tuple[str, dict]:
     )
 
 
+def _espn_id_statement(fighter_id: int, espn_id: str) -> tuple[str, dict]:
+    return (
+        "-- fusion:set_espn_id\nUPDATE fighters SET espn_id = %(espn)s, "
+        "espn_history_checked_at = NULL, updated_at = now() "
+        "WHERE id = %(id)s AND espn_id IS NULL RETURNING id",
+        {"id": fighter_id, "espn": espn_id},
+    )
+
+
 def _backup_statements(
     ids: list[int], lote: str, bak_day: str, tables: dict[str, tuple[str, ...]]
 ) -> list[tuple[str, str, dict, str]]:
@@ -448,6 +473,22 @@ def _shared_fights(cur, dup: int, keep: int) -> list[int]:
         {"dup": dup, "keep": keep},
     )
     return [row[0] for row in cur.fetchall()]
+
+
+def _espn_id_problems(cur, fighter_id: int, espn_id: str, current: str | None) -> list[str]:
+    """Why ``espn_id`` cannot be given to ``fighter_id`` (empty list = OK)."""
+    problems = []
+    if current is not None:
+        problems.append(f"{fighter_id} ya tiene el espn_id {current}; no se le pone {espn_id}")
+    cur.execute(
+        "-- fusion:espn_owner\nSELECT id FROM fighters WHERE id <> %(id)s AND "
+        "(espn_id = %(espn)s OR (source = 'espn' AND source_id = %(espn)s)) ORDER BY id",
+        {"id": fighter_id, "espn": espn_id},
+    )
+    owners = [row[0] for row in cur.fetchall()]
+    if owners:
+        problems.append(f"el espn_id {espn_id} ya es de {owners}")
+    return problems
 
 
 def _live_events(cur) -> list[tuple]:
@@ -571,13 +612,18 @@ def plan_operation(cur, op: Merge | FieldFix) -> dict:
         before = _fighter_row(cur, ident.fighter_id)
         after = dict(before or {})
         after.update(op.set_fields)
-        sql, params = _set_statement(ident.fighter_id, op.set_fields)
-        bad_sql = [e for e in [_explain(cur, sql, params)] if e]
+        statements = [_set_statement(ident.fighter_id, op.set_fields)]
+        if op.espn_id is not None:
+            problems += _espn_id_problems(cur, ident.fighter_id, op.espn_id, (before or {}).get("espn_id"))
+            after["espn_id"] = op.espn_id
+            statements.append(_espn_id_statement(ident.fighter_id, op.espn_id))
+        bad_sql = [e for e in (_explain(cur, s, p) for s, p in statements) if e]
         problems += [f"SQL inválida: {e}" for e in bad_sql]
         return {
             "tarea": op.task, "tipo": "correccion", "ficha": ident.fighter_id,
             "nombre": (before or {}).get("name"), "cambios": _diff(before, after),
-            "sql_validadas": 1 - len(bad_sql), "sql_total": 1, "problemas": problems,
+            "sql_validadas": len(statements) - len(bad_sql), "sql_total": len(statements),
+            "problemas": problems,
         }
 
     dup, keep = op.duplicate.fighter_id, op.keeper.fighter_id
@@ -651,10 +697,18 @@ def apply_operation(cur, op: Merge | FieldFix, *, lote: str, bak_day: str) -> di
         if problems:
             raise Abort("; ".join(problems))
         before = _fighter_row(cur, ident.fighter_id)
+        if op.espn_id is not None:
+            problems = _espn_id_problems(cur, ident.fighter_id, op.espn_id, (before or {}).get("espn_id"))
+            if problems:
+                raise Abort("; ".join(problems))
         for create, insert, params, _ in _backup_statements([ident.fighter_id], lote, bak_day, {}):
             cur.execute(create)
             cur.execute(insert, params)
         cur.execute(*_set_statement(ident.fighter_id, op.set_fields))
+        if op.espn_id is not None:
+            cur.execute(*_espn_id_statement(ident.fighter_id, op.espn_id))
+            if cur.rowcount != 1:
+                raise Abort(f"el espn_id {op.espn_id} no se pudo poner a {ident.fighter_id}")
         after = _fighter_row(cur, ident.fighter_id)
         return {"tarea": op.task, "tipo": "correccion", "ficha": ident.fighter_id,
                 "cambios": _diff(before, after or {})}

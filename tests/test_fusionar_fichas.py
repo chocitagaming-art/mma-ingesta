@@ -70,6 +70,8 @@ def make_responder(
     fk_columns=None,
     leftover=0,
     deleted_fighters=1,
+    espn_owners=(),
+    row=None,
 ):
     """Postgres stand-in keyed on the ``-- fusion:<tag>`` comment each query of
     the script carries. Every count answers 0 unless told otherwise."""
@@ -102,7 +104,12 @@ def make_responder(
         if tag == "delete_fighter":
             return [(1,)] * deleted_fighters
         if tag == "fighter_row":
-            return [tuple(None for _ in ff.FIGHTER_COLUMNS)]
+            values = row or {}
+            return [tuple(values.get(c) for c in ff.FIGHTER_COLUMNS)]
+        if tag == "espn_owner":
+            return [(o,) for o in espn_owners]
+        if tag == "set_espn_id":
+            return [(params["id"],)]
         if tag in ("count", "total", "conflicts"):
             return [(0,)]
         return []
@@ -261,6 +268,66 @@ def test_un_homonimo_que_conserva_el_nombre_no_queda_a_null_para_enrich_fullbody
             nulled = [c for c in enrich_fullbody_columns
                       if c in op.set_fields and op.set_fields[c] is None]
             assert nulled == [], f"{op.fighter.fighter_id} deja a NULL {nulled}"
+
+
+def test_7007_recibe_el_espn_id_de_blindado():
+    # Without it, link_upcoming (which looks fighters up by espn_id) would
+    # create a new espn/4333158 record the next time Blindado is booked, the
+    # same road that created the 9152; and the ESPN history cron skips him.
+    assert _field_fix(7007).espn_id == "4333158"
+
+
+def test_espn_id_de_una_correccion_son_solo_digitos():
+    bad = ff.FieldFix(task="t", fighter=ff.Identity(1, ("X",), date(2000, 1, 1)),
+                      set_fields={}, espn_id="4333158 OR 1=1")
+    assert any("espn_id" in e for e in ff.validate_operations([bad]))
+
+
+BLINDADO_FIX = ff.FieldFix(
+    task="u-i6b",
+    fighter=ff.Identity(7007, ("Bruno Silva",), date(1989, 7, 13)),
+    set_fields={"nickname": "Blindado"},
+    espn_id="4333158",
+)
+BLINDADO_ID = {7007: ("Bruno Silva", date(1989, 7, 13))}
+
+
+def test_correccion_pone_el_espn_id_y_anula_el_sello_del_historial(fakedb):
+    conn, result, error = _apply(fakedb, make_responder(identities=BLINDADO_ID), BLINDADO_FIX)
+    assert error is None
+    ws = writes(conn)
+    espn = [i for i, s in enumerate(ws) if _tag(s) == "set_espn_id"]
+    assert len(espn) == 1
+    sql = ws[espn[0]]
+    assert re.search(r"espn_id\s*=", sql) and re.search(r"espn_history_checked_at\s*=\s*NULL", sql)
+    backups = [i for i, s in enumerate(ws) if "fusion_bak_" in s]
+    assert backups and max(backups) < espn[0], "the backup goes before any write"
+    params = next(p for cur in conn.cursors for s, p in cur.executed if _tag(s) == "set_espn_id")
+    assert params["espn"] == "4333158" and params["id"] == 7007
+
+
+def test_correccion_aborta_si_otra_ficha_tiene_ese_espn_id(fakedb):
+    responder = make_responder(identities=BLINDADO_ID, espn_owners=(9999,))
+    conn, _, error = _apply(fakedb, responder, BLINDADO_FIX)
+    assert isinstance(error, ff.Abort) and "9999" in str(error)
+    assert writes(conn) == []
+
+
+def test_correccion_aborta_si_la_ficha_ya_tiene_otro_espn_id(fakedb):
+    responder = make_responder(identities=BLINDADO_ID, row={"espn_id": "1234567"})
+    conn, _, error = _apply(fakedb, responder, BLINDADO_FIX)
+    assert isinstance(error, ff.Abort) and "1234567" in str(error)
+    assert writes(conn) == []
+
+
+def test_ensayo_de_correccion_valida_el_espn_id(fakedb):
+    conn = fakedb.Connection(make_responder(identities=BLINDADO_ID, espn_owners=(9999,)))
+    with conn.cursor() as cur:
+        plan = ff.plan_operation(cur, BLINDADO_FIX)
+    assert plan["cambios"]["espn_id"] == [None, "4333158"]
+    assert plan["sql_total"] == 2
+    assert any("9999" in p for p in plan["problemas"])
+    assert writes(conn) == []
 
 
 def test_campos_impuestos_solo_de_la_lista_blanca(fakedb):
@@ -612,6 +679,30 @@ def test_pg_comprobacion_fk_dinamica(pgcur):
     pgcur.execute("CREATE TABLE fight_predictions (id SERIAL, fighter_id INTEGER REFERENCES fighters(id))")
     with pytest.raises(ff.Abort, match="fight_predictions"):
         ff.apply_operation(pgcur, _merge(), lote="t", bak_day="20990101")
+
+
+@pg
+def test_pg_correccion_pone_espn_id_y_sello_a_null(pgcur):
+    pgcur.execute("UPDATE fighters SET espn_history_checked_at = now() WHERE id = %s", (OTHER,))
+    fix = ff.FieldFix(
+        task="t", fighter=ff.Identity(OTHER, ("Bruno Silva",), date(1989, 7, 13)),
+        set_fields={"leg_reach_cm": Decimal("106.7")}, espn_id="4333158",
+    )
+    ff.apply_operation(pgcur, fix, lote="t", bak_day="20990101")
+    pgcur.execute("SELECT espn_id, espn_history_checked_at, leg_reach_cm FROM fighters WHERE id = %s", (OTHER,))
+    assert pgcur.fetchone() == ("4333158", None, Decimal("106.7"))
+    assert _one(pgcur, "SELECT count(*) FROM fusion_bak_20990101_fighters WHERE id = %s", (OTHER,)) == 1
+
+
+@pg
+def test_pg_correccion_no_roba_un_espn_id_ajeno(pgcur):
+    fix = ff.FieldFix(
+        task="t", fighter=ff.Identity(OTHER, ("Bruno Silva",), date(1989, 7, 13)),
+        set_fields={}, espn_id="3895544",  # the DUP's
+    )
+    with pytest.raises(ff.Abort, match=str(DUP)):
+        ff.apply_operation(pgcur, fix, lote="t", bak_day="20990101")
+    assert _one(pgcur, "SELECT espn_id FROM fighters WHERE id = %s", (OTHER,)) is None
 
 
 @pg
