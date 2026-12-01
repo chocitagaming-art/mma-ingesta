@@ -80,8 +80,11 @@ BACKFILL_WINDOW_DAYS = 60
 # (ESPN_PROVISIONAL_METHODS lo incluye): ufcstats SÍ lo escribe tal cual cuando
 # no detalla el golpe — hay 6 peleas consolidadas así. Meterlo daría un falso
 # positivo permanente en cada KO, y una alerta que grita siempre no avisa nunca.
+# 'NC' SÍ entra (x-i8): lo escribe el directo en un «sin resultado» y ufcstats
+# pone 'CNC' u 'Overturned', nunca 'NC' (1-dic-2026: 0 filas 'NC' en la base).
+# Un 'NC' pasado el margen es un sin resultado que la consolidación no afinó.
 NEVER_FROM_UFCSTATS = tuple(
-    m for m in ESPN_PROVISIONAL_METHODS if m in ("Decision", "Submission")
+    m for m in ESPN_PROVISIONAL_METHODS if m in ("Decision", "Submission", "NC")
 )
 
 # El estelar es la pelea de MENOR bout_order (1 = cierra la noche). Si está
@@ -260,7 +263,7 @@ def main() -> None:
             print(f"{OK} ninguno")
 
         # --- D. Método provisional ----------------------------------------
-        print("\nD. MÉTODO SIN AFINAR ('Decision'/'Submission' a secas)")
+        print("\nD. MÉTODO SIN AFINAR ('Decision'/'Submission' a secas o 'NC')")
         cur.execute(
             f"""
             SELECT e.id, e.event_date, CURRENT_DATE - e.event_date,

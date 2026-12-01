@@ -228,6 +228,20 @@ def test_post_event_review_does_not_flag_a_dq_as_unrefined():
     assert "DQ" not in NEVER_FROM_UFCSTATS
 
 
+def test_post_event_review_flags_a_live_nc_that_was_never_refined():
+    """x-i8: el directo escribe 'NC' en un «sin resultado», y ufcstats NUNCA lo
+    escribe tal cual: pone 'CNC' u 'Overturned' (1-dic-2026: 33 'CNC', 41
+    'Overturned' y 0 'NC' en la base). Si la consolidación no llega a cambiarlo
+    (el evento no aparece o falla el emparejamiento), ese 'NC' se queda para
+    siempre, y la revisión post-evento tiene que decirlo como «método sin
+    afinar», igual que un 'Decision' a secas.
+    """
+    from scripts.post_event_review import NEVER_FROM_UFCSTATS
+
+    assert "NC" in ESPN_PROVISIONAL_METHODS  # sin esto el test no mide nada
+    assert "NC" in NEVER_FROM_UFCSTATS
+
+
 # -------------------------------------------------------------------- dates
 
 
