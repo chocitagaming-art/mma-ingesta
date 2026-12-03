@@ -35,13 +35,33 @@
 -- repuntar antes fight_forecasts (como se hace con fights y fight_stats).
 -- A 1-dic-2026 NINGUNO lo hace todavía, y hay que añadirlo antes de la primera
 -- fusión o limpieza posterior a cargar el archivo (u-i6f, en la tanda de
--- fusiones): un UPDATE de red_fighter_id/blue_fighter_id del duplicado al que
--- se conserva (con su prueba) en scripts/fusionar_fichas.py y en
--- src/scrapers/merge_duplicate_fighters.py, consolidate_fighters.py y
--- reconcile.py; y en src/scrapers/cleanup_orphan_fights.py y
--- scripts/clean_duplicate_fights.py, si borran un combate con pronóstico, mover
--- antes sus filas al combate que se queda. Si se repunta fights SIN repuntar
--- esta tabla, la fila pasa a ser «otra pareja» y quien la lee la descarta.
+-- fusiones). Si se repunta fights SIN repuntar esta tabla, la fila pasa a ser
+-- «otra pareja» y quien la lee la descarta.
+--
+-- Lista completa (grep de DELETE FROM fights/fighters en todo mma-ingesta,
+-- 3-dic-2026; ninguno lo lanza un cron, todos son a mano):
+--   Borran un LUCHADOR (repuntar red_fighter_id/blue_fighter_id del duplicado
+--   al que se conserva, con su prueba, o negarse si tiene pronóstico):
+--     - scripts/fusionar_fichas.py (rama t1/fusion): ya aborta solo, porque
+--       lee de pg_constraint las claves ajenas a fighters y fight_forecasts no
+--       está en HANDLED_COLUMNS. Hay que añadirla ahí.
+--     - src/scrapers/merge_duplicate_fighters.py:192
+--     - src/scrapers/consolidate_fighters.py:126 (_delete_fighter) y :267
+--     - src/scrapers/reconcile.py:415
+--     - src/scrapers/cleanup_data_quality.py:312 (con --apply; el cron
+--       qa-data-coverage lo corre SIN --apply, en ensayo)
+--     - src/scrapers/cleanup_non_espn.py:169
+--   Borran un COMBATE (mover antes sus filas al combate que se queda, o
+--   saltarse los combates con pronóstico):
+--     - src/scrapers/cleanup_orphan_fights.py:42
+--     - scripts/clean_duplicate_fights.py:153
+--     - src/scrapers/cleanup_non_espn.py:150
+--     - src/scrapers/consolidate_fighters.py:120 (todos los combates del
+--       luchador que borra, antes de borrarlo)
+--     - src/scrapers/repositories/fights.py:39 delete_upcoming_fights
+--       (LEGADO: nadie la llama; refresh_upcoming ya cancela en vez de borrar)
+--   Nadie cambia el id de un combate o de un luchador (sin UPDATE ... SET id),
+--   y nadie borra events (fights.event_id no lleva CASCADE en la 001).
 
 BEGIN;
 
