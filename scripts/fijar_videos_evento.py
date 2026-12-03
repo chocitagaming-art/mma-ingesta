@@ -112,6 +112,8 @@ import sys
 from dataclasses import dataclass
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from src.scrapers.identity import BOT_USER_AGENT
+
 # Same guard the other operator scripts carry (event_readiness, live_watch,
 # post_event_review, repair_incomplete_round_stats). It is NOT cosmetic here:
 # every line this script prints is a YouTube title, and UFC titles routinely
@@ -139,7 +141,7 @@ _LENGTH_SECONDS_RE = re.compile(r'"lengthSeconds"\s*:\s*"(\d{1,6})"')
 
 OEMBED_ENDPOINT = "https://www.youtube.com/oembed"
 WATCH_URL = "https://www.youtube.com/watch?v={video_id}"
-_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; mma-ingesta/1.0)"}
+_HEADERS = {"User-Agent": BOT_USER_AGENT}
 
 # Columns of `events` this script reads and may write, by act. The names come
 # from migrations 022 (faceoff_video_id), 027 (the live pair), 029 (the faceoff

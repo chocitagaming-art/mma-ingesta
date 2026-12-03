@@ -55,6 +55,7 @@ from bs4 import BeautifulSoup
 
 from .config import get_settings
 from .db import connect
+from .identity import BOT_USER_AGENT
 from .logging_config import configure_logging
 from .matching import IDENTITY_THRESHOLD, fold, fuzzy_match
 from .repositories.events import _significant_tokens
@@ -480,7 +481,7 @@ def main() -> None:
 
     settings = get_settings()
     session = requests.Session()
-    session.headers.update({"User-Agent": settings.user_agent})
+    session.headers.update({"User-Agent": BOT_USER_AGENT})
 
     def fetch_json(params: dict) -> dict:
         time.sleep(settings.request_delay_seconds)

@@ -68,6 +68,7 @@ import requests
 
 from .config import get_settings
 from .db import connect
+from .identity import BOT_USER_AGENT
 from .logging_config import configure_logging
 from .matching import strip_accents
 from .repositories.events import set_event_faceoff_video, set_event_weighin_video
@@ -80,7 +81,7 @@ UFC_CHANNEL_ID = "UCvgfXK4nTYKudb0rFR6noLA"
 RSS_URL = "https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
 _ATOM = "{http://www.w3.org/2005/Atom}"
 _YT = "{http://www.youtube.com/xml/schemas/2015}"
-_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; mma-ingesta/1.0)"}
+_HEADERS = {"User-Agent": BOT_USER_AGENT}
 
 _FACEOFF_RE = re.compile(r"face-?offs?\b", re.IGNORECASE)
 _UFC_NUM_RE = re.compile(r"\bufc\s*(\d{2,4})\b", re.IGNORECASE)

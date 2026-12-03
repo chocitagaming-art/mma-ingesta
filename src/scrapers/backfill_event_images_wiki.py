@@ -39,6 +39,7 @@ from bs4 import BeautifulSoup
 from .backfill_event_images import TargetEvent, get_target_events, new_session
 from .config import Settings, get_settings
 from .db import connect
+from .identity import BOT_USER_AGENT
 from .logging_config import configure_logging
 from .matching import strip_accents
 from .repositories.events import set_event_image
@@ -49,7 +50,7 @@ WIKI_API = "https://en.wikipedia.org/w/api.php"
 WIKI_ARTICLE = "https://en.wikipedia.org/wiki/{title}"
 # Wikipedia asks robots to identify themselves. The project's public bot
 # identity, never a personal address (the repo is public) [i0].
-WIKI_HEADERS = {"User-Agent": "MMAStatusBot/1.0 (+https://mmastatus.app)"}
+WIKI_HEADERS = {"User-Agent": BOT_USER_AGENT}
 
 _UFC_NUM_RE = re.compile(r"\bufc\s*(\d{2,4})\b", re.IGNORECASE)
 _ROMAN = {"ii": 2, "iii": 3, "iv": 4, "v": 5}

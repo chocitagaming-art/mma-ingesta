@@ -19,6 +19,7 @@ from anthropic import Anthropic
 from .config import get_settings
 from .db import connect
 from .http_browser import fetch_url
+from .identity import BOT_USER_AGENT
 from .logging_config import configure_logging
 from .matching import IDENTITY_THRESHOLD, alnum_name as _normalize_name, ratio
 from .repositories.fighters import FighterMatchRecord, get_all_fighters
@@ -331,7 +332,7 @@ OG_IMAGE_RES = (
         re.IGNORECASE,
     ),
 )
-_OG_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; mma-ingesta/1.0; +https://ufcstats.com)"}
+_OG_HEADERS = {"User-Agent": BOT_USER_AGENT}
 
 
 def pick_image_url(
