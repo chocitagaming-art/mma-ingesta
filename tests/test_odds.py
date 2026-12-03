@@ -90,6 +90,26 @@ _ALIAS_BOUTS = {
         ("Cam Rowston", 2.30),
         {"Abusupyian Magomedov": 1.65, "Cam Rowston": 2.30},
     ),
+    # Event 1105 (5-dec-2026), names read from The Odds API on 3-dec: three
+    # bouts went unpriced because of these spellings. Made-up prices.
+    "machado-garry": (
+        21246,
+        ("Ian Machado Garry", 1.40),
+        ("Yaroslav Amosov", 3.00),
+        {"Ian Garry": 1.40, "Yaroslav Amosov": 3.00},
+    ),
+    "tulio-park": (
+        21253,
+        ("Marco Tulio", 1.90),
+        ("JunYong Park", 1.95),
+        {"Jun Yong Park": 1.95, "Marco Tulio Silva": 1.90},
+    ),
+    "sosa": (
+        21256,
+        ("Abdul Hussein", 2.10),
+        ("Hecher Sosa", 1.75),
+        {"Enrique Hecher Sosa": 1.75, "Abdul Hussein": 2.10},
+    ),
 }
 
 

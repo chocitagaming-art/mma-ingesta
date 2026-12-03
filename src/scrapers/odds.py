@@ -52,6 +52,11 @@ NAME_ALIASES: dict[str, str] = {
     # full given names (fold_ratio 0.848 and 0.824 against what we store).
     "ramazonbek temirov": "Ramazan Temirov",
     "abusupyian magomedov": "Abus Magomedov",
+    # UFC Fight Night 1105 (5-dec-2026), read from The Odds API on 3-dec:
+    # 0.692, 0.786 and 0.733 against what we store.
+    "ian garry": "Ian Machado Garry",
+    "marco tulio silva": "Marco Tulio",
+    "enrique hecher sosa": "Hecher Sosa",
 }
 
 
