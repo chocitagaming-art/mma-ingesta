@@ -49,6 +49,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sys
 
 import psycopg2
 from collections import Counter
@@ -67,7 +68,7 @@ from .fight_officials import (
     scores_by_person,
     update_fight_referee,
 )
-from .http import UfcStatsClient
+from .http import UfcStatsChallengeError, UfcStatsClient
 from .logging_config import configure_logging
 from .parsers.events import parse_events_index
 from .parsers.fights import (
@@ -812,6 +813,13 @@ def backfill(
                     _fill_event(connection, client, settings, event_id, bouts, detail_url, counts, dry_run)
                     if not dry_run:
                         connection.commit()
+                except UfcStatsChallengeError:
+                    # A block is not one broken event: every page after this one
+                    # gets the same challenge. Stop and let main() end the run
+                    # red with its ::error line, instead of a green run that
+                    # consolidated nothing.
+                    rollback_seguro(connection)
+                    raise
                 except Exception as exc:  # noqa: BLE001 - keep going to the next event
                     rollback_seguro(connection)
                     counts["event_errors"] += 1
@@ -840,7 +848,20 @@ def main() -> None:
         ),
     )
     args = parser.parse_args()
-    counts = backfill(dry_run=args.dry_run, limit=args.limit, historico=args.historico)
+    try:
+        counts = backfill(
+            dry_run=args.dry_run, limit=args.limit, historico=args.historico
+        )
+    except UfcStatsChallengeError as exc:
+        # Stays red (nothing was consolidated) but says why in one line that
+        # GitHub shows on the run page, instead of a bare traceback. The ESPN
+        # winners/methods already in the DB are untouched.
+        LOGGER.error("UFCStats blocked the run: %s", exc)
+        print(
+            "::error title=UFCStats bloqueado::No se pudo pasar el reto anti-robots "
+            f"de UFCStats, no se ha consolidado nada. {exc}"
+        )
+        sys.exit(1)
     keys = [
         "events_candidate", "events_matched", "events_unmatched",
         "bouts_filled", "bouts_unmatched", "stats_rows", "stats_unmatched", "stats_empty",
