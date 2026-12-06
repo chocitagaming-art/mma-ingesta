@@ -45,9 +45,10 @@ CATEGORIES = {
 # as a browser. Measured 6-dic-2026 with MMAStatusBot/1.0: ESPN Deportes 200
 # (34 items), Marca 200 (50), UFC Español 200 (30), and the article pages 200
 # for og:image. If one blocks the bot again, see _BLOCK_STATUSES: it is
-# skipped with a WARNING and counted, not impersonated. UFC Español is a Drupal RSS with
-# Spanish day/month abbreviations in pubDate (see _spanish_rfc822_to_english)
-# and NO images in the feed — its articles fall through to fetch_og_image.
+# skipped with a WARNING and counted, not impersonated. UFC Español is a
+# Drupal RSS with Spanish day/month abbreviations in pubDate (see
+# _spanish_rfc822_to_english) and NO images in the feed — its articles fall
+# through to fetch_og_image.
 # 🪤 Marca froze rss/mma.xml on 6-nov-2026 (it still serves the same 50 old
 # items, so the 0-articles alarm never fires) and moved UFC to
 # rss/combates-ufc.xml — same CDN, same /combates-ufc/ article URLs, so the
@@ -100,7 +101,9 @@ def scrape_news(max_articles: int = 100) -> Counter:
         exact_name_index = _build_exact_name_index(fighters)
         normalized_name_index = _build_normalized_name_index(fighters)
         existing_urls = get_existing_news_urls(connection)
-        articles, fetched_by_source = fetch_feed_articles(max_articles=max_articles, counts=counts)
+        articles, fetched_by_source = fetch_feed_articles(
+            max_articles=max_articles, counts=counts
+        )
         counts["fetched"] = len(articles)
         for source, fetched in fetched_by_source.items():
             counts[f"fetched_{source}"] = fetched
@@ -219,16 +222,19 @@ def fetch_feed_articles(
     """
     articles: list[FeedArticle] = []
     fetched_by_source: dict[str, int] = {source: 0 for source, _ in RSS_FEEDS}
+    blocked_sources: list[str] = []
     per_feed_limit = max(25, max_articles // len(RSS_FEEDS) + 5)
     for source, url in RSS_FEEDS:
         try:
             response = requests.get(url, headers=_RSS_HEADERS, timeout=20)
             if _is_bot_block(response):
                 LOGGER.warning(
-                    "Fuente %s bloquea al bot (HTTP %s): se sigue sin ella, sin suplantar un navegador",
+                    "Fuente %s bloquea al bot (HTTP %s): se sigue sin ella, "
+                    "sin suplantar un navegador",
                     source,
                     response.status_code,
                 )
+                blocked_sources.append(source)
                 if counts is not None:
                     counts[f"blocked_{source}"] += 1
                 continue
@@ -255,6 +261,13 @@ def fetch_feed_articles(
     if not articles:
         # A block page / empty body parses "cleanly" to 0 entries; without this
         # guard the workflow ends GREEN with "fetched": 0 and nobody notices.
+        # The run summary never prints when this raises, so the error itself
+        # names the feeds that refused the bot (the [d-ua] degradation).
+        if blocked_sources:
+            raise RuntimeError(
+                "0 articles parsed from RSS feeds - bloquean al bot: "
+                + ", ".join(blocked_sources)
+            )
         raise RuntimeError("0 articles parsed from RSS feeds - upstream blocked or format changed")
     articles.sort(key=lambda item: item.published_at or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
     deduped: list[FeedArticle] = []
@@ -399,7 +412,9 @@ def pick_image_url(
     return de_la_pagina or feed_image
 
 
-def fetch_og_image(url: str, timeout: int = 10, counts: Counter | None = None) -> str | None:
+def fetch_og_image(
+    url: str, timeout: int = 10, counts: Counter | None = None
+) -> str | None:
     """Fetch an article page and return its og:image / twitter:image, if any.
 
     UFC Español's feed carries no images, so EVERY image for that source comes
@@ -412,7 +427,8 @@ def fetch_og_image(url: str, timeout: int = 10, counts: Counter | None = None) -
         response = requests.get(url, headers=_OG_HEADERS, timeout=timeout)
         if _is_bot_block(response):
             LOGGER.warning(
-                "og:image: %s bloquea al bot (HTTP %s): la noticia entra sin la foto de la página",
+                "og:image: %s bloquea al bot (HTTP %s): la noticia entra "
+                "sin la foto de la página",
                 urlsplit(url).netloc,
                 response.status_code,
             )

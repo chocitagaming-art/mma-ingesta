@@ -144,6 +144,8 @@ def test_rankings_only_read_the_english_ufc_com_page():
 def test_spanish_headers_are_not_mapped_so_ufcespanol_must_stay_out():
     """The reason for the pin above: a Spanish header maps to nothing."""
     counts = Counter()
-    html = _division_html("Peso mosca", "Alexandre Pantoja", ["Brandon Royval", "Manel Kape"])
+    html = _division_html(
+        "Peso mosca", "Alexandre Pantoja", ["Brandon Royval", "Manel Kape"]
+    )
     assert _parse_rankings(html, counts) == []
     assert counts["unmapped_divisions"] == 1

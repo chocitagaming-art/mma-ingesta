@@ -2,7 +2,8 @@
 
 ufcstats only publishes completed events (and main.py filters <=2025), so the DB
 has zero upcoming events. This reads ufc.com/events (server-rendered, same source
-used for rankings; ufcespanol.com returns Varnish 403), which is a two-level site:
+used for rankings; ufcespanol.com no longer 403s the bot, but it labels
+everything in Spanish, see rankings.RANKINGS_SOURCES), a two-level site:
   - the listing (#events-list-upcoming) gives each event's slug, headliner, start
     timestamps, venue/location and ticket link, but only "LastName vs LastName" bout
     labels;

@@ -56,9 +56,9 @@ REQUEST_DELAY_SECONDS = 0.5
 # score 0.958-1.0 on the ring, Dan Severn 0.269, photos without alpha 0).
 RING_TRANSPARENT_MIN = 0.90
 
-# The bot's identity, as every ufc.com reader uses [d-ua]. 🪤 And NOT a browser's Accept:
-# ufc.com negotiates the format, and with 'image/avif' in Accept it re-encodes
-# the PNG as a lossy AVIF whose alpha is noisy at the edges. Measured 18-oct-2026
+# The bot's identity, as every ufc.com reader uses [d-ua].
+# 🪤 And NOT a browser's Accept: ufc.com negotiates the format, and with
+# 'image/avif' in Accept it re-encodes the PNG as a lossy AVIF whose alpha is noisy at the edges. Measured 18-oct-2026
 # on Ronda Rousey's headshot: PNG ring 1.0 (cutout), AVIF ring 0.896 (framed by
 # mistake). '*/*' gets the original file, which is what the alpha rule is for.
 _HEADERS = {

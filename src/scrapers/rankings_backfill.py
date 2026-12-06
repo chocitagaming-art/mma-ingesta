@@ -64,7 +64,9 @@ def monthly_snapshots(
     last_error: Exception | None = None
     for attempt in range(retries):
         try:
-            response = requests.get(CDX_URL, params=params, timeout=timeout)
+            response = requests.get(
+                CDX_URL, params=params, headers=PAGE_HEADERS, timeout=timeout
+            )
             if response.status_code == 200:
                 rows = response.json()
                 return [row[1] for row in rows[1:]]  # row 0 is the column header

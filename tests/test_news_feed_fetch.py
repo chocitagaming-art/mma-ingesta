@@ -121,7 +121,9 @@ def test_fetch_introduces_itself_as_the_bot_and_returns_articles(monkeypatch):
     [(403, b"Forbidden"), (401, b""), (429, b"slow down"), (202, b"")],
     ids=["403", "401", "429", "202-empty"],
 )
-def test_a_source_that_blocks_the_bot_degrades_with_warning_and_counter(monkeypatch, caplog, capsys, status, body):
+def test_a_source_that_blocks_the_bot_degrades_with_warning_and_counter(
+    monkeypatch, caplog, capsys, status, body
+):
     """The rule's other half: blocked -> WARNING + blocked_<source>, never a
     browser disguise. 202 with an empty body is how ESPN Deportes blocked."""
 
@@ -134,15 +136,23 @@ def test_a_source_that_blocks_the_bot_degrades_with_warning_and_counter(monkeypa
     counts = Counter()
 
     with caplog.at_level(logging.WARNING, logger=news.LOGGER.name):
-        articles, fetched_by_source = news.fetch_feed_articles(max_articles=10, counts=counts)
+        articles, fetched_by_source = news.fetch_feed_articles(
+            max_articles=10, counts=counts
+        )
 
     assert len(articles) == 2
     assert fetched_by_source["ESPN Deportes"] == 0
     assert counts["blocked_ESPN Deportes"] == 1
     assert counts["blocked_Marca"] == 0
-    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert any("ESPN Deportes" in m and "bloquea al bot" in m and str(status) in m for m in warnings), warnings
-    assert "::warning::Fuente ESPN Deportes devolvió 0 artículos" in capsys.readouterr().out
+    warnings = [
+        r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+    ]
+    assert any(
+        "ESPN Deportes" in m and "bloquea al bot" in m and str(status) in m
+        for m in warnings
+    ), warnings
+    out = capsys.readouterr().out
+    assert "::warning::Fuente ESPN Deportes devolvió 0 artículos" in out
 
 
 def test_a_server_error_is_not_counted_as_a_block(monkeypatch):
@@ -160,7 +170,14 @@ def test_a_server_error_is_not_counted_as_a_block(monkeypatch):
 
 
 def test_summary_reports_blocked_sources_and_blocked_og_images():
-    counts = Counter({"fetched": 2, "fetched_Marca": 2, "blocked_ESPN Deportes": 1, "og_image_blocked": 3})
+    counts = Counter(
+        {
+            "fetched": 2,
+            "fetched_Marca": 2,
+            "blocked_ESPN Deportes": 1,
+            "og_image_blocked": 3,
+        }
+    )
     summary = json.loads(news._build_summary(counts))
     assert summary["blocked_by_source"] == {"ESPN Deportes": 1}
     assert summary["og_image_blocked"] == 3
@@ -173,20 +190,31 @@ def test_og_image_fetch_introduces_itself_as_the_bot(monkeypatch):
 
     def fake_get(url, headers=None, timeout=None):
         seen["headers"] = headers
-        return FakeResponse(200, b'<meta property="og:image" content="https://img/x.jpg">')
+        return FakeResponse(
+            200, b'<meta property="og:image" content="https://img/x.jpg">'
+        )
 
     monkeypatch.setattr(news.requests, "get", fake_get)
-    assert news.fetch_og_image("https://www.ufcespanol.com/news/x") == "https://img/x.jpg"
+    image = news.fetch_og_image("https://www.ufcespanol.com/news/x")
+    assert image == "https://img/x.jpg"
     assert seen["headers"]["User-Agent"] == BOT_USER_AGENT
 
 
 def test_og_image_blocked_degrades_with_warning_and_counter(monkeypatch, caplog):
-    monkeypatch.setattr(news.requests, "get", lambda url, headers=None, timeout=None: FakeResponse(403, b"no"))
+    monkeypatch.setattr(
+        news.requests,
+        "get",
+        lambda url, headers=None, timeout=None: FakeResponse(403, b"no"),
+    )
     counts = Counter()
     with caplog.at_level(logging.WARNING, logger=news.LOGGER.name):
-        assert news.fetch_og_image("https://www.ufcespanol.com/news/x", counts=counts) is None
+        image = news.fetch_og_image(
+            "https://www.ufcespanol.com/news/x", counts=counts
+        )
+    assert image is None
     assert counts["og_image_blocked"] == 1
-    assert any("www.ufcespanol.com" in r.getMessage() and "403" in r.getMessage() for r in caplog.records)
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("www.ufcespanol.com" in m and "403" in m for m in messages)
 
 
 @pytest.mark.parametrize("body", [b"", BLOCK_HTML], ids=["empty-body", "block-html"])
@@ -232,6 +260,39 @@ def test_all_feeds_failing_raises_after_warning_each_source(monkeypatch, capsys)
     out = capsys.readouterr().out
     for source, _ in news.RSS_FEEDS:
         assert f"::warning::Fuente {source} devolvió 0 artículos" in out
+
+
+def test_all_feeds_blocked_names_the_blocked_sources_in_the_error(monkeypatch):
+    """If EVERY feed blocks the bot (the real risk from GitHub Actions IPs),
+    the run stays red, but the error must say it was a block to the bot and
+    which sources: main() never gets to print the summary in that case."""
+    monkeypatch.setattr(
+        news.requests,
+        "get",
+        lambda url, headers=None, timeout=None: FakeResponse(403),
+    )
+    with pytest.raises(RuntimeError) as excinfo:
+        news.fetch_feed_articles(max_articles=10, counts=Counter())
+    message = str(excinfo.value)
+    assert message.startswith("0 articles parsed from RSS feeds")
+    assert "bloquean al bot" in message
+    for source, _ in news.RSS_FEEDS:
+        assert source in message
+
+
+def test_only_the_feeds_that_blocked_are_named_in_the_error(monkeypatch):
+    def fake_get(url, headers=None, timeout=None):
+        if "espn" in url:
+            return FakeResponse(403)
+        return FakeResponse(200, b"")
+
+    monkeypatch.setattr(news.requests, "get", fake_get)
+    with pytest.raises(RuntimeError) as excinfo:
+        news.fetch_feed_articles(max_articles=10)
+    message = str(excinfo.value)
+    assert "bloquean al bot: ESPN Deportes" in message
+    assert "Marca" not in message
+    assert "UFC Español" not in message
 
 
 def test_ufcespanol_feed_parses_spanish_dates_and_has_no_feed_images(monkeypatch):
