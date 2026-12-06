@@ -171,25 +171,47 @@ class UfcStatsClient:
     def _looks_like_challenge(self, html: str) -> bool:
         return "Checking your browser" in html and 'xhr.open(\'POST\',"/__c"' in html
 
+    @staticmethod
+    def _challenge_target(html: str) -> str | None:
+        """The hex prefix the proof-of-work hash must start with.
+
+        Two page formats seen in the wild:
+          - until ~2026-11: ``target=new Array(N+1).join('0')`` (N zeros);
+          - since ~2026-11-27: a literal string, ``target="00"`` (Issue #157).
+        """
+        literal = re.search(r"""(?<![\w'"])target\s*=\s*["']([0-9a-f]+)["']""", html)
+        if literal:
+            return literal.group(1)
+        array_join = re.search(
+            r"(?<![\w'\"])target\s*=\s*new Array\((\d+)\+1\)\.join\('0'\)", html
+        )
+        if array_join:
+            return "0" * int(array_join.group(1))
+        return None
+
     def _solve_challenge(self, page_url: str, html: str) -> None:
-        nonce_match = re.search(r'var nonce="([^"]+)"', html)
-        zeros_match = re.search(r"target\s*=\s*new Array\((\d+)\+1\)\.join\('0'\)", html)
-        if not nonce_match or not zeros_match:
+        # The lookbehind skips the quoted form field ('nonce='+...) in xhr.send.
+        nonce_match = re.search(r"""(?<![\w'"])nonce\s*=\s*["']([^"']+)["']""", html)
+        target = self._challenge_target(html)
+        if not nonce_match or not target:
             raise RuntimeError("Unable to parse UFCStats anti-bot challenge.")
         nonce = nonce_match.group(1)
-        zeros = int(zeros_match.group(1))
-        target = "0" * zeros
+        width = len(target)
         prefix = f"{nonce}:"
         n = 0
-        while hashlib.sha256(f"{prefix}{n}".encode("utf-8")).hexdigest()[:zeros] != target:
+        while hashlib.sha256(f"{prefix}{n}".encode("utf-8")).hexdigest()[:width] != target:
             n += 1
         challenge_url = urljoin(page_url, "/__c")
+        # ufcstats.com now 301s to https://www.ufcstats.com: the POST goes to the
+        # host that served the challenge, so Origin must be that host too.
+        parsed_page = urlparse(page_url)
+        origin = f"{parsed_page.scheme}://{parsed_page.netloc}"
         response = self._session.post(
             challenge_url,
             data={"nonce": nonce, "n": n},
             headers={
                 "Content-Type": "application/x-www-form-urlencoded",
-                "Origin": "http://ufcstats.com",
+                "Origin": origin,
                 "Referer": page_url,
                 "X-Requested-With": "XMLHttpRequest",
             },

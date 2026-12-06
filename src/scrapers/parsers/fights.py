@@ -51,11 +51,32 @@ class ParsedRoundStats:
     stats: dict[str, int | None]
 
 
+def card_rows(soup: BeautifulSoup) -> list:
+    """The fight rows of a ufcstats event card.
+
+    Until ~2026-11 each row was ``<tr data-link="http://ufcstats.com/fight-details/X">``;
+    since then it is ``<tr data-href="/fight-details/X">`` (relative). Both are
+    accepted; the page's ``<body data-link="home">`` is not a row.
+    """
+    return [
+        row
+        for row in soup.select("tr[data-link], tr[data-href]")
+        if "/fight-details/" in (row.get("data-link") or row.get("data-href") or "")
+    ]
+
+
+def card_row_detail_url(row) -> str | None:
+    """Absolute fight-details URL of a card row, in the historical
+    ``http://ufcstats.com/fight-details/X`` form whichever attribute carries it."""
+    raw = row.get("data-link") or row.get("data-href")
+    return urljoin(BASE_URL, raw) if raw else None
+
+
 def parse_event_fights(soup: BeautifulSoup, settings: Settings) -> list[FightPageRecord]:
     fights: list[FightPageRecord] = []
     seen: set[str] = set()
-    for row in soup.select("tr[data-link]"):
-        detail_url = urljoin(BASE_URL, row.get("data-link"))
+    for row in card_rows(soup):
+        detail_url = card_row_detail_url(row)
         if detail_url in seen:
             continue
         seen.add(detail_url)
@@ -211,6 +232,12 @@ def parse_fight_stats(soup: BeautifulSoup) -> list[ParsedFightStats]:
 
 
 _ROUND_MARKER_RE = re.compile(r"round\s+(\d+)", re.IGNORECASE)
+# The "Round N" separator of a per-round table. Until ~2026-11 it was a
+# <thead class="...__table-row_type_head"> next to the data row; since then it is
+# a <tbody class="b-fight-details__table-row_type_head"> and the round's data row
+# sits in the following <tbody> (Issue #157).
+_ROUND_MARKER_CLASS = "b-fight-details__table-row_type_head"
+_ROUND_MARKER_SELECTOR = f"thead.{_ROUND_MARKER_CLASS}, tbody.{_ROUND_MARKER_CLASS}"
 
 
 def parse_fight_stats_rounds(soup: BeautifulSoup) -> list[ParsedRoundStats]:
@@ -228,7 +255,7 @@ def parse_fight_stats_rounds(soup: BeautifulSoup) -> list[ParsedRoundStats]:
     overall = _find_stats_table(tables, "KD") or (tables[0] if tables else None)
     if overall is None:
         return []
-    markers = overall.select("thead.b-fight-details__table-row_type_head")
+    markers = overall.select(_ROUND_MARKER_SELECTOR)
     if not markers:
         return []  # totals-only table: no per-round breakdown on this page
     rows = _data_rows(overall)
@@ -269,10 +296,14 @@ def _round_number_for_row(row, row_index: int) -> int:
     """Round of a per-round data row: nearest preceding "Round N" marker.
 
     The per-round table interleaves ``<thead class="...__table-row_type_head">
-    <th>Round N</th></thead>`` with the data rows inside one tbody. Falls back
-    to the row's 1-based document position when no marker precedes it.
+    <th>Round N</th></thead>`` with the data rows inside one tbody (old markup),
+    or puts each round's row in its own ``<tbody>`` right after a
+    ``<tbody class="...__table-row_type_head">`` marker (since ~2026-11). Falls
+    back to the row's 1-based document position when no marker precedes it.
     """
     marker = row.find_previous_sibling("thead")
+    if marker is None and row.parent is not None and row.parent.name == "tbody":
+        marker = row.parent.find_previous_sibling("tbody", class_=_ROUND_MARKER_CLASS)
     if marker is not None:
         match = _ROUND_MARKER_RE.search(marker.get_text(" ", strip=True))
         if match:

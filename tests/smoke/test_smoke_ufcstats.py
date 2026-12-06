@@ -15,7 +15,11 @@ import pytest
 from src.scrapers.http import UfcStatsClient
 from src.scrapers.main import EVENTS_URL as COMPLETED_INDEX_URL
 from src.scrapers.parsers.events import parse_events_index
-from src.scrapers.parsers.fights import parse_event_fights
+from src.scrapers.parsers.fights import (
+    parse_event_fights,
+    parse_fight_stats,
+    parse_fight_stats_rounds,
+)
 
 
 pytestmark = pytest.mark.smoke
@@ -61,9 +65,8 @@ def test_events_index_parses(index_records):
     )
 
 
-def test_event_fights_parse(
-    index_records, ufcstats_client, smoke_settings, retry_fetch
-):
+@pytest.fixture(scope="module")
+def recent_event(index_records, ufcstats_client, retry_fetch):
     _, records = index_records
     # The index's first row can be the NEXT (not yet fought) event; pick the
     # most recent event that has already happened so results/corners exist.
@@ -81,12 +84,17 @@ def test_event_fights_parse(
         lambda: ufcstats_client.fetch(recent.detail_url),
         attempts=1,  # see index_records: the client already retries internally
     )
+    return recent, detail
+
+
+def test_event_fights_parse(recent_event, smoke_settings):
+    recent, detail = recent_event
     fights = parse_event_fights(detail.soup, smoke_settings)
     assert len(fights) >= MIN_EVENT_FIGHTS, (
         f"PARSER BREAK: event page {recent.detail_url} ({recent.event.name!r}) arrived "
         f"({len(detail.html)} chars) but parse_event_fights extracted only "
-        f"{len(fights)} fights (threshold {MIN_EVENT_FIGHTS}) — the tr[data-link] "
-        f"card table markup likely changed"
+        f"{len(fights)} fights (threshold {MIN_EVENT_FIGHTS}) — the card rows "
+        f"(tr[data-href] / tr[data-link]) markup likely changed"
     )
     with_ids = [f for f in fights if f.red_source_id and f.blue_source_id]
     assert len(with_ids) >= MIN_EVENT_FIGHTS, (
@@ -94,3 +102,42 @@ def test_event_fights_parse(
         f"both corner source_ids (threshold {MIN_EVENT_FIGHTS}) — the "
         f"/fighter-details/ links inside the card rows likely changed"
     )
+
+
+def test_fight_details_parse(
+    recent_event, ufcstats_client, smoke_settings, retry_fetch
+):
+    """The headliner's fight-details page: totals, per-round rows and winner.
+
+    Added for Issue #157: the 2026-11 redesign also moved the "Round N"
+    markers (thead -> tbody) and only this page shows it; the event-card
+    smoke above stayed blind to it.
+    """
+    recent, detail = recent_event
+    fights = parse_event_fights(detail.soup, smoke_settings)
+    if not fights:
+        pytest.skip("no card parsed; test_event_fights_parse reports it")
+    headliner = fights[0]
+    page = retry_fetch(
+        f"GET {headliner.detail_url}",
+        lambda: ufcstats_client.fetch(headliner.detail_url),
+        attempts=1,
+    )
+    totals = parse_fight_stats(page.soup)
+    assert len(totals) == 2 and all(t.fighter_source_id for t in totals), (
+        f"PARSER BREAK: fight page {headliner.detail_url} arrived ({len(page.html)} "
+        f"chars) but parse_fight_stats found {len(totals)} fighters — the stats "
+        f"table (table.b-fight-details__table, header 'KD') markup likely changed"
+    )
+    rounds = parse_fight_stats_rounds(page.soup)
+    assert len(rounds) >= 2, (
+        f"PARSER BREAK: fight page {headliner.detail_url} ({headliner.end_round} "
+        f"rounds on the card) but parse_fight_stats_rounds extracted {len(rounds)} "
+        f"rows — the 'Round N' markers (b-fight-details__table-row_type_head) "
+        f"likely changed"
+    )
+    if headliner.end_round:
+        assert max(r.round for r in rounds) == headliner.end_round, (
+            f"PARSER BREAK: per-round rows reach round {max(r.round for r in rounds)} "
+            f"but the card says the fight ended in round {headliner.end_round}"
+        )
