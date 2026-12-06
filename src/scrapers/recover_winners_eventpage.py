@@ -48,7 +48,11 @@ from .config import get_settings
 from .db import connect
 from .http import UfcStatsClient
 from .parsers.events import parse_events_index
-from .parsers.fights import _extract_column_values
+from .parsers.fights import (
+    FIGHT_ROW_SELECTOR,
+    _extract_column_values,
+    fight_row_detail_url,
+)
 from .utils import source_id_from_url
 
 EVENTS_URL = "http://ufcstats.com/statistics/events/completed"
@@ -57,7 +61,7 @@ CACHE_PATH = Path("winners_scraped.json")
 
 def _extract_row_result(row) -> tuple[str | None, str | None, str]:
     """Return (fight_source_id, winner_source_id|None, status) for an event row."""
-    detail_url = row.get("data-link")
+    detail_url = fight_row_detail_url(row)
     fight_src = source_id_from_url(detail_url) if detail_url else None
     fighter_links = row.select("a[href*='/fighter-details/']")
     if not fight_src or len(fighter_links) < 2:
@@ -96,7 +100,7 @@ def scrape_winner_map(client: UfcStatsClient, settings) -> dict[str, dict]:
             status_counts["event_fetch_error"] += 1
             print(f"  [{i}/{len(event_records)}] ERROR {rec.detail_url}: {exc}", flush=True)
             continue
-        rows = page.soup.select("tr[data-link]")
+        rows = page.soup.select(FIGHT_ROW_SELECTOR)
         for row in rows:
             fight_src, winner_src, status = _extract_row_result(row)
             if not fight_src:

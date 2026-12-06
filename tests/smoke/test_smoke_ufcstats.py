@@ -85,7 +85,7 @@ def test_event_fights_parse(
     assert len(fights) >= MIN_EVENT_FIGHTS, (
         f"PARSER BREAK: event page {recent.detail_url} ({recent.event.name!r}) arrived "
         f"({len(detail.html)} chars) but parse_event_fights extracted only "
-        f"{len(fights)} fights (threshold {MIN_EVENT_FIGHTS}) — the tr[data-link] "
+        f"{len(fights)} fights (threshold {MIN_EVENT_FIGHTS}) — the fight-row (FIGHT_ROW_SELECTOR) "
         f"card table markup likely changed"
     )
     with_ids = [f for f in fights if f.red_source_id and f.blue_source_id]
