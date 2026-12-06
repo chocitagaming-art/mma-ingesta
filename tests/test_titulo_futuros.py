@@ -1,10 +1,12 @@
 """Title flag of FUTURE bouts, from ufc.com [b-futuros].
 
-How ufc.com marks a title bout on an event page (read once on 7-dic-2026 with
-the bot UA, /event/ufc-336 and /event/ufc-335): the bout's class text says
-"Flyweight Title Bout" instead of "Flyweight Bout". There is no other marker
-(no belt icon, no award, no "C" rank). upcoming_events already reads it, and
-UFC 336's Van-Kape and Prates-Morales are stored true from it.
+How ufc.com marks a title bout on an event page: the bout's class text says
+"Flyweight Title Bout" instead of "Flyweight Bout". upcoming_events already
+reads it, and UFC 336's Van-Kape and Prates-Morales are stored true from it
+(SELECT on 7-dic-2026). One read of /event/ufc-335 that day, with the bot UA:
+Oliveira-Lopes says "Lightweight Bout" and Pereira-Pavlovich "Heavyweight
+Bout", and no other element of their blocks (icon, award, rank) marks a belt,
+so ufc.com does NOT present either one as a title fight.
 
 What was missing is the other half of the owner's choice, "sin pisar lo que
 diga UFCStats cuando llegue": once a bout is fought, backfill_results writes
