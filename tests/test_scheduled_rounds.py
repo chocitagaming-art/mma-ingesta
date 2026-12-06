@@ -322,6 +322,63 @@ def test_upcoming_upsert_rounds_clause_adds_no_placeholder(fakedb):
     assert flat.count("%s") == len(params) == 13
 
 
+def _rounds_case(fakedb) -> str:
+    """The real CASE expression, cut out of the SQL upsert_upcoming_fight sends."""
+    return "CASE" + _upsert_sql(fakedb).split("scheduled_rounds = CASE", 1)[1].split("END", 1)[0] + "END"
+
+
+def _eval_rounds_case(case_sql: str, stored: dict, excluded: dict):
+    """Evaluate it with DATA: an in-memory SQLite stands in for Postgres (same
+    CASE / IS DISTINCT FROM / boolean semantics for these columns). A typo or a
+    wrong WHEN order would break every upcoming upsert (write_errors alarm),
+    and matching SQL text alone cannot see that."""
+    import sqlite3
+
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE fights (winner_id, method, scheduled_rounds, bout_order, is_title_fight)")
+    db.execute("CREATE TABLE excl (scheduled_rounds, bout_order, is_title_fight)")
+    row = dict(winner_id=None, method=None, scheduled_rounds=3, bout_order=2, is_title_fight=False)
+    row.update(stored)
+    db.execute(
+        "INSERT INTO fights VALUES (?, ?, ?, ?, ?)",
+        (row["winner_id"], row["method"], row["scheduled_rounds"], row["bout_order"], row["is_title_fight"]),
+    )
+    new = dict(scheduled_rounds=3, bout_order=2, is_title_fight=False)
+    new.update(excluded)
+    db.execute("INSERT INTO excl VALUES (?, ?, ?)", (new["scheduled_rounds"], new["bout_order"], new["is_title_fight"]))
+    ((value,),) = db.execute(f"SELECT {case_sql} FROM fights, excl AS EXCLUDED").fetchall()
+    return value
+
+
+def test_upcoming_upsert_rounds_case_keeps_the_better_value(fakedb):
+    case_sql = _rounds_case(fakedb)
+    # ESPN (or a hand fix) put 5; same slot, the morning guess says 3: keep 5.
+    assert _eval_rounds_case(case_sql, {"scheduled_rounds": 5}, {"scheduled_rounds": 3}) == 5
+    # Nothing stored yet: the guess is all there is.
+    assert _eval_rounds_case(case_sql, {"scheduled_rounds": None}, {"scheduled_rounds": 3}) == 3
+    # The bout moved slot (co-main became a prelim): the old value is stale.
+    assert _eval_rounds_case(case_sql, {"scheduled_rounds": 5}, {"scheduled_rounds": 3, "bout_order": 5}) == 3
+    # It just became a title bout: 5.
+    assert _eval_rounds_case(case_sql, {}, {"scheduled_rounds": 5, "is_title_fight": True}) == 5
+    # Already a title bout: the flag does NOT re-open the guess every morning.
+    assert _eval_rounds_case(
+        case_sql, {"scheduled_rounds": 3, "is_title_fight": True}, {"scheduled_rounds": 5, "is_title_fight": True}
+    ) == 3
+
+
+def test_upcoming_upsert_rounds_case_never_touches_a_fought_bout(fakedb):
+    case_sql = _rounds_case(fakedb)
+    # This WHEN must win over the slot/title ones: ufcstats owns a fought bout.
+    assert _eval_rounds_case(
+        case_sql, {"winner_id": 201, "scheduled_rounds": 3}, {"scheduled_rounds": 5, "bout_order": 1}
+    ) == 3
+    assert _eval_rounds_case(
+        case_sql, {"method": "Decision", "scheduled_rounds": 5}, {"scheduled_rounds": 3, "is_title_fight": True}
+    ) == 5
+    # ... unless nothing was ever stored.
+    assert _eval_rounds_case(case_sql, {"winner_id": 201, "scheduled_rounds": None}, {"scheduled_rounds": 3}) == 3
+
+
 # ---------------------------------------------- 6) backfill_results corrects it
 
 
@@ -382,4 +439,99 @@ def test_fill_event_dry_run_does_not_write_rounds(fakedb):
     })
     counts: Counter = Counter()
     _fill_event(conn, client, SETTINGS, 1105, [_bout()], EVENT_URL, counts, True)
+    assert _rounds_updates(conn) == []
+
+
+# ------------------------------- 7) the two ufcstats importers use the detail page
+# Both already fetch the fight-details page; until n-6 neither read its
+# "Time format", so a non-title 5-round main event was stored at 3.
+
+
+def _stub_importer(monkeypatch, module, stored: list):
+    """Everything around the rounds logic, stubbed: one event, one bout."""
+    from datetime import date
+    from types import SimpleNamespace
+
+    record = SimpleNamespace(
+        event=SimpleNamespace(event_date=date(2026, 12, 5), name="UFC Fight Night"),
+        detail_url=EVENT_URL,
+    )
+    def resolve(conn, cache, src, sid):
+        # ufcstats source ids are URL paths ("/fighter-details/r1").
+        return {"r1": 201, "b1": 202}.get((sid or "").rsplit("/", 1)[-1])
+
+    def fake_upsert_fight(connection, fight):
+        stored.append(fight)
+        return 21246
+
+    monkeypatch.setattr(module, "parse_events_index", lambda soup, settings: [record])
+    monkeypatch.setattr(module, "find_existing_event_id", lambda connection, event: None)
+    monkeypatch.setattr(module, "upsert_event", lambda connection, event: 1105)
+    monkeypatch.setattr(module, "_ensure_fighter_present", lambda *a, **k: None)
+    monkeypatch.setattr(module, "_resolve_fighter_id", resolve)
+    monkeypatch.setattr(module, "upsert_fight", fake_upsert_fight)
+    monkeypatch.setattr(module, "parse_fight_stats", lambda soup: [])
+
+
+class _IndexClient(_FakeClient):
+    def fetch(self, url):
+        if "statistics/events/completed" in url:
+            self.fetched.append(url)
+            from types import SimpleNamespace
+
+            return SimpleNamespace(soup=_soup("<html></html>"))
+        return super().fetch(url)
+
+    def fetch_all_pages(self, url):
+        yield self.fetch(url)
+
+
+def test_import_recent_events_stores_the_time_format_rounds(fakedb, monkeypatch):
+    from src.scrapers import import_recent_events as module
+
+    stored: list = []
+    _stub_importer(monkeypatch, module, stored)
+    client = _IndexClient({
+        # No belt: the event page alone would guess 3.
+        EVENT_URL: _event_html("<p>Welterweight</p>"),
+        FIGHT_URL: _details_html("5 Rnd (5-5-5-5-5)"),
+    })
+    conn = fakedb.Connection(lambda sql, params=None: [])
+    counts = module.import_recent_events(conn, client, SETTINGS, pages=1)
+    assert counts["event_errors"] == 0
+    (fight,) = stored
+    assert fight.scheduled_rounds == 5
+
+
+def test_scrape_events_corrects_rounds_from_the_time_format(fakedb, monkeypatch):
+    from src.scrapers import main as module
+
+    stored: list = []
+    _stub_importer(monkeypatch, module, stored)
+    client = _IndexClient({
+        EVENT_URL: _event_html("<p>Welterweight</p>"),
+        FIGHT_URL: _details_html("5 Rnd (5-5-5-5-5)"),
+    })
+    conn = fakedb.Connection(lambda sql, params=None: [(21246,)])
+    counts = module.scrape_events(conn, client, SETTINGS, Counter())
+    assert counts["event_errors"] == 0
+    assert counts["fight_stats_errors"] == 0
+    # Stored first with the event-page guess, then corrected by its own page.
+    (fight,) = stored
+    assert fight.scheduled_rounds == 3
+    assert _rounds_updates(conn) == [(5, 21246, 5)]
+
+
+def test_scrape_events_without_time_format_leaves_rounds_alone(fakedb, monkeypatch):
+    from src.scrapers import main as module
+
+    stored: list = []
+    _stub_importer(monkeypatch, module, stored)
+    client = _IndexClient({
+        EVENT_URL: _event_html("<p>Welterweight</p>"),
+        FIGHT_URL: _details_html(None),
+    })
+    conn = fakedb.Connection(lambda sql, params=None: [(21246,)])
+    counts = module.scrape_events(conn, client, SETTINGS, Counter())
+    assert counts["fight_stats_errors"] == 0
     assert _rounds_updates(conn) == []
