@@ -67,13 +67,21 @@ _RSS_HEADERS = {
 # Answers that mean "this source refuses the bot", as opposed to "it is down"
 # (5xx, timeouts). 202 is how ESPN Deportes blocked from 30-jun-2026: HTTP 202
 # with an EMPTY body, which feedparser parses cleanly to 0 entries.
-_BLOCK_STATUSES = frozenset({401, 403, 429})
+_BLOCK_STATUSES = frozenset({401, 403})
+# 429 is "too many requests, come back later": a temporary rate limit, not a
+# refusal of the bot. Same degradation (skip + WARNING, no disguise), but its
+# own counter so the run summary does not report a throttle as a block.
+_RATE_LIMIT_STATUS = 429
 
 
 def _is_bot_block(response) -> bool:
     if response.status_code in _BLOCK_STATUSES:
         return True
     return response.status_code == 202 and not (response.content or b"").strip()
+
+
+def _is_rate_limited(response) -> bool:
+    return response.status_code == _RATE_LIMIT_STATUS
 
 
 @dataclass(frozen=True)
@@ -219,14 +227,27 @@ def fetch_feed_articles(
 
     A feed that refuses the bot (see _is_bot_block) is skipped with a WARNING
     and ``counts["blocked_<source>"]`` — never retried disguised as a browser.
+    A 429 is skipped the same way but counted as ``rate_limited_<source>``.
     """
     articles: list[FeedArticle] = []
     fetched_by_source: dict[str, int] = {source: 0 for source, _ in RSS_FEEDS}
     blocked_sources: list[str] = []
+    rate_limited_sources: list[str] = []
     per_feed_limit = max(25, max_articles // len(RSS_FEEDS) + 5)
     for source, url in RSS_FEEDS:
         try:
             response = requests.get(url, headers=_RSS_HEADERS, timeout=20)
+            if _is_rate_limited(response):
+                LOGGER.warning(
+                    "Fuente %s limita las peticiones (HTTP %s): se sigue sin "
+                    "ella en esta pasada",
+                    source,
+                    response.status_code,
+                )
+                rate_limited_sources.append(source)
+                if counts is not None:
+                    counts[f"rate_limited_{source}"] += 1
+                continue
             if _is_bot_block(response):
                 LOGGER.warning(
                     "Fuente %s bloquea al bot (HTTP %s): se sigue sin ella, "
@@ -263,10 +284,17 @@ def fetch_feed_articles(
         # guard the workflow ends GREEN with "fetched": 0 and nobody notices.
         # The run summary never prints when this raises, so the error itself
         # names the feeds that refused the bot (the [d-ua] degradation).
+        reasons = []
         if blocked_sources:
+            reasons.append("bloquean al bot: " + ", ".join(blocked_sources))
+        if rate_limited_sources:
+            reasons.append(
+                "limitan las peticiones (HTTP 429): "
+                + ", ".join(rate_limited_sources)
+            )
+        if reasons:
             raise RuntimeError(
-                "0 articles parsed from RSS feeds - bloquean al bot: "
-                + ", ".join(blocked_sources)
+                "0 articles parsed from RSS feeds - " + "; ".join(reasons)
             )
         raise RuntimeError("0 articles parsed from RSS feeds - upstream blocked or format changed")
     articles.sort(key=lambda item: item.published_at or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
@@ -425,6 +453,16 @@ def fetch_og_image(
         return None
     try:
         response = requests.get(url, headers=_OG_HEADERS, timeout=timeout)
+        if _is_rate_limited(response):
+            LOGGER.warning(
+                "og:image: %s limita las peticiones (HTTP %s): la noticia "
+                "entra sin la foto de la página",
+                urlsplit(url).hostname,
+                response.status_code,
+            )
+            if counts is not None:
+                counts["og_image_rate_limited"] += 1
+            return None
         if _is_bot_block(response):
             LOGGER.warning(
                 "og:image: %s bloquea al bot (HTTP %s): la noticia entra "
@@ -664,6 +702,13 @@ def _build_summary(counts: Counter) -> str:
                 if key.startswith("blocked_") and count
             },
             "og_image_blocked": counts["og_image_blocked"],
+            # 429s: a temporary throttle, reported apart from the blocks.
+            "rate_limited_by_source": {
+                key.removeprefix("rate_limited_"): count
+                for key, count in counts.items()
+                if key.startswith("rate_limited_") and count
+            },
+            "og_image_rate_limited": counts["og_image_rate_limited"],
             "stored": counts["stored"],
             "skipped_existing": counts["skipped_existing"],
             "classified_claude": counts["classified_claude"],
