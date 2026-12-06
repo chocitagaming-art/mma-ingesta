@@ -143,3 +143,94 @@ def test_la_consulta_excluye_las_peleas_sin_ganador(fakedb):
 
     assert "f.winner_id IS NOT NULL" in sql
     assert "t.n_red <> t.n_blue" in sql, "un 1-1-1 no tiene mayoría que comparar"
+
+
+# ------------------------- 6-dic-2026: la velada que no se cierra y el fantasma
+
+
+LA_1105 = "UFC Fight Night: Adesanya vs. Kopylov"
+
+
+def _postgres_de_eventos(caducados=(), incoherentes=()):
+    """Contesta las dos consultas nuevas SOLO si traen su predicado, como Postgres."""
+
+    def responder(sql, params=None):
+        flat = " ".join(sql.split())
+        if "status = 'upcoming'" in flat and "event_date < CURRENT_DATE - %s" in flat:
+            assert params == (dqc.STALE_UPCOMING_DAYS,)
+            return list(caducados)
+        if "source_id ~ '^ufc-[0-9]+$'" in flat and "!~*" in flat:
+            return list(incoherentes)
+        return []
+
+    return responder
+
+
+def test_un_upcoming_con_la_fecha_pasada_hace_dias_es_critico(fakedb):
+    """La 1105 seguia 'upcoming' el domingo: un dia es normal, mas de tres no.
+
+    Pasado ese margen, la velada sigue en "Proximos" y fuera de los bonos.
+    """
+    conn = fakedb.Connection(
+        _postgres_de_eventos(caducados=[(1105, LA_1105, "2026-12-05")])
+    )
+    datos = dqc.collect(conn)
+
+    assert dqc.STALE_UPCOMING_DAYS == 3
+    assert datos["upcoming_caducados"] == [
+        {"id": 1105, "name": LA_1105, "event_date": "2026-12-05"}
+    ]
+    assert dqc.has_critical(datos) is True
+    md = dqc._render_markdown(datos)
+    assert "Adesanya vs. Kopylov" in md and "1105" in md
+    assert fakedb.mutating_statements(conn) == []
+
+
+def test_un_slug_numerado_sin_su_numero_en_el_nombre_es_critico(fakedb):
+    """El fantasma 1102: slug 'ufc-176' y nombre «UFC: TBD vs. TBD»."""
+    conn = fakedb.Connection(
+        _postgres_de_eventos(
+            incoherentes=[(1102, "UFC: TBD vs. TBD", "2026-12-11", "ufc-176")]
+        )
+    )
+    datos = dqc.collect(conn)
+
+    assert datos["slug_numerado_incoherente"] == [
+        {
+            "id": 1102,
+            "name": "UFC: TBD vs. TBD",
+            "event_date": "2026-12-11",
+            "source_id": "ufc-176",
+        }
+    ]
+    assert dqc.has_critical(datos) is True
+    md = dqc._render_markdown(datos)
+    assert "ufc-176" in md and "1102" in md
+
+
+def test_las_dos_consultas_nuevas_no_alarman_en_una_base_sana(fakedb):
+    conn = fakedb.Connection(_postgres_de_eventos())
+    datos = dqc.collect(conn)
+
+    assert datos["upcoming_caducados"] == []
+    assert datos["slug_numerado_incoherente"] == []
+    assert dqc.has_critical(datos) is False
+
+
+def test_la_consulta_del_slug_mira_solo_ufc_com_y_el_numero_entero(fakedb):
+    """'ufc-33' no puede darse por bueno con «UFC 335»: el numero va entre limites
+    de palabra (los de Postgres). Y solo slugs de ufc.com: los de ufcstats son
+    otra cosa.
+
+    NO es la de "ficha esqueleto" (evento sin combates): esa daria un falso
+    positivo con el Road To UFC 1094, que es legitimo.
+    """
+    conn = fakedb.Connection(_postgres_de_eventos())
+    dqc.collect(conn)
+    sql = next(
+        " ".join(s.split())
+        for cur in conn.cursors for s, _p in cur.executed
+        if "source_id ~" in s
+    )
+    assert "e.source = 'ufc.com'" in sql
+    assert r"'\mUFC\s+' || substring(e.source_id from 5) || '\M'" in sql

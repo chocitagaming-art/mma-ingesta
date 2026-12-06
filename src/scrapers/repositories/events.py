@@ -32,9 +32,40 @@ class EventMetaRecord:
     early_prelims_time: datetime | None = None
 
 
+def estelar_resuelto_sql(alias: str = "e") -> str:
+    """SQL predicate: the event's main bout already has a result.
+
+    The main bout is the first live bout by bout_order (cancelled rows skipped),
+    and "result" is winner_id or method, so a draw or a no contest (method set,
+    winner NULL) counts as finished too. Same rule as MAIN_EVENT_FINISHED_SQL in
+    mma-app (src/lib/queries/events.ts), minus its live_fight_stats 'post'
+    signal: here only the stored result is trusted.
+
+    Used to close an event that ufc.com keeps listing after it happened
+    (upcoming_events) and to look for its bonuses (wiki_bonuses). The 1105
+    (5-dic-2026) stayed 'upcoming' the next day with its main event decided.
+    """
+    return f"""COALESCE((
+        SELECT f.winner_id IS NOT NULL OR f.method IS NOT NULL
+        FROM fights f
+        WHERE f.event_id = {alias}.id
+          AND f.status IS DISTINCT FROM 'cancelled'
+          AND f.bout_order IS NOT NULL
+        ORDER BY f.bout_order ASC, f.id ASC
+        LIMIT 1
+    ), false)"""
+
+
 def upsert_event_meta(connection: PgConnection, event: EventMetaRecord) -> int:
     """Upsert an event by (source, source_id), returning its id. Used for upcoming
-    events scraped from ufc.com; leaves the existing ufcstats events untouched."""
+    events scraped from ufc.com; leaves the existing ufcstats events untouched.
+
+    A 'completed' event whose stored event_date is already past is NEVER reopened,
+    in both branches: ufc.com keeps listing a card for a day or two after it
+    happens and this writer always sends status='upcoming', so before 6-dic-2026
+    every close (by absence or by result) was undone by the very next write. A
+    'completed' event with a FUTURE date is still reopened on purpose: that is a
+    wrong close (event 1085, Paris, flipped while months away) healing itself."""
     with connection.cursor() as cursor:
         cursor.execute(
             "SELECT id FROM events WHERE source = %s AND source_id = %s",
@@ -47,7 +78,13 @@ def upsert_event_meta(connection: PgConnection, event: EventMetaRecord) -> int:
                 """
                 UPDATE events SET
                     name = %s, event_date = %s, start_time = %s, location = %s,
-                    promotion_id = %s, status = %s,
+                    promotion_id = %s,
+                    -- Never reopen a finished event (see the docstring). In an
+                    -- UPDATE every column on the right is the OLD value, so this
+                    -- reads the stored status and date, not the new ones.
+                    status = CASE
+                        WHEN status = 'completed' AND event_date < CURRENT_DATE
+                        THEN status ELSE %s END,
                     -- F7 hardening: optional metadata that ufc.com may omit in a
                     -- partial re-scrape must never be wiped to NULL (a poster,
                     -- tagline, broadcast, ticket link or headliner already stored
@@ -85,7 +122,11 @@ def upsert_event_meta(connection: PgConnection, event: EventMetaRecord) -> int:
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (name, event_date, promotion_id) DO UPDATE SET
                 start_time = EXCLUDED.start_time, location = EXCLUDED.location,
-                status = EXCLUDED.status,
+                -- Same "never reopen a finished event" as the UPDATE branch.
+                status = CASE
+                    WHEN events.status = 'completed'
+                         AND events.event_date < CURRENT_DATE
+                    THEN events.status ELSE EXCLUDED.status END,
                 source = EXCLUDED.source, source_id = EXCLUDED.source_id,
                 -- F7 hardening: same "never wipe optional metadata with NULL" as
                 -- the UPDATE branch. Merging a ufc.com card onto its ufcstats

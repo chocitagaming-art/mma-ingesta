@@ -76,12 +76,24 @@ def _resolve_event_id(cur, event_id: int | None) -> tuple[int | None, str, objec
         # el PRIMERO. Sin --event-id, este panel -- que OPERACIONES.md llama "la
         # comprobacion que no admite discusion" -- habria dicho "0 muestras" con
         # la velada grabando perfectamente.
+        #
+        # Y entre los que pasan el filtro, primero los que TIENEN combates
+        # (6-dic-2026): el fantasma 1102 «UFC: TBD vs. TBD» (Issue #155) era
+        # del jueves 11, sin un solo combate, y salia antes que el UFC 335 del
+        # sabado. Un evento sin combates no tiene nada que vigilar; la fecha
+        # solo desempata entre los que si tienen.
         cur.execute(
             f"""
             SELECT id, name, event_date FROM events
             WHERE event_date BETWEEN CURRENT_DATE - 1 AND CURRENT_DATE + 7
               AND {evento_principal_sql('')}
-            ORDER BY event_date LIMIT 1
+            ORDER BY EXISTS (
+                         SELECT 1 FROM fights f
+                         WHERE f.event_id = events.id
+                           AND f.status IS DISTINCT FROM 'cancelled'
+                     ) DESC,
+                     event_date
+            LIMIT 1
             """
         )
     row = cur.fetchone()

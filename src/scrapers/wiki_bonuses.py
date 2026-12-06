@@ -57,7 +57,7 @@ from .config import get_settings
 from .db import connect
 from .logging_config import configure_logging
 from .matching import IDENTITY_THRESHOLD, fold, fuzzy_match
-from .repositories.events import _significant_tokens
+from .repositories.events import _significant_tokens, estelar_resuelto_sql
 
 LOGGER = logging.getLogger(__name__)
 
@@ -297,13 +297,28 @@ def match_potn_fighter(fights: list[EventFight], name: str) -> int | None:
 
 
 def _get_target_events(connection, lookback_days: int) -> list[tuple[int, str]]:
-    """(id, name) of completed events in the window with no bonuses yet."""
+    """(id, name) of finished events in the window with no bonuses yet.
+
+    "Finished" is status='completed' OR an event still marked 'upcoming' whose
+    date has passed and whose main bout already has a result. The second branch
+    is the Monday case: ufc.com keeps the Saturday card listed on Sunday, and the
+    daily refresh that closes it (cron 06:00 UTC) really starts between 14:00 and
+    19:00 UTC, after this job's Monday 08:00 run. With 'completed' only, the 1105
+    (5-dic-2026) would have waited a whole week for its bonuses.
+    """
     with connection.cursor() as cursor:
         cursor.execute(
-            """
+            f"""
             SELECT e.id, e.name
             FROM events e
-            WHERE e.status = 'completed'
+            WHERE (
+                    e.status = 'completed'
+                    OR (
+                        e.status = 'upcoming'
+                        AND e.event_date < CURRENT_DATE
+                        AND {estelar_resuelto_sql('e')}
+                    )
+                  )
               AND e.event_date IS NOT NULL
               AND e.event_date >= CURRENT_DATE - %s
               AND NOT EXISTS (

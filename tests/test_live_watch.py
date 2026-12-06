@@ -96,3 +96,37 @@ def test_con_event_id_manda_el_operador_y_no_el_filtro(fakedb):
     assert event_id == 1094
     sql = " ".join(cur.executed[0][0].split())
     assert "tier" not in sql, f"la rama de --event-id no debe filtrar:\n{sql}"
+
+
+# ----------------------- 12-dic-2026: el fantasma de la vispera sin combates
+
+
+def test_sin_event_id_prefiere_el_evento_con_combates(fakedb):
+    """Un evento de 0 combates ayer y la velada con combates hoy: manda la de hoy.
+
+    El 1102 «UFC: TBD vs. TBD» (11-dic, el fantasma del Issue #155) caia dentro de
+    la ventana del sabado 12 y, por ir antes en fecha, salia el primero: el panel
+    habria mirado un evento sin un solo combate con el UFC 335 grabandose. El
+    responder ordena como Postgres, y solo antepone los que tienen combates si la
+    consulta lo pide.
+    """
+    fantasma = (1102, "UFC: TBD vs. TBD", date(2026, 12, 11), 0)
+    velada = (1097, "UFC 335: Oliveira vs. Lopes", date(2026, 12, 12), 10)
+
+    def responder(sql, params=None):
+        flat = " ".join(sql.split())
+        filas = [fantasma, velada]
+        if "FROM fights" in flat and "DESC" in flat.split("ORDER BY", 1)[1]:
+            filas.sort(key=lambda f: (f[3] == 0, f[2]))
+        else:
+            filas.sort(key=lambda f: f[2])
+        return [f[:3] for f in filas[:1]]
+
+    cur = fakedb.Cursor(responder)
+    event_id, nombre, _fecha = _resolve_event_id(cur, None)
+
+    assert event_id == 1097, f"el panel se ha ido a {event_id} ({nombre}), sin combates"
+    sql = " ".join(cur.executed[0][0].split())
+    assert "status IS DISTINCT FROM 'cancelled'" in sql, "un cancelado no cuenta"
+    assert "tier NOT IN" in sql, "el filtro por tier sigue"
+

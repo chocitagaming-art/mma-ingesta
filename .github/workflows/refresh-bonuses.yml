@@ -1,12 +1,17 @@
 name: Refresh fight bonuses
 
-# Fase 4 / BE3: scrapes the "Bonus awards" section of each completed event's
+# Fase 4 / BE3: scrapes the "Bonus awards" section of each finished event's
 # English-Wikipedia article (FOTN / POTN) into fight_bonuses. Idempotent —
 # INSERT ... ON CONFLICT DO NOTHING and the lookback skips events that already
 # have bonuses — so re-dispatching is always safe.
-# Weekly cron (Mondays 08:00 UTC, after the 06:00 daily refresh and the 07:00
-# standing-photos sweep): UFC events run Saturday night and their Wikipedia
-# bonus section lands within hours, so Monday covers the weekend card.
+# Weekly cron (Mondays 08:00 UTC): UFC events run Saturday night and their
+# Wikipedia bonus section lands within hours, so Monday covers the weekend card.
+# ⚠️ Do NOT assume the daily refresh-upcoming ran before this. Its cron says
+# 06:00 UTC but GitHub starts it hours late (measured 29-nov..6-dic-2026:
+# between 14:00 and 19:00 UTC, once 01:48), so on Monday morning the Saturday
+# card can still be 'upcoming'. That is why wiki_bonuses also takes an event
+# with a past date and its main bout decided, whatever its status (6-dic-2026,
+# the 1105). Moving this cron later would not fix it: the delay is not fixed.
 # REQUIRES migration db/migrations/010_fase4.sql applied first.
 on:
   schedule:
@@ -14,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       lookback_days:
-        description: "Completed events within this many days (default 30)"
+        description: "Finished events within this many days (default 30)"
         required: false
         default: ""
       event_id:

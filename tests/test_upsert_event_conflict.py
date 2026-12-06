@@ -110,7 +110,8 @@ def test_upsert_event_meta_update_never_wipes_optional_metadata(fakedb):
     for field in _OPTIONAL_META:
         assert f"{field} = COALESCE(%s, {field})" in update_sql
     # Core fields are NOT coalesced: a status flip / corrected date must land.
-    assert "status = %s" in update_sql
+    # status only keeps a 'completed' past event (see test_upcoming_cierre_eventos).
+    assert "THEN status ELSE %s END" in update_sql
     assert "name = %s" in update_sql
     assert "status = COALESCE" not in update_sql
 
@@ -129,3 +130,39 @@ def test_upsert_event_meta_conflict_coalesces_optional_metadata(fakedb):
     insert_sql = _normalize(fakedb.executed_statements(conn)[1])
     for field in _OPTIONAL_META:
         assert f"{field} = COALESCE(EXCLUDED.{field}, events.{field})" in insert_sql
+
+
+# --------------------------- 6-dic-2026: never reopen a finished past event
+
+
+def _sql_of_branch(fakedb, found: bool) -> str:
+    def responder(sql, params=None):
+        if "WHERE source = %s" in sql:
+            return [(9,)] if found else []
+        return [(9,)]
+
+    conn = fakedb.Connection(responder)
+    upsert_event_meta(conn, _meta_event())
+    return _normalize(fakedb.executed_statements(conn)[1])
+
+
+def test_upsert_event_meta_update_does_not_reopen_a_completed_past_event(fakedb):
+    """UPDATE branch: ufc.com still lists the card the day after and this writer
+    always sends 'upcoming'; the stored 'completed' must win if its date passed
+    (the 1105, 6-dic-2026). In an UPDATE the right-hand columns are OLD values."""
+    update_sql = _sql_of_branch(fakedb, found=True)
+    assert (
+        "status = CASE WHEN status = 'completed' AND event_date < CURRENT_DATE "
+        "THEN status ELSE %s END"
+    ) in update_sql
+
+
+def test_upsert_event_meta_conflict_does_not_reopen_a_completed_past_event(fakedb):
+    """ON CONFLICT branch: the same rule, reading the stored row as `events.`."""
+    insert_sql = _sql_of_branch(fakedb, found=False)
+    assert (
+        "status = CASE WHEN events.status = 'completed' "
+        "AND events.event_date < CURRENT_DATE "
+        "THEN events.status ELSE EXCLUDED.status END"
+    ) in insert_sql
+    assert "status = EXCLUDED.status," not in insert_sql
