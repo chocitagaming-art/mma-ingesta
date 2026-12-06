@@ -10,6 +10,11 @@ something is actually wrong:
     was written around it.
   - CRITICAL: an 'upcoming' event with ZERO bouts — a scrape that created the
     event row but never its card (users would see an empty upcoming event).
+  - CRITICAL: an 'upcoming' event whose date passed more than
+    STALE_UPCOMING_DAYS ago — it never closed (stays in "Próximos" and out of
+    the bonus run; the 1105 was still 'upcoming' the day after, 6-dic-2026).
+  - CRITICAL: a ufc.com numbered slug ('ufc-N') whose name lacks "UFC N" — the
+    phantom of Issue #155 (event 1102, slug 'ufc-176', «UFC: TBD vs. TBD»).
   - INFO: fighter names shared by 2+ rows. Usually real homonyms, occasionally a
     dedup miss (merge_duplicate_fighters territory) — surfaced, not alarmed on.
 
@@ -35,6 +40,11 @@ from .db import connect
 # ahead as placeholders ("TBD vs. TBD", no bouts) — normal, not a gap — so only
 # flag an event whose date is within this window yet still has zero fights.
 IMMINENT_UPCOMING_DAYS = 21
+
+# Days an 'upcoming' event may keep that status after its date. The daily
+# refresh closes it the next day at the latest (by result or by absence), and
+# GitHub starts that cron hours late; three days covers a failed run or two.
+STALE_UPCOMING_DAYS = 3
 
 
 def _duplicate_rank_positions(connection) -> list[dict]:
@@ -85,6 +95,65 @@ def _upcoming_without_bouts(connection) -> list[dict]:
         )
         return [
             {"id": int(r[0]), "name": str(r[1]), "event_date": r[2]}
+            for r in cursor.fetchall()
+        ]
+
+
+def _upcoming_caducados(connection) -> list[dict]:
+    """'upcoming' events whose date passed more than STALE_UPCOMING_DAYS ago.
+
+    In a healthy DB this is empty: upcoming_events closes an event once its
+    date has passed and either its main bout has a result or it dropped off the
+    ufc.com listing. A hit means the close is broken (or the event never
+    happened and nobody marked it): it stays in "Próximos" for good.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT e.id, e.name, e.event_date::text
+            FROM events e
+            WHERE e.status = 'upcoming'
+              AND e.event_date IS NOT NULL
+              AND e.event_date < CURRENT_DATE - %s
+            ORDER BY e.event_date, e.id
+            """,
+            (STALE_UPCOMING_DAYS,),
+        )
+        return [
+            {"id": int(r[0]), "name": str(r[1]), "event_date": r[2]}
+            for r in cursor.fetchall()
+        ]
+
+
+def _slug_numerado_incoherente(connection) -> list[dict]:
+    """ufc.com events with a numbered slug ('ufc-N') whose name lacks "UFC N".
+
+    EL FANTASMA DEL ISSUE #155: el evento 1102 entro con slug 'ufc-176' y nombre
+    «UFC: TBD vs. TBD». Desde el 6-dic-2026 upcoming_events los rechaza antes de
+    escribir (`events_rejected`), asi que una fila aqui es uno que se colo por
+    otro camino. El numero va entre limites de palabra de Postgres: 'ufc-33' no
+    vale con «UFC 335». Un patrocinador delante sigue valiendo («Polymarket UFC
+    334»). NO se usa "evento sin combates": daria falso positivo con el Road To
+    UFC 1094, que es legitimo.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute(
+            r"""
+            SELECT e.id, e.name, e.event_date::text, e.source_id
+            FROM events e
+            WHERE e.source = 'ufc.com'
+              AND e.source_id ~ '^ufc-[0-9]+$'
+              AND e.name !~* ('\mUFC\s+' || substring(e.source_id from 5) || '\M')
+            ORDER BY e.event_date DESC NULLS LAST, e.id DESC
+            """
+        )
+        return [
+            {
+                "id": int(r[0]),
+                "name": str(r[1]),
+                "event_date": r[2],
+                "source_id": str(r[3]),
+            }
             for r in cursor.fetchall()
         ]
 
@@ -239,6 +308,8 @@ def _collect_raw(connection) -> dict:
     return {
         "duplicate_rank_positions": _duplicate_rank_positions(connection),
         "upcoming_without_bouts": _upcoming_without_bouts(connection),
+        "upcoming_caducados": _upcoming_caducados(connection),
+        "slug_numerado_incoherente": _slug_numerado_incoherente(connection),
         "futuros_sin_clasificar": _futuros_sin_clasificar(connection),
         "tier_forzado_a_mano": _tier_forzado_a_mano(connection),
         "duplicate_fighter_names": _duplicate_fighter_names(connection),
@@ -266,6 +337,10 @@ def has_critical(data: dict) -> bool:
         # Un formato de evento que la regla no reconoce puede acabar de hero en
         # la portada, que es exactamente lo que pasó el 26-ago-2026.
         or bool(data.get("futuros_sin_clasificar"))
+        # Una velada que no se cerro: sigue en "Proximos" y sin bonos.
+        or bool(data.get("upcoming_caducados"))
+        # Un evento fantasma como el 1102 del Issue #155.
+        or bool(data.get("slug_numerado_incoherente"))
     )
 
 
@@ -299,6 +374,38 @@ def _render_markdown(data: dict) -> str:
     else:
         for e in no_bouts:
             lines.append(f"- **{e['name']}** (id={e['id']}) [{e['event_date']}]")
+    caducados = data.get("upcoming_caducados", [])
+    lines += [
+        "",
+        f"## ⏳ Eventos 'upcoming' con la fecha pasada hace más de "
+        f"{STALE_UPCOMING_DAYS} días ({len(caducados)}) — CRÍTICO",
+        "",
+        "> El refresco diario debería haberlos cerrado (por resultado del estelar o",
+        "> porque ufc.com ya no los lista). Siguen en «Próximos» y sin bonos.",
+        "",
+    ]
+    if not caducados:
+        lines.append("_Ninguno: toda velada pasada está cerrada._")
+    else:
+        for e in caducados:
+            lines.append(f"- **{e['name']}** (id={e['id']}) [{e['event_date']}]")
+    incoherentes = data.get("slug_numerado_incoherente", [])
+    lines += [
+        "",
+        f"## 👻 Slug `ufc-N` sin «UFC N» en el nombre ({len(incoherentes)}) — CRÍTICO",
+        "",
+        "> Posible evento fantasma, como el 1102 del Issue #155 (`ufc-176`,",
+        "> «UFC: TBD vs. TBD»). Mirarlo en ufc.com antes de tocar nada.",
+        "",
+    ]
+    if not incoherentes:
+        lines.append("_Ninguno: todo evento numerado lleva su número en el nombre._")
+    else:
+        for e in incoherentes:
+            lines.append(
+                f"- **{e['name']}** (id={e['id']}) [{e['event_date']}] "
+                f"slug=`{e['source_id']}`"
+            )
     sin_clasificar = data.get("futuros_sin_clasificar", [])
     lines += [
         "",

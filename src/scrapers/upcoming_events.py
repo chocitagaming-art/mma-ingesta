@@ -18,8 +18,11 @@ filled (like rankings.fighter_name) so the frontend can render unmatched fighter
 
 Idempotent: events upsert by (source, source_id); each event's bouts upsert by
 their ufc.com fmid, bouts that dropped off the card are marked status='cancelled'
-(never deleted — a reappearing bout is reactivated by the upsert), and upcoming
-events that have dropped off the ufc.com list are completed once their date passes.
+(never deleted — a reappearing bout is reactivated by the upsert). An upcoming
+event is completed once its date has passed and EITHER it has dropped off the
+ufc.com list OR its main bout has a result (ufc.com keeps listing a card for a
+day or two after it happens); a completed past event is never reopened. A
+numbered slug ('ufc-176') whose title lacks its number is rejected, not written.
 An event whose detail page failed, or whose scraped card looks broken against the
 DB (_card_looks_broken), is left untouched for the day instead (see _write_event).
 """
@@ -46,7 +49,11 @@ from .enrich_photos_ufc import _is_placeholder_image, _normalize_ufc_url
 from .espn import _build_exact_name_index, _build_normalized_name_index, _match_fighter
 from .logging_config import configure_logging
 from .rankings import BROWSER_HEADERS, _build_folded_index, _match_fighter_folded
-from .repositories.events import EventMetaRecord, upsert_event_meta
+from .repositories.events import (
+    EventMetaRecord,
+    estelar_resuelto_sql,
+    upsert_event_meta,
+)
 from .repositories.fights import (
     UpcomingFightRecord,
     cancel_missing_upcoming_fights,
@@ -556,6 +563,54 @@ def _clean_weight_class(text: str | None) -> str | None:
     return cleaned or None
 
 
+# ---------------------------------------------------------------- sanity check
+
+
+# EL FANTASMA DEL 11-DIC (Issue #155, borrado a mano el 5-dic-2026). El evento
+# 1102 «UFC: TBD vs. TBD» entro del listado de ufc.com con slug 'ufc-176' y una
+# ficha con og:title «UFC» a secas: un slug de evento NUMERADO cuyo titulo no
+# lleva el numero. El UFC 176 de verdad es de 2014. Un slug 'ufc-N' de un evento
+# real siempre trae «UFC N» en el titulo (tambien con patrocinador delante:
+# «Polymarket UFC 334»), asi que la regla no deja fuera nada legitimo.
+_NUMBERED_SLUG_RE = re.compile(r"ufc-(\d+)")
+
+
+def _slug_title_mismatch(event: ParsedEvent) -> bool:
+    """True si el slug es 'ufc-N' y el nombre del evento no contiene «UFC N».
+
+    Solo se juzga un evento cuya ficha salio bien: sin ficha no hay titulo, y de
+    ese caso ya se encarga `events_skipped_detail` en `_write_event`.
+    """
+    match = _NUMBERED_SLUG_RE.fullmatch(event.source_id)
+    if match is None or not event.detail_ok:
+        return False
+    numero = match.group(1)
+    return re.search(rf"\bUFC\s+{numero}\b", event.name or "", re.IGNORECASE) is None
+
+
+def _reject_mislabeled(events: list[ParsedEvent], counts: Counter) -> list[ParsedEvent]:
+    """Quita del pase los eventos con slug numerado y titulo que no cuadra.
+
+    Un rechazado no se escribe y TAMPOCO cuenta como "sigue en el listado": si
+    contara, el cierre por ausencia no lo tocaria nunca y un fantasma que ya
+    estuviera en la base se quedaria congelado en 'upcoming'. Cada rechazo deja
+    un WARNING y suma `events_rejected`, que pone el cron en rojo.
+    """
+    buenos: list[ParsedEvent] = []
+    for event in events:
+        if _slug_title_mismatch(event):
+            counts["events_rejected"] += 1
+            numero = _NUMBERED_SLUG_RE.fullmatch(event.source_id).group(1)
+            LOGGER.warning(
+                "%s: slug de evento numerado y su titulo %r no dice 'UFC %s'; "
+                "no se escribe (posible evento fantasma, ver Issue #155)",
+                event.source_id, event.name, numero,
+            )
+            continue
+        buenos.append(event)
+    return buenos
+
+
 # ----------------------------------------------------------------------- matching
 
 
@@ -578,7 +633,9 @@ def _make_matcher(fighters):
 # ----------------------------------------------------------------------- load
 
 
-def _complete_dropped_upcoming(connection, current_source_ids: set[str]) -> int:
+def _complete_dropped_upcoming(
+    connection, current_source_ids: set[str], counts: Counter | None = None
+) -> int:
     """Mark ufc.com events that have dropped off the upcoming list as completed.
 
     An event leaves ufc.com's upcoming list once it has happened. The frontend splits
@@ -594,28 +651,81 @@ def _complete_dropped_upcoming(connection, current_source_ids: set[str]) -> int:
     while still months away (event id=1085, Paris 2026-09-05, got flipped this way).
     The UPDATE therefore guards on event_date < CURRENT_DATE and the returned count
     sums cursor.rowcount (rows actually flipped), not len(stale_ids).
+
+    Only called with the COMPLETE listing (see scrape_upcoming_events), so a
+    FUTURE event missing from it really has vanished from ufc.com: cancelled,
+    renamed to another slug, or a phantom (Issue #155). It is never deleted nor
+    closed here; it adds `upcoming_vanished` and a WARNING so a human looks.
     """
     with connection.cursor() as cursor:
         cursor.execute(
-            "SELECT id, source_id FROM events WHERE source = %s AND status = 'upcoming'",
+            "SELECT id, source_id, "
+            "event_date IS NOT NULL AND event_date >= CURRENT_DATE "
+            "FROM events WHERE source = %s AND status = 'upcoming'",
             (SOURCE,),
         )
         rows = cursor.fetchall()
-        stale_ids = [int(r[0]) for r in rows if str(r[1]) not in current_source_ids]
+        stale = [
+            (int(r[0]), str(r[1]), bool(r[2]))
+            for r in rows
+            if str(r[1]) not in current_source_ids
+        ]
         completed = 0
-        for event_id in stale_ids:
+        for event_id, slug, is_future in stale:
+            if is_future:
+                if counts is not None:
+                    counts["upcoming_vanished"] += 1
+                LOGGER.warning(
+                    "Evento futuro %s (%s) ya no sale en el listado completo de "
+                    "ufc.com; no se toca (cancelado, renombrado o fantasma: "
+                    "mirarlo a mano)",
+                    event_id, slug,
+                )
+                continue
             cursor.execute(
                 "UPDATE events SET status = 'completed' "
                 "WHERE id = %s AND event_date IS NOT NULL AND event_date < CURRENT_DATE",
                 (event_id,),
             )
             if cursor.rowcount == 0:
-                # Dropped off the listing but not flipped (future or NULL date):
-                # expected for far-out events pushed to page 2; log it so a
-                # permanently stuck event (e.g. unparseable date) stays visible.
+                # Past by the SELECT but not flipped (NULL date, or the date moved
+                # between both statements): log it so a stuck event stays visible.
                 LOGGER.info("Stale event %s not completed (event_date in the future or NULL)", event_id)
             completed += cursor.rowcount
         return completed
+
+
+def _complete_finished_upcoming(connection) -> int:
+    """Close the ufc.com events that HAPPENED although ufc.com still lists them.
+
+    ufc.com keeps a card on its upcoming list for a day or two after the event,
+    so `_complete_dropped_upcoming` (absence-based) never closed it, and the
+    event stayed in "Próximos" and out of the Monday bonus run (1105, 6-dic-2026).
+    Here an event closes on its RESULT: event_date already past AND its main bout
+    with a winner or a method (`estelar_resuelto_sql`). It does not depend on the
+    listing at all, so the incomplete-listing guard does not apply to it.
+
+    Returns the number of events closed; logs each id.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute(
+            f"""
+            UPDATE events e SET status = 'completed'
+            WHERE e.source = %s
+              AND e.status = 'upcoming'
+              AND e.event_date IS NOT NULL
+              AND e.event_date < CURRENT_DATE
+              AND {estelar_resuelto_sql('e')}
+            RETURNING e.id
+            """,
+            (SOURCE,),
+        )
+        cerrados = [int(r[0]) for r in cursor.fetchall()]
+    for event_id in cerrados:
+        LOGGER.info(
+            "Evento %s cerrado por resultado (fecha pasada y estelar resuelto)", event_id
+        )
+    return len(cerrados)
 
 
 def _write_event_bouts(connection, match, counts: Counter, event: ParsedEvent, event_id: int) -> None:
@@ -808,6 +918,7 @@ def scrape_upcoming_events(
     events = _parse_all_listing_pages(session, settings, counts)
     counts["events_found"] = len(events)
     _fetch_details(session, settings, events, counts)
+    events = _reject_mislabeled(events, counts)
 
     # Un slug forzado que no esta en el listado no fuerza nada. Se dice, para
     # que quien lanzo el dispatch no crea que su bajada se ha aplicado.
@@ -841,6 +952,11 @@ def scrape_upcoming_events(
         # los marcaria como desaparecidos. Ante la duda no se cierra nada: un
         # evento de mas en "Proximos" durante un dia es barato; darlo por
         # terminado cuando no lo esta se ve en la portada.
+        # El cierre por RESULTADO no mira el listado, asi que no lleva la guarda
+        # de abajo: una pagina caida no puede dejar en "Proximos" una velada que
+        # ya tiene ganador en el estelar. Va antes del bucle de escritura, y
+        # `upsert_event_meta` ya no reabre un evento cerrado con fecha pasada.
+        counts["completed_by_result"] = _complete_finished_upcoming(connection)
         if counts["listing_pages_failed"] or counts["listing_cap_hit"]:
             counts["stale_skipped"] = 1
             LOGGER.warning(
@@ -850,7 +966,9 @@ def scrape_upcoming_events(
             )
         else:
             current_ids = {e.source_id for e in events}
-            counts["stale_completed"] = _complete_dropped_upcoming(connection, current_ids)
+            counts["stale_completed"] = _complete_dropped_upcoming(
+                connection, current_ids, counts
+            )
         connection.commit()
 
         for event in events:
@@ -886,10 +1004,13 @@ def _build_summary(counts: Counter) -> str:
         "listing_pages_fetched", "listing_pages_failed", "listing_cap_hit",
         "events_found", "details_fetched", "detail_errors", "bouts_parsed",
         "fighters_in_db", "bouts_red_matched", "bouts_blue_matched",
-        "stale_completed", "stale_skipped", "events_written", "bouts_written",
+        "stale_completed", "stale_skipped", "completed_by_result", "upcoming_vanished",
+        "events_written", "bouts_written",
         "bouts_cancelled", "standing_photos_updated", "write_errors",
         # La guarda de la cartelera: eventos que hoy NO se han tocado, y por que.
         "events_skipped_detail", "cards_guarded", "cards_forced",
+        # Slug numerado sin su numero en el titulo (el fantasma del Issue #155).
+        "events_rejected",
     ]
     return json.dumps({key: counts.get(key, 0) for key in keys}, indent=2)
 

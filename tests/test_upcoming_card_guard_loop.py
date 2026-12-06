@@ -137,14 +137,19 @@ class BaseEnMemoria:
 
     def __call__(self, sql, params=None):
         plano = " ".join(sql.split())
-        # _complete_dropped_upcoming
-        if plano.startswith("SELECT id, source_id FROM events"):
+        # _complete_dropped_upcoming. Los eventos de aqui no tienen fecha: ni son
+        # futuros (tercera columna) ni se cierran nunca.
+        if plano.startswith("SELECT id, source_id, event_date IS NOT NULL"):
             return [
-                (i, e["source_id"]) for i, e in self.eventos.items()
+                (i, e["source_id"], None) for i, e in self.eventos.items()
                 if e["source"] == params[0] and e["status"] == "upcoming"
             ]
         if plano.startswith("UPDATE events SET status = 'completed'"):
-            return []  # los eventos de aqui no tienen fecha: nunca se cierran
+            return []
+        # _complete_finished_upcoming (cierre por resultado): sin fecha, tampoco.
+        # Sus combates y sus casos estan en test_upcoming_cierre_eventos.py.
+        if plano.startswith("UPDATE events e SET status = 'completed'"):
+            return []
         # La guarda: count_active_upcoming_fights
         if plano.startswith("SELECT COUNT(*) FROM fights"):
             source, slug, source_de_los_combates = params

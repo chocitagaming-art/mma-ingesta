@@ -50,6 +50,8 @@ ALARMAS_UPCOMING = (
     "listing_pages_failed",
     "cards_guarded",
     "events_skipped_detail",
+    # 6-dic-2026: slug 'ufc-N' sin su numero en el titulo (el fantasma 1102).
+    "events_rejected",
 )
 PASO_FALLIDO = {"status": "failed", "elapsed_s": 0.1, "error": "RuntimeError: x"}
 

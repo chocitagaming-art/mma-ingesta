@@ -387,3 +387,44 @@ def test_event_fights_query_coalesces_names_from_linked_fighters(fakedb):
     # names must back them up so bonuses also match on completed imports.
     assert "COALESCE(fi.fighter_red_name, fr.name)" in flat
     assert "COALESCE(fi.fighter_blue_name, fb.name)" in flat
+
+
+# ------------------- 6-dic-2026: the card that is still 'upcoming' on Monday
+
+
+def test_target_query_also_takes_a_finished_card_still_marked_upcoming(fakedb):
+    """The 1105 (Sat 5-dic-2026) was still 'upcoming' on Sunday: ufc.com kept it
+    listed, and the daily refresh scheduled at 06:00 UTC really runs between
+    14:00 and 19:00 UTC, i.e. AFTER this Monday 08:00 run. Requiring
+    status='completed' lost that weekend's bonuses for a whole week.
+
+    The responder behaves like Postgres: an 'upcoming' row only comes back if
+    the query carries the "past date AND main bout with a result" branch.
+    """
+    filas = {
+        # id: (name, status, past, main bout decided)
+        1100: ("UFC Fight Night: Prochazka vs. Stirling", "completed", True, True),
+        1105: ("UFC Fight Night: Adesanya vs. Kopylov", "upcoming", True, True),
+        1097: ("UFC 335: Oliveira vs. Lopes", "upcoming", False, False),
+        1098: ("UFC Fight Night: Sin Resultado", "upcoming", True, False),
+    }
+
+    def responder(sql, params=None):
+        flat = " ".join(sql.split())
+        acepta_upcoming = (
+            "e.status = 'upcoming'" in flat
+            and "e.event_date < CURRENT_DATE" in flat
+            and "f.winner_id IS NOT NULL OR f.method IS NOT NULL" in flat
+        )
+        return [
+            (i, nombre) for i, (nombre, status, pasado, resuelto) in filas.items()
+            if status == "completed"
+            or (acepta_upcoming and status == "upcoming" and pasado and resuelto)
+        ]
+
+    conn = fakedb.Connection(responder)
+    ids = [i for i, _ in wiki_bonuses._get_target_events(conn, 30)]
+
+    assert sorted(ids) == [1100, 1105]
+    flat = " ".join(conn.cursors[0].executed[0][0].split())
+    assert "NOT EXISTS" in flat and "fight_bonuses" in flat  # still idempotent

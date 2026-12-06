@@ -21,6 +21,28 @@ LOGGER = logging.getLogger(__name__)
 MAX_HTTP_RETRIES = 3
 RETRY_BACKOFF_CAP_SECONDS = 30.0
 
+# The challenge asks for n with sha256(nonce:n) starting with `zeros` hex
+# zeros: ~16**zeros hashes. 2 zeros (served on 6-dic-2026) is ~256 tries. Anything past
+# this cap would be hours of CPU in a cron, so it is refused, not attempted.
+MAX_CHALLENGE_ZEROS = 6
+
+# How the target is written in the challenge page. Each pattern captures
+# either the zeros string itself or their count.
+#   legacy (until ~27-nov-2026): target = new Array(2+1).join('0')
+#   current (since ~27-nov-2026): target="00"
+_CHALLENGE_TARGET_COUNT = re.compile(r"target\s*=\s*new Array\((\d+)\+1\)\.join\('0'\)")
+_CHALLENGE_TARGET_LITERAL = re.compile(r"""target\s*=\s*["'](0+)["']""")
+_CHALLENGE_NONCE = re.compile(r"""\bvar\s+nonce\s*=\s*["']([^"']+)["']""")
+
+
+class UfcStatsChallengeError(RuntimeError):
+    """UFCStats served its anti-bot page and we could not get past it honestly.
+
+    A RuntimeError so older callers keep catching it. The message says where
+    the fix goes: the page format changed and the parser must follow it. We
+    never switch to a browser identity to get through.
+    """
+
 
 @dataclass(frozen=True)
 class FetchResult:
@@ -43,8 +65,6 @@ class UfcStatsClient:
                 "User-Agent": settings.user_agent,
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 "Accept-Language": "en-US,en;q=0.9",
-                "Referer": "http://ufcstats.com/",
-                "Origin": "http://ufcstats.com",
                 "Connection": "keep-alive",
                 "Upgrade-Insecure-Requests": "1",
             }
@@ -83,7 +103,10 @@ class UfcStatsClient:
             )
             self._solve_challenge(response.url, html)
             self._sleep(min(2**attempt, 4))
-        raise RuntimeError(f"Unable to bypass UFCStats anti-bot challenge for {url}")
+        raise UfcStatsChallengeError(
+            f"UFCStats kept serving its anti-bot challenge for {url} after 3 solves; "
+            "check the challenge flow in src/scrapers/http.py."
+        )
 
     def _request_with_retries(self, url: str) -> requests.Response:
         for attempt in range(MAX_HTTP_RETRIES):
@@ -171,25 +194,60 @@ class UfcStatsClient:
     def _looks_like_challenge(self, html: str) -> bool:
         return "Checking your browser" in html and 'xhr.open(\'POST\',"/__c"' in html
 
+    @staticmethod
+    def _parse_challenge(html: str) -> tuple[str, int]:
+        """(nonce, zeros) of a challenge page, in any known format."""
+        nonce_match = _CHALLENGE_NONCE.search(html)
+        zeros: int | None = None
+        count_match = _CHALLENGE_TARGET_COUNT.search(html)
+        if count_match:
+            zeros = int(count_match.group(1))
+        else:
+            literal_match = _CHALLENGE_TARGET_LITERAL.search(html)
+            if literal_match:
+                zeros = len(literal_match.group(1))
+        if not nonce_match or zeros is None:
+            raise UfcStatsChallengeError(
+                "Unable to parse UFCStats anti-bot challenge: its page format changed "
+                "(nonce/target not found); update the parser in src/scrapers/http.py."
+            )
+        if zeros < 1 or zeros > MAX_CHALLENGE_ZEROS:
+            raise UfcStatsChallengeError(
+                f"UFCStats anti-bot challenge asks for {zeros} leading zeros "
+                f"(cap {MAX_CHALLENGE_ZEROS}); refusing to solve it. "
+                "See src/scrapers/http.py."
+            )
+        return nonce_match.group(1), zeros
+
+    @staticmethod
+    def _origin_of(url: str) -> str:
+        """``scheme://host[:port]`` of ``url``, without the scheme's default port."""
+        parsed = urlparse(url)
+        default_port = {"http": 80, "https": 443}.get(parsed.scheme)
+        origin = f"{parsed.scheme}://{parsed.hostname}"
+        if parsed.port is not None and parsed.port != default_port:
+            origin += f":{parsed.port}"
+        return origin
+
     def _solve_challenge(self, page_url: str, html: str) -> None:
-        nonce_match = re.search(r'var nonce="([^"]+)"', html)
-        zeros_match = re.search(r"target\s*=\s*new Array\((\d+)\+1\)\.join\('0'\)", html)
-        if not nonce_match or not zeros_match:
-            raise RuntimeError("Unable to parse UFCStats anti-bot challenge.")
-        nonce = nonce_match.group(1)
-        zeros = int(zeros_match.group(1))
+        nonce, zeros = self._parse_challenge(html)
         target = "0" * zeros
         prefix = f"{nonce}:"
         n = 0
         while hashlib.sha256(f"{prefix}{n}".encode("utf-8")).hexdigest()[:zeros] != target:
             n += 1
         challenge_url = urljoin(page_url, "/__c")
+        # The page's own origin: since ~27-nov-2026 the site answers from
+        # https://www.ufcstats.com, so a fixed http://ufcstats.com was cross-origin.
+        # The 301's Location spells the default port (https://ufcstats.com:443/...),
+        # so response.url keeps ":443"; _origin_of drops it, as a browser would.
+        origin = self._origin_of(page_url)
         response = self._session.post(
             challenge_url,
             data={"nonce": nonce, "n": n},
             headers={
                 "Content-Type": "application/x-www-form-urlencoded",
-                "Origin": "http://ufcstats.com",
+                "Origin": origin,
                 "Referer": page_url,
                 "X-Requested-With": "XMLHttpRequest",
             },
@@ -197,7 +255,10 @@ class UfcStatsClient:
         )
         response.raise_for_status()
         if self._looks_like_challenge(response.text):
-            raise RuntimeError("Challenge solve POST returned another challenge page.")
+            raise UfcStatsChallengeError(
+                "Challenge solve POST returned another challenge page; "
+                "check the challenge flow in src/scrapers/http.py."
+            )
 
     def _extract_next_page_url(
         self,
