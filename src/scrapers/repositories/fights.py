@@ -330,7 +330,15 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
                 -- would arrive as FALSE and stomp a stored TRUE. The raw
                 -- argument is bound again (last parameter) so NULL really
                 -- means "keep the current value".
-                is_title_fight = COALESCE(%s, fights.is_title_fight),
+                -- A FOUGHT bout keeps its flag [b-futuros]: from then on it is
+                -- UFCStats' (backfill_results writes the one its bout label
+                -- states), and ufc.com relists the card for a day or two with
+                -- the same pre-fight class text, every morning.
+                is_title_fight = CASE
+                    WHEN fights.winner_id IS NOT NULL OR fights.method IS NOT NULL
+                        THEN fights.is_title_fight
+                    ELSE COALESCE(%s, fights.is_title_fight)
+                END,
                 status = NULL,
                 updated_at = NOW()
             RETURNING id

@@ -122,7 +122,9 @@ def test_upsert_update_branch_coalesces_with_stored_column(fakedb):
     flat = " ".join(conn.cursors[0].executed[0][0].split())
     # NOT EXCLUDED.is_title_fight (already coalesced to FALSE on the insert
     # side): the raw argument is re-bound so NULL keeps the stored value.
-    assert "is_title_fight = COALESCE(%s, fights.is_title_fight)" in flat
+    # Since 7-dic [b-futuros] that COALESCE sits in the ELSE of a CASE that
+    # leaves a fought bout's flag to UFCStats (test_titulo_futuros.py).
+    assert "ELSE COALESCE(%s, fights.is_title_fight) END" in flat
 
 
 # ------------------------------------------------- BE7: upsert reactivation
