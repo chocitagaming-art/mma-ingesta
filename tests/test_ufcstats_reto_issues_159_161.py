@@ -26,7 +26,9 @@ from src.scrapers.http import UfcStatsClient
 PROJECT_BOT_UA = "MMAStatusBot/1.0 (+https://mmastatus.app)"
 PAGE_URL = "https://www.ufcstats.com:443/statistics/events/completed"
 
-REAL_PAGE = "<html><body><table><tbody><tr><td>ok</td></tr></tbody></table></body></html>"
+REAL_PAGE = (
+    "<html><body><table><tbody><tr><td>ok</td></tr></tbody></table></body></html>"
+)
 
 
 def _challenge_current(nonce="903c8ddb6da91e29", target="00"):
@@ -67,7 +69,11 @@ class FakeResponse:
 
 
 def _client():
-    settings = Settings(database_url="postgresql://test", anthropic_api_key=None, request_delay_seconds=0)
+    settings = Settings(
+        database_url="postgresql://test",
+        anthropic_api_key=None,
+        request_delay_seconds=0,
+    )
     client = UfcStatsClient(settings, sleep=mock.Mock())
     client._session = mock.Mock()
     client._session.post.return_value = FakeResponse(status_code=204, text="")
@@ -112,7 +118,10 @@ def test_challenge_post_goes_to_the_page_host_with_its_own_origin():
     # The site now answers from https://www.ufcstats.com; sending
     # Origin: http://ufcstats.com would be a cross-origin POST.
     client = _client()
-    client._session.get.side_effect = [FakeResponse(text=_challenge_current()), FakeResponse()]
+    client._session.get.side_effect = [
+        FakeResponse(text=_challenge_current()),
+        FakeResponse(),
+    ]
 
     client.fetch("http://ufcstats.com/statistics/events/completed")
 
@@ -126,7 +135,10 @@ def test_unparseable_challenge_raises_a_typed_error_with_a_clear_message():
     from src.scrapers.http import UfcStatsChallengeError
 
     client = _client()
-    broken = "<p>Checking your browser</p><script>xhr.open('POST',\"/__c\",true);</script>"
+    broken = (
+        "<p>Checking your browser</p>"
+        "<script>xhr.open('POST',\"/__c\",true);</script>"
+    )
     client._session.get.side_effect = [FakeResponse(text=broken)]
 
     with pytest.raises(UfcStatsChallengeError) as excinfo:
@@ -141,7 +153,9 @@ def test_absurd_difficulty_is_refused_instead_of_hanging():
     from src.scrapers.http import UfcStatsChallengeError
 
     client = _client()
-    client._session.get.side_effect = [FakeResponse(text=_challenge_current(target="0" * 12))]
+    client._session.get.side_effect = [
+        FakeResponse(text=_challenge_current(target="0" * 12))
+    ]
 
     with pytest.raises(UfcStatsChallengeError):
         client.fetch("http://ufcstats.com/statistics/events/completed")
@@ -159,7 +173,9 @@ def test_default_user_agent_is_the_project_bot_identity():
     assert "Origin" not in headers
 
 
-def test_backfill_results_main_turns_a_blocked_ufcstats_into_a_clear_annotation(monkeypatch, capsys):
+def test_backfill_results_main_turns_a_blocked_ufcstats_into_a_clear_annotation(
+    monkeypatch, capsys
+):
     # The consolidate-results run used to end in a bare traceback. It must stay
     # red (the data did not arrive) but say what happened in one line that
     # GitHub shows on the run page.
@@ -167,7 +183,9 @@ def test_backfill_results_main_turns_a_blocked_ufcstats_into_a_clear_annotation(
     from src.scrapers.http import UfcStatsChallengeError
 
     def blocked(**_kwargs):
-        raise UfcStatsChallengeError("Unable to parse UFCStats anti-bot challenge: format changed.")
+        raise UfcStatsChallengeError(
+            "Unable to parse UFCStats anti-bot challenge: format changed."
+        )
 
     monkeypatch.setattr(backfill_results, "backfill", blocked)
     monkeypatch.setattr(backfill_results, "configure_logging", lambda: None)
@@ -206,8 +224,14 @@ def _backfill_with_one_event(monkeypatch, fill_error):
     fill = mock.Mock(side_effect=fill_error)
     monkeypatch.setattr(backfill_results, "get_settings", lambda: settings)
     monkeypatch.setattr(backfill_results, "connect", fake_connect)
-    monkeypatch.setattr(backfill_results, "_get_events_needing_results", lambda *_a, **_k: events)
-    monkeypatch.setattr(backfill_results.UfcStatsClient, "fetch", lambda self, url: mock.Mock(soup=None))
+    monkeypatch.setattr(
+        backfill_results, "_get_events_needing_results", lambda *_a, **_k: events
+    )
+    monkeypatch.setattr(
+        backfill_results.UfcStatsClient,
+        "fetch",
+        lambda self, url: mock.Mock(soup=None),
+    )
     monkeypatch.setattr(backfill_results, "parse_events_index", lambda *_a: [])
     monkeypatch.setattr(backfill_results, "_match_event", lambda *_a: "http://ufcstats.com/event-details/x")
     monkeypatch.setattr(backfill_results, "_get_bouts", lambda *_a: [])
@@ -231,7 +255,9 @@ def test_a_block_on_an_event_page_stops_the_run_instead_of_being_counted(monkeyp
     assert fill.call_count == 1
 
 
-def test_a_block_on_an_event_page_ends_main_red_with_the_annotation(monkeypatch, capsys):
+def test_a_block_on_an_event_page_ends_main_red_with_the_annotation(
+    monkeypatch, capsys
+):
     from src.scrapers.http import UfcStatsChallengeError
 
     backfill_results, _fill = _backfill_with_one_event(
@@ -250,7 +276,9 @@ def test_a_block_on_an_event_page_ends_main_red_with_the_annotation(monkeypatch,
 def test_an_ordinary_event_error_still_moves_on_to_the_next_event(monkeypatch):
     # Guard: only the anti-bot block stops the run. A broken page of one event
     # is still counted and the batch goes on.
-    backfill_results, fill = _backfill_with_one_event(monkeypatch, ValueError("odd markup"))
+    backfill_results, fill = _backfill_with_one_event(
+        monkeypatch, ValueError("odd markup")
+    )
 
     counts = backfill_results.backfill(dry_run=True)
 

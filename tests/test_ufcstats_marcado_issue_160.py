@@ -39,7 +39,8 @@ def _soup(html: str) -> BeautifulSoup:
 
 
 EVENT_ROW_NEW = f"""
-<html><body><table class="b-fight-details__table"><tbody class="b-fight-details__table-body">
+<html><body><table class="b-fight-details__table">
+<tbody class="b-fight-details__table-body">
 <tr class="b-fight-details__table-row b-fight-details__table-row__hover row-clickable"
     data-href="/fight-details/31241b65fa0fe5a4">
   <td><p><a class="b-flag b-flag_style_green" href="/fight-details/31241b65fa0fe5a4">
@@ -50,7 +51,8 @@ EVENT_ROW_NEW = f"""
   <td><p>50</p><p>16</p></td>
   <td><p>0</p><p>2</p></td>
   <td><p>0</p><p>0</p></td>
-  <td><p>Welterweight<br/><img alt="PERF" class="bonus-icon" src="/static/img/perf.png"/></p></td>
+  <td><p>Welterweight<br/><img alt="PERF" class="bonus-icon"
+      src="/static/img/perf.png"/></p></td>
   <td><p>KO/TKO</p><p>Punches</p></td>
   <td><p>4</p></td>
   <td><p>3:48</p></td>
@@ -91,7 +93,8 @@ def test_recover_winners_reads_the_new_rows():
 
 
 def _round_block(number: int, garry: tuple[str, ...], amosov: tuple[str, ...]) -> str:
-    # garry/amosov: KD, Sig. str., Sig. str. %, Total str., Td, Td %, Sub. att, Rev., Ctrl
+    # garry/amosov: KD, Sig. str., Sig. str. %, Total str., Td, Td %, Sub. att,
+    # Rev., Ctrl
     cells = "".join(f"<td><p>{g}</p><p>{a}</p></td>" for g, a in zip(garry, amosov))
     return f"""
  <tbody class="b-fight-details__table-row_type_head">
@@ -99,11 +102,23 @@ def _round_block(number: int, garry: tuple[str, ...], amosov: tuple[str, ...]) -
  </tbody>
  <tbody>
   <tr class="b-fight-details__table-row">
-   <td><p><a href="{GARRY}">Ian Machado Garry</a></p><p><a href="{AMOSOV}">Yaroslav Amosov</a></p></td>
+   <td><p><a href="{GARRY}">Ian Machado Garry</a></p>
+       <p><a href="{AMOSOV}">Yaroslav Amosov</a></p></td>
    {cells}
   </tr>
  </tbody>"""
 
+
+_ROUND_1 = _round_block(
+    1,
+    ("0", "7 of 20", "35%", "14 of 27", "0 of 0", "---", "0", "0", "0:00"),
+    ("0", "5 of 17", "29%", "9 of 22", "2 of 6", "33%", "1", "0", "1:30"),
+)
+_ROUND_2 = _round_block(
+    2,
+    ("1", "5 of 17", "29%", "6 of 18", "0 of 0", "---", "0", "0", "0:10"),
+    ("0", "3 of 14", "21%", "5 of 15", "1 of 3", "33%", "0", "0", "0:00"),
+)
 
 FIGHT_PAGE_NEW = f"""
 <html><body>
@@ -113,9 +128,12 @@ FIGHT_PAGE_NEW = f"""
   <th>Fighter</th><th>KD</th><th>Sig. str.</th><th>Sig. str. %</th><th>Total str.</th>
   <th>Td</th><th>Td %</th><th>Sub. att</th><th>Rev.</th><th>Ctrl</th></tr></thead>
  <tbody class="b-fight-details__table-body"><tr class="b-fight-details__table-row">
-  <td><p><a href="{GARRY}">Ian Machado Garry</a></p><p><a href="{AMOSOV}">Yaroslav Amosov</a></p></td>
-  <td><p>1</p><p>0</p></td><td><p>12 of 37</p><p>8 of 31</p></td><td><p>32%</p><p>25%</p></td>
-  <td><p>20 of 45</p><p>14 of 37</p></td><td><p>0 of 0</p><p>3 of 9</p></td><td><p>---</p><p>33%</p></td>
+  <td><p><a href="{GARRY}">Ian Machado Garry</a></p>
+      <p><a href="{AMOSOV}">Yaroslav Amosov</a></p></td>
+  <td><p>1</p><p>0</p></td><td><p>12 of 37</p><p>8 of 31</p></td>
+  <td><p>32%</p><p>25%</p></td>
+  <td><p>20 of 45</p><p>14 of 37</p></td><td><p>0 of 0</p><p>3 of 9</p></td>
+  <td><p>---</p><p>33%</p></td>
   <td><p>0</p><p>1</p></td><td><p>0</p><p>0</p></td><td><p>0:10</p><p>1:30</p></td>
  </tr></tbody>
 </table>
@@ -125,10 +143,8 @@ FIGHT_PAGE_NEW = f"""
  <thead class="b-fight-details__table-head_rnd"><tr class="b-fight-details__table-row">
   <th>Fighter</th><th>KD</th><th>Sig. str.</th><th>Sig. str. %</th><th>Total str.</th>
   <th>Td %</th><th>Td %</th><th>Sub. att</th><th>Rev.</th><th>Ctrl</th></tr></thead>
- {_round_block(1, ("0", "7 of 20", "35%", "14 of 27", "0 of 0", "---", "0", "0", "0:00"),
-                  ("0", "5 of 17", "29%", "9 of 22", "2 of 6", "33%", "1", "0", "1:30"))}
- {_round_block(2, ("1", "5 of 17", "29%", "6 of 18", "0 of 0", "---", "0", "0", "0:10"),
-                  ("0", "3 of 14", "21%", "5 of 15", "1 of 3", "33%", "0", "0", "0:00"))}
+ {_ROUND_1}
+ {_ROUND_2}
 </table>
 </section>
 </body></html>
