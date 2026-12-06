@@ -813,6 +813,13 @@ def backfill(
                     _fill_event(connection, client, settings, event_id, bouts, detail_url, counts, dry_run)
                     if not dry_run:
                         connection.commit()
+                except UfcStatsChallengeError:
+                    # A block is not one broken event: every page after this one
+                    # gets the same challenge. Stop and let main() end the run
+                    # red with its ::error line, instead of a green run that
+                    # consolidated nothing.
+                    rollback_seguro(connection)
+                    raise
                 except Exception as exc:  # noqa: BLE001 - keep going to the next event
                     rollback_seguro(connection)
                     counts["event_errors"] += 1

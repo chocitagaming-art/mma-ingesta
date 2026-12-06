@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 from dotenv import load_dotenv
 
+from .identity import BOT_USER_AGENT
+
 
 load_dotenv()
 
@@ -16,9 +18,7 @@ class Settings:
     odds_api_key: str | None = None
     request_delay_seconds: float = 1.25
     request_timeout_seconds: int = 30
-    # The only identity this project shows to third-party sites (owner rule):
-    # no personal data, no browser impersonation.
-    user_agent: str = "MMAStatusBot/1.0 (+https://mmastatus.app)"
+    user_agent: str = BOT_USER_AGENT
     promotion_id_ufc: int = 1
     source_name: str = "ufcstats"
 

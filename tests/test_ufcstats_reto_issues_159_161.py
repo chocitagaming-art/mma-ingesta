@@ -180,3 +180,79 @@ def test_backfill_results_main_turns_a_blocked_ufcstats_into_a_clear_annotation(
     out = capsys.readouterr().out
     assert "::error title=UFCStats bloqueado::" in out
     assert "format changed" in out
+
+
+def _backfill_with_one_event(monkeypatch, fill_error):
+    """Run backfill() over two matched events whose page fetch raises ``fill_error``.
+
+    Everything around it is faked: no database, no network.
+    """
+    import contextlib
+    import datetime
+
+    from src.scrapers import backfill_results
+
+    connection = mock.Mock(name="connection", closed=0)
+
+    @contextlib.contextmanager
+    def fake_connect(_url):
+        yield connection
+
+    settings = Settings(database_url="postgresql://test", anthropic_api_key=None)
+    events = [
+        (1105, "UFC Fight Night: A vs B", datetime.date(2026, 12, 5)),
+        (1106, "UFC Fight Night: C vs D", datetime.date(2026, 12, 12)),
+    ]
+    fill = mock.Mock(side_effect=fill_error)
+    monkeypatch.setattr(backfill_results, "get_settings", lambda: settings)
+    monkeypatch.setattr(backfill_results, "connect", fake_connect)
+    monkeypatch.setattr(backfill_results, "_get_events_needing_results", lambda *_a, **_k: events)
+    monkeypatch.setattr(backfill_results.UfcStatsClient, "fetch", lambda self, url: mock.Mock(soup=None))
+    monkeypatch.setattr(backfill_results, "parse_events_index", lambda *_a: [])
+    monkeypatch.setattr(backfill_results, "_match_event", lambda *_a: "http://ufcstats.com/event-details/x")
+    monkeypatch.setattr(backfill_results, "_get_bouts", lambda *_a: [])
+    monkeypatch.setattr(backfill_results, "_fill_event", fill)
+    return backfill_results, fill
+
+
+def test_a_block_on_an_event_page_stops_the_run_instead_of_being_counted(monkeypatch):
+    # The index can pass and the challenge still change mid-run (an event or a
+    # fight page). The per-event `except Exception` used to swallow it as an
+    # event_error, so the run ended green having consolidated nothing.
+    from src.scrapers.http import UfcStatsChallengeError
+
+    backfill_results, fill = _backfill_with_one_event(
+        monkeypatch, UfcStatsChallengeError("challenge asked for 7 zeros")
+    )
+
+    with pytest.raises(UfcStatsChallengeError):
+        backfill_results.backfill(dry_run=True)
+    # No point hammering the next events: UFCStats blocks them all the same.
+    assert fill.call_count == 1
+
+
+def test_a_block_on_an_event_page_ends_main_red_with_the_annotation(monkeypatch, capsys):
+    from src.scrapers.http import UfcStatsChallengeError
+
+    backfill_results, _fill = _backfill_with_one_event(
+        monkeypatch, UfcStatsChallengeError("challenge asked for 7 zeros")
+    )
+    monkeypatch.setattr(backfill_results, "configure_logging", lambda: None)
+    monkeypatch.setattr("sys.argv", ["backfill_results", "--dry-run"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        backfill_results.main()
+
+    assert excinfo.value.code == 1
+    assert "::error title=UFCStats bloqueado::" in capsys.readouterr().out
+
+
+def test_an_ordinary_event_error_still_moves_on_to_the_next_event(monkeypatch):
+    # Guard: only the anti-bot block stops the run. A broken page of one event
+    # is still counted and the batch goes on.
+    backfill_results, fill = _backfill_with_one_event(monkeypatch, ValueError("odd markup"))
+
+    counts = backfill_results.backfill(dry_run=True)
+
+    assert counts["event_errors"] == 2
+    assert fill.call_count == 2

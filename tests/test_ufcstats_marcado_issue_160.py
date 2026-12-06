@@ -150,11 +150,26 @@ def test_round_stats_with_tbody_round_markers():
     assert by_key[("Yaroslav Amosov", 1)]["control_time_seconds"] == 90
 
 
-def test_totals_sum_the_rounds_once_with_the_new_markup():
-    # The class-less all-rounds table must not be added on top of the rounds.
-    totals = {t.fighter_name: t.stats for t in parse_fight_stats(_soup(FIGHT_PAGE_NEW))}
+def test_guard_totals_are_the_sum_of_the_rounds_not_the_classless_table():
+    # GUARD, not proof of the Issue #160 fix: parse_fight_stats already summed
+    # the per-round table before it (this passes on the old code too). It pins
+    # WHICH table feeds the totals: on the real page the class-less all-rounds
+    # table carries the same figures, so here it is given different ones (99 of
+    # 99, 8 of 9, 9:59). If the totals ever came from it, or from both tables
+    # added together, this fails.
+    page = (
+        FIGHT_PAGE_NEW.replace("<p>12 of 37</p>", "<p>99 of 99</p>")
+        .replace("<p>3 of 9</p>", "<p>8 of 9</p>")
+        .replace("<p>0:10</p><p>1:30</p>", "<p>0:10</p><p>9:59</p>")
+    )
+    assert "99 of 99" in page and "8 of 9" in page and "9:59" in page
 
+    totals = {t.fighter_name: t.stats for t in parse_fight_stats(_soup(page))}
+
+    # Round 1 + round 2 of the per-round table.
     assert totals["Ian Machado Garry"]["sig_strikes_landed"] == 12
     assert totals["Ian Machado Garry"]["sig_strikes_attempted"] == 37
+    assert totals["Ian Machado Garry"]["knockdowns"] == 1
     assert totals["Yaroslav Amosov"]["takedowns_landed"] == 3
+    assert totals["Yaroslav Amosov"]["takedowns_attempted"] == 9
     assert totals["Yaroslav Amosov"]["control_time_seconds"] == 90
