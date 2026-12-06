@@ -39,6 +39,7 @@ WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "refr
 PASOS = (
     "upcoming_events",
     "link_upcoming",
+    "scheduled_rounds_espn",
     "enrich_upcoming",
     "enrich_records_espn",
     "backfill_results",

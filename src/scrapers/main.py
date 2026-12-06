@@ -13,12 +13,18 @@ from .logging_config import configure_logging
 from .models import FightRecord
 from .parsers.events import parse_events_index
 from .parsers.fighters import parse_fighter_detail, parse_fighter_index
-from .parsers.fights import build_fight_stats_record, parse_event_fights, parse_fight_stats
+from .parsers.fights import (
+    build_fight_stats_record,
+    parse_event_fights,
+    parse_fight_stats,
+    parse_scheduled_rounds,
+)
 from .repositories.events import find_existing_event_id, upsert_event
 from .repositories.fighters import get_fighter_id_by_source, upsert_fighter
 from .repositories.fights import (
     get_fight_corner_assignment,
     list_fights_for_winner_repair,
+    update_fight_scheduled_rounds,
     update_fight_winner,
     upsert_fight,
     upsert_fight_stats,
@@ -235,6 +241,11 @@ def scrape_events(
                 connection.commit()
                 try:
                     fight_page = client.fetch(parsed_fight.detail_url)
+                    # The fight was stored with the event-page GUESS of its
+                    # rounds; its own page states the real ones [n-6].
+                    detail_rounds = parse_scheduled_rounds(fight_page.soup)
+                    if detail_rounds is not None:
+                        update_fight_scheduled_rounds(connection, fight_id, detail_rounds)
                     parsed_stats = parse_fight_stats(fight_page.soup)
                     for fighter_stats in parsed_stats:
                         _ensure_fighter_present(

@@ -303,7 +303,26 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
                 -- A missing class text or an unsplit "Fight Card" template
                 -- (no segment headers) arrives as NULL: keep what we had.
                 weight_class = COALESCE(EXCLUDED.weight_class, fights.weight_class),
-                scheduled_rounds = EXCLUDED.scheduled_rounds,
+                -- ufc.com publishes no round count: EXCLUDED.scheduled_rounds
+                -- is only a GUESS (5 for bout 1 or a title, else 3). Writing it
+                -- blindly re-stomped every morning the value that ESPN's
+                -- scoreboard or a manual fix had put there (scheduled_rounds_espn,
+                -- n-6: Garry-Amosov stored at 3, finished in R4). So the guess
+                -- only decides when there is nothing better: nothing stored, the
+                -- slot moved (new bout_order) or it just became a title bout
+                -- (EXCLUDED.is_title_fight is COALESCE(arg, FALSE), so a NULL
+                -- argument can never fake that). A fought bout keeps what it
+                -- has (ufcstats owns it). fights.* is the STORED row here, so
+                -- the order of the SET items does not matter.
+                scheduled_rounds = CASE
+                    WHEN fights.winner_id IS NOT NULL OR fights.method IS NOT NULL
+                        THEN COALESCE(fights.scheduled_rounds, EXCLUDED.scheduled_rounds)
+                    WHEN fights.scheduled_rounds IS NULL
+                      OR EXCLUDED.bout_order IS DISTINCT FROM fights.bout_order
+                      OR (EXCLUDED.is_title_fight AND NOT fights.is_title_fight)
+                        THEN EXCLUDED.scheduled_rounds
+                    ELSE fights.scheduled_rounds
+                END,
                 bout_order = EXCLUDED.bout_order,
                 card_segment = COALESCE(EXCLUDED.card_segment, fights.card_segment),
                 -- Not EXCLUDED.is_title_fight: that already went through the
@@ -333,6 +352,24 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
             ),
         )
         return int(cursor.fetchone()[0])
+
+
+def update_fight_scheduled_rounds(connection: PgConnection, fight_id: int, rounds: int) -> bool:
+    """Store the scheduled rounds a fight-details page states ("Time format").
+
+    That page is the truth for a fought bout, so it overwrites any guess; the
+    IS DISTINCT FROM guard makes it a no-op (and False) when already right.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE fights SET scheduled_rounds = %s, updated_at = NOW()
+             WHERE id = %s AND scheduled_rounds IS DISTINCT FROM %s
+            RETURNING id
+            """,
+            (rounds, fight_id, rounds),
+        )
+        return bool(cursor.rowcount)
 
 
 def upsert_fight(connection: PgConnection, fight: FightRecord) -> int:

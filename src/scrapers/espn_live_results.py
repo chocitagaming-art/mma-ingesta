@@ -325,6 +325,10 @@ class LiveFight:
     # end_time) son el asalto y el reloj ACTUALES, no los finales.
     status_name: str | None = None
     status_detail: str | None = None
+    # Rondas PROGRAMADAS (format.regulation.periods): 3 o 5. Llega antes de
+    # la velada, y es la unica fuente que sabe que un coestelar sin titulo va
+    # a 5 (Garry-Amosov, 5-dic-2026) [n-6]. ufc.com no publica el dato.
+    scheduled_rounds: int | None = None
 
 
 @dataclass(frozen=True)
@@ -357,6 +361,28 @@ def parse_scoreboard(payload: dict[str, Any]) -> list[LiveEvent]:
     return events
 
 
+# UFC only schedules 3 or 5 rounds. Anything else from ESPN is noise, and it
+# happens: on 26-sep-2026 (event 1091) two plain 3-round prelims came with
+# periods=4 (fights 16351 and 16352, finished in R2 and R1).
+_UFC_SCHEDULED_ROUNDS = (3, 5)
+
+
+def regulation_periods(competition: dict[str, Any]) -> int | None:
+    """Scheduled rounds from a scoreboard competition, or None.
+
+    ``competition.format.regulation.periods`` (verified 6-dic-2026 on the cards
+    of 5-dic and 12-dic: 5 for both main and co-main, 3 for the rest). Only a
+    real int 3 or 5 counts: a bool (an int subclass), a string, a float or any
+    other number is a shape change or noise, and guessing from it is worse
+    than leaving the bout alone.
+    """
+    regulation = ((competition.get("format") or {}).get("regulation") or {})
+    periods = regulation.get("periods")
+    if type(periods) is not int or periods not in _UFC_SCHEDULED_ROUNDS:
+        return None
+    return periods
+
+
 def _parse_competition(competition: dict[str, Any]) -> LiveFight | None:
     competitors = competition.get("competitors") or []
     if len(competitors) < 2:
@@ -383,6 +409,7 @@ def _parse_competition(competition: dict[str, Any]) -> LiveFight | None:
             if (status_type.get("shortDetail") or status_type.get("detail"))
             else None
         ),
+        scheduled_rounds=regulation_periods(competition),
     )
 
 

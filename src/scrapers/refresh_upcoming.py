@@ -1,17 +1,18 @@
 """Orchestrate the upcoming-event refresh pipeline end to end.
 
-Keeping the live site current when cards are announced or dates pass takes five
+Keeping the live site current when cards are announced or dates pass takes six
 separate scrapers, run in a fixed order. This module chains them so a single
 command does the whole refresh:
 
-  1. upcoming_events     - re-scrape ufc.com/events (events + bouts; complete past ones)
-  2. link_upcoming       - create + link name-only bout fighters from ESPN
-  3. enrich_upcoming     - ESPN photo / nationality / measures for upcoming gaps
-  4. enrich_records_espn - fill any remaining 0-0-0 records from ESPN
-  5. backfill_results    - fill winner/method/round onto bouts of events that just finished
+  1. upcoming_events       - re-scrape ufc.com/events (events + bouts; complete past ones)
+  2. link_upcoming         - create + link name-only bout fighters from ESPN
+  3. scheduled_rounds_espn - real scheduled rounds (3/5) from ESPN's scoreboard (n-6)
+  4. enrich_upcoming       - ESPN photo / nationality / measures for upcoming gaps
+  5. enrich_records_espn   - fill any remaining 0-0-0 records from ESPN
+  6. backfill_results      - fill winner/method/round onto bouts of events that just finished
 
 Each step writes on its own DB connection and commits before the next starts, so
-ordering dependencies (step 2 needs step 1's events; steps 3-5 need step 2's
+ordering dependencies (step 2 needs step 1's events; steps 3-6 need step 2's
 fighters) hold. Steps are independent failures: if one raises, it is logged and
 the pipeline continues — later steps still maintain existing data. A combined
 per-step summary is printed at the end and the process exits non-zero if any
@@ -42,6 +43,7 @@ from .enrich_records_espn import enrich_records
 from .enrich_upcoming import enrich_upcoming_fighters
 from .link_upcoming_fighters import link_upcoming
 from .logging_config import configure_logging
+from .scheduled_rounds_espn import refresh_scheduled_rounds
 from .upcoming_events import scrape_upcoming_events
 
 LOGGER = logging.getLogger(__name__)
@@ -64,6 +66,7 @@ ALARM_COUNTERS: dict[str, tuple[str, ...]] = {
         "events_skipped_detail",
     ),
     "backfill_results": ("event_errors",),
+    "scheduled_rounds_espn": ("event_errors",),
 }
 
 # The other way round: counters that must NOT be 0. An empty ufc.com listing
@@ -147,6 +150,8 @@ def refresh(
             lambda: scrape_upcoming_events(dry_run=dry_run, forzar_eventos=forzar_eventos),
         ),
         ("link_upcoming", lambda: link_upcoming(dry_run=dry_run)),
+        # After link_upcoming: a name-only slot has no fighter id to resolve.
+        ("scheduled_rounds_espn", lambda: refresh_scheduled_rounds(dry_run=dry_run)),
         ("enrich_upcoming", lambda: enrich_upcoming_fighters(dry_run=dry_run)),
         ("enrich_records_espn", lambda: enrich_records(dry_run=dry_run, limit=records_limit)),
         ("backfill_results", lambda: backfill(dry_run=dry_run)),

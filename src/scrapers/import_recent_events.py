@@ -37,7 +37,12 @@ from .logging_config import configure_logging
 from .main import _ensure_fighter_present, _resolve_fighter_id
 from .models import FightRecord
 from .parsers.events import parse_events_index
-from .parsers.fights import build_fight_stats_record, parse_event_fights, parse_fight_stats
+from .parsers.fights import (
+    build_fight_stats_record,
+    parse_event_fights,
+    parse_fight_stats,
+    scheduled_rounds_from_detail,
+)
 from .repositories.events import find_existing_event_id, upsert_event
 from .repositories.fights import upsert_fight, upsert_fight_stats
 from .utils import clean_text, source_id_from_url
@@ -132,7 +137,11 @@ def import_recent_events(
                     fighter_blue_id=blue_id,
                     weight_class=parsed_fight.weight_class,
                     weight_grams=None,
-                    scheduled_rounds=parsed_fight.scheduled_rounds,
+                    # The fight page is already in hand: its "Time format" beats
+                    # the event-page guess (a non-title 5-round main event) [n-6].
+                    scheduled_rounds=scheduled_rounds_from_detail(
+                        fight_page.soup, parsed_fight.scheduled_rounds
+                    ),
                     winner_id=winner_id,
                     method=parsed_fight.method,
                     end_round=parsed_fight.end_round,

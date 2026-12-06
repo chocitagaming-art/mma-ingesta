@@ -77,7 +77,8 @@ def parse_event_fights(soup: BeautifulSoup, settings: Settings) -> list[FightPag
                 blue_source_id=blue_source_id,
                 weight_class=clean_text(weight_cell.get_text(" ", strip=True) if weight_cell else None),
                 scheduled_rounds=_infer_scheduled_rounds(
-                    clean_text(weight_cell.get_text(" ", strip=True) if weight_cell else None)
+                    clean_text(weight_cell.get_text(" ", strip=True) if weight_cell else None),
+                    is_title=_row_has_title_belt(weight_cell),
                 ),
                 winner_corner=winner_corner,
                 method=_join_method(method, method_detail),
@@ -444,9 +445,19 @@ def _join_method(method: str | None, detail: str | None) -> str | None:
     return method or detail
 
 
-def _infer_scheduled_rounds(weight_class: str | None) -> int | None:
+def _infer_scheduled_rounds(weight_class: str | None, *, is_title: bool = False) -> int | None:
+    """GUESS of the rounds from an event-page row: 5 for a title bout, else 3.
+
+    ufcstats marks a title bout with a belt ICON in this cell, never with text,
+    so the text test alone wrote 3 for every title fight ever imported (479 of
+    them on 6-dic-2026) [n-6]. It still cannot see a non-title 5-round main or
+    co-main event: callers holding the fight-details page must prefer
+    :func:`scheduled_rounds_from_detail`.
+    """
     if not weight_class:
         return None
+    if is_title:
+        return 5
     lowered = weight_class.lower()
     if "title" in lowered or "main event" in lowered:
         return 5
@@ -476,3 +487,13 @@ def parse_scheduled_rounds(soup: BeautifulSoup) -> int | None:
         match = _TIME_FORMAT_ROUNDS_RE.search(item.get_text(" ", strip=True))
         return int(match.group(1)) if match else None
     return None
+
+def scheduled_rounds_from_detail(soup: BeautifulSoup, fallback: int | None) -> int | None:
+    """The rounds to store for a bout whose fight-details page is in hand.
+
+    The page's own "Time format" is the truth; the event-page guess
+    (``FightPageRecord.scheduled_rounds``) only stands when the page carries
+    no round count. Shared by every importer that already fetches the page,
+    so none of them pays an extra request for it.
+    """
+    return parse_scheduled_rounds(soup) or fallback

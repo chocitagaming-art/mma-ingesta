@@ -77,8 +77,13 @@ from .parsers.fights import (
     parse_event_fights,
     parse_fight_stats,
     parse_fight_stats_rounds,
+    parse_scheduled_rounds,
 )
-from .repositories.fights import upsert_fight_stats, upsert_fight_stats_rounds
+from .repositories.fights import (
+    update_fight_scheduled_rounds,
+    upsert_fight_stats,
+    upsert_fight_stats_rounds,
+)
 from .utils import clean_text
 
 LOGGER = logging.getLogger(__name__)
@@ -597,6 +602,10 @@ def _fill_event(connection, client, settings, event_id, bouts, detail_url, count
             continue
         # One fetch of the fight's own detail page serves both the result and the stats.
         fight_page = client.fetch(fight.detail_url)
+        # ...and the real scheduled rounds ("Time format: 5 Rnd"): ufc.com has
+        # none, so a non-title 5-round co-main arrives here stored at its 3-round
+        # guess (fight 21246, Garry-Amosov, finished in R4) [n-6].
+        _fill_scheduled_rounds(connection, bout, fight_page.soup, counts, dry_run)
         # Only fill a result when ufcstats actually has a method; writing NULL over
         # NULL is a no-op that re-qualifies the bout forever and inflates the count.
         if needs_result and fight.method is not None:
@@ -656,6 +665,20 @@ def _fill_event(connection, client, settings, event_id, bouts, detail_url, count
         # ufc.com bouts, zero extra fetches).
         if bout.needs_officials(fight.method):
             _fill_officials(connection, bout, fight_page.soup, counts, dry_run)
+
+
+def _fill_scheduled_rounds(connection, bout, fight_page_soup, counts, dry_run) -> None:
+    """Correct fights.scheduled_rounds from the detail page's "Time format".
+
+    Silent when the page has no round count (old "No Time Limit" bouts) or the
+    stored value is already right; counted as scheduled_rounds_fixed otherwise.
+    """
+    rounds = parse_scheduled_rounds(fight_page_soup)
+    if rounds is None or dry_run:
+        return
+    if update_fight_scheduled_rounds(connection, bout.id, rounds):
+        counts["scheduled_rounds_fixed"] += 1
+        LOGGER.info("  %s vs %s -> %s scheduled rounds (ufcstats)", bout.red_name, bout.blue_name, rounds)
 
 
 def _fill_round_stats(connection, bout, fight_page_soup, counts, dry_run) -> None:
