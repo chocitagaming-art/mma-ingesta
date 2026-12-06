@@ -55,6 +55,10 @@ LOGGER = logging.getLogger(__name__)
 # NOT alarms, on purpose: backfill_results.events_unmatched is 1 EVERY day (the
 # Road To UFC, event 1094, is not on ufcstats) and would keep the cron red for
 # good; neither are bouts_unmatched, stats_unmatched or the link/enrich counts.
+# Nor upcoming_events.upcoming_vanished (a FUTURE event gone from the complete
+# ufc.com listing): it stays a WARNING, since it would stay red every day until
+# someone handles the row by hand. The row is left as is, and once its date
+# passes the absence-based close completes it, as it always did.
 ALARM_COUNTERS: dict[str, tuple[str, ...]] = {
     "upcoming_events": (
         "write_errors",
@@ -62,6 +66,9 @@ ALARM_COUNTERS: dict[str, tuple[str, ...]] = {
         "listing_pages_failed",
         "cards_guarded",
         "events_skipped_detail",
+        # A numbered slug ('ufc-176') whose title lacks its number: the phantom
+        # event 1102 of Issue #155. Rejected, not written; a human must look.
+        "events_rejected",
     ),
     "backfill_results": ("event_errors",),
 }

@@ -248,14 +248,18 @@ def main() -> None:
         abiertos = cur.fetchall()
         if abiertos:
             for ev_id, ev_name, ev_date, dias in abiertos:
-                # refresh-upcoming (06:00 UTC) lo cierra, pero SOLO cuando
-                # ufc.com ya lo ha sacado de su lista de próximos.
+                # refresh-upcoming lo cierra en su siguiente pasada: por el
+                # resultado del estelar (fecha ya pasada) o porque ufc.com ya
+                # no lo lista. Su cron dice 06:00 UTC, pero GitHub lo arranca
+                # con horas de retraso variables.
                 nivel = WARN if int(dias) <= 1 else BAD
                 print(f"{nivel} {ev_date} [{ev_id}] {ev_name} — {int(dias)}d en 'upcoming'")
                 if int(dias) > 1:
                     problems.append(f"evento {ev_id} sigue 'upcoming' {int(dias)}d después")
-            print("         Lo cierra refresh-upcoming (06:00 UTC), y solo cuando")
-            print("         ufc.com ya lo ha quitado de su lista de próximos.")
+            print("         Lo cierra refresh-upcoming en su siguiente pasada:")
+            print("         por el resultado del estelar (fecha pasada) o")
+            print("         porque ufc.com ya no lo lista. Si pasa de un día,")
+            print("         mira si el estelar tiene resultado.")
         else:
             print(f"{OK} ninguno")
 
