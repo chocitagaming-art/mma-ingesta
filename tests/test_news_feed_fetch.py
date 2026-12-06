@@ -433,3 +433,24 @@ def test_marca_reads_the_live_ufc_feed_not_the_frozen_mma_one():
     # of 11-nov among them. Pinned so nobody "restores" the dead URL.
     marca = dict(news.RSS_FEEDS)["Marca"]
     assert marca == "https://e00-marca.uecdn.es/rss/combates-ufc.xml"
+
+
+# ------------------------------------------------- codex review (7-dic-2026)
+
+
+def test_og_image_block_warning_never_logs_url_credentials(monkeypatch, caplog):
+    """The WARNING names the host only: netloc would carry user:password if a
+    feed ever published a link with userinfo, and the run log is public."""
+    monkeypatch.setattr(
+        news.requests,
+        "get",
+        lambda url, headers=None, timeout=None: FakeResponse(403, b"no"),
+    )
+    with caplog.at_level(logging.WARNING, logger=news.LOGGER.name):
+        news.fetch_og_image(
+            "https://someuser:s3cr3t@www.ufcespanol.com:8443/news/x",
+            counts=Counter(),
+        )
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("www.ufcespanol.com" in m for m in messages), messages
+    assert not any("s3cr3t" in m or "someuser" in m for m in messages), messages

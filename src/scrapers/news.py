@@ -429,7 +429,9 @@ def fetch_og_image(
             LOGGER.warning(
                 "og:image: %s bloquea al bot (HTTP %s): la noticia entra "
                 "sin la foto de la página",
-                urlsplit(url).netloc,
+                # hostname, not netloc: netloc keeps any user:password@ the
+                # feed's link carried, and this log is public.
+                urlsplit(url).hostname,
                 response.status_code,
             )
             if counts is not None:
