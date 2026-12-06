@@ -921,6 +921,9 @@ def main() -> None:
         "round_stats_rows", "round_stats_unmatched", "round_stats_empty",
         "referees_filled", "scorecards_inserted", "officials_unresolved",
         "officials_missing", "event_errors",
+        # [b-rotulo-titulo]: bout_label_sin_columna > 0 means migration 036
+        # is not applied yet.
+        "bout_labels_written", "bout_label_sin_columna", "title_flags_from_ufcstats",
     ]
     print(json.dumps({k: counts.get(k, 0) for k in keys}, indent=2))
 

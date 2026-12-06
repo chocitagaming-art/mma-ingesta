@@ -547,10 +547,20 @@ def is_title_label(label: str | None) -> bool | None:
     "... Title Bout" class text, so is_title_fight keeps one meaning. Telling a
     UFC belt from a tournament final is the label's job (fights.bout_label),
     not this flag's.
+
+    The BMF is NOT a title here: UFCStats labels it "UFC BMF Title Bout" (and
+    gives it the belt icon), but the 4 BMF bouts already stored are
+    is_title_fight = false and none of the 481 ufcstats titles is a BMF, so
+    counting it would give the flag two meanings by date (the web's belt and
+    the model read it). Pending the owner's call; the literal label is kept in
+    fights.bout_label either way.
     """
     if label is None:
         return None
-    return "title bout" in label.lower()
+    lowered = label.lower()
+    if "bmf" in lowered.split():
+        return False
+    return "title bout" in lowered
 
 
 def scheduled_rounds_from_detail(soup: BeautifulSoup, fallback: int | None) -> int | None:

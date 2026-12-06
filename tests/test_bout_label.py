@@ -247,3 +247,54 @@ def test_fill_event_dry_run_writes_nothing(fakedb):
     conn, _client, _counts = _run(fakedb, True, " UFC Heavyweight Title Bout", dry_run=True)
     assert _writes(conn, "SET bout_label") == []
     assert _writes(conn, "SET is_title_fight") == []
+
+
+# ------------------------------------- 4) the BMF is not a division belt [b-rotulo-titulo]
+#
+# UFCStats labels the BMF "UFC BMF Title Bout" and gives it the belt icon
+# (read live 7-dic-2026: UFC 244 Masvidal-Diaz, UFC 291 Poirier-Gaethje 2,
+# UFC 300 Holloway-Gaethje, UFC 318 Holloway-Poirier 3, and UFC 335
+# Oliveira-Lopes before the velada). The 4 fought ones are stored with
+# is_title_fight = false and none of the 481 ufcstats titles is a BMF, so the
+# flag keeps that meaning until the owner decides otherwise; the literal label
+# still goes to fights.bout_label.
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["UFC BMF Title Bout", "ufc bmf title bout", "UFC Lightweight BMF Title Bout"],
+)
+def test_bmf_label_is_not_a_title(label):
+    assert is_title_label(label) is False
+
+
+def test_fill_event_bmf_keeps_the_label_but_not_the_flag(fakedb):
+    conn, _client, counts = _run(fakedb, True, '<img src="http://x/belt.png"> UFC BMF Title Bout')
+    assert _writes(conn, "SET bout_label") == [
+        ("UFC BMF Title Bout", 19300, "UFC BMF Title Bout")
+    ]
+    assert _writes(conn, "SET is_title_fight") == [(False, 19300, False)]
+    assert counts["bout_labels_written"] == 1
+
+
+# ------------------------------------------- 5) the counters reach the summary
+
+
+def test_main_summary_prints_the_bout_label_counters(monkeypatch, capsys):
+    import json
+    import sys as _sys
+
+    import src.scrapers.backfill_results as br
+
+    fake = Counter(
+        {"bouts_filled": 11, "bout_labels_written": 9, "bout_label_sin_columna": 2,
+         "title_flags_from_ufcstats": 1}
+    )
+    monkeypatch.setattr(br, "backfill", lambda **_kw: fake)
+    monkeypatch.setattr(_sys, "argv", ["backfill_results"])
+    br.main()
+    out = json.loads(capsys.readouterr().out)
+    assert out["bout_labels_written"] == 9
+    assert out["bout_label_sin_columna"] == 2
+    assert out["title_flags_from_ufcstats"] == 1
+    assert out["bouts_filled"] == 11
