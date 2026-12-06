@@ -450,8 +450,10 @@ def _infer_scheduled_rounds(weight_class: str | None, *, is_title: bool = False)
 
     ufcstats marks a title bout with a belt ICON in this cell, never with text,
     so the text test alone wrote 3 for every title fight ever imported (479 of
-    them on 6-dic-2026) [n-6]. It still cannot see a non-title 5-round main or
-    co-main event: callers holding the fight-details page must prefer
+    them on 6-dic-2026) [n-6]. Still a guess both ways: ufcstats also puts the
+    belt on 3-round TOURNAMENT finals (TUF, Road to UFC: 30+ of them went to a
+    R3 5:00 decision), and it cannot see a non-title 5-round main or co-main.
+    Callers holding the fight-details page must prefer
     :func:`scheduled_rounds_from_detail`.
     """
     if not weight_class:
