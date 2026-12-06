@@ -22,6 +22,7 @@ import argparse
 import json
 import logging
 import re
+import sys
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -106,6 +107,17 @@ DIVISION_SLUGS: dict[str, str] = {
 }
 
 P4P_SLUGS = {"mens_pound_for_pound", "womens_pound_for_pound"}
+
+# THE GUARD [b-guarda-rankings]. A normal page gives the 13 divisions above.
+# A run DELETES the day's snapshot and writes the new one, so a half-broken
+# source (ufcespanol.com parsed live on 6-dic-2026: 3 mapped divisions, 20
+# unmapped headers) would leave the site with 3 divisions until next week.
+# Below MIN_DIVISIONS, or with ANY unmapped header (the page changed under the
+# parser), nothing is deleted or written: WARNING, `guarda_rankings` in the
+# summary and a non-zero exit, so the Wednesday cron goes red and warns.
+# 12, not 13: one division missing for a week (e.g. ufc.com briefly drops a
+# women's table) is better published than a stale snapshot; the owner's call.
+MIN_DIVISIONS = 12
 
 
 @dataclass
@@ -410,6 +422,18 @@ def scrape_rankings(snapshot_date: date | None = None, dry_run: bool = False) ->
     html, source_url = _fetch_rankings_html(settings)
     counts["source_url"] = source_url
     divisions = _parse_rankings(html, counts)
+    counts["divisions_parsed"] = len(divisions)
+
+    if len(divisions) < MIN_DIVISIONS or counts["unmapped_divisions"] > 0:
+        counts["guarda_rankings"] = 1
+        counts["written"] = 0
+        LOGGER.warning(
+            "Guarda de rankings: %d divisiones (minimo %d) y %d cabeceras sin mapear "
+            "en %s. No se borra ni se escribe el snapshot %s.",
+            len(divisions), MIN_DIVISIONS, counts["unmapped_divisions"],
+            source_url, snapshot.isoformat(),
+        )
+        return counts
 
     with connect(settings.database_url) as connection:
         promotion_id = ensure_ufc_promotion(connection)
@@ -439,7 +463,8 @@ def scrape_rankings(snapshot_date: date | None = None, dry_run: bool = False) ->
 
 def _build_summary(counts: Counter) -> str:
     keys = [
-        "snapshot_date", "source_url", "divisions", "champions", "ranked",
+        "snapshot_date", "source_url", "guarda_rankings", "divisions_parsed",
+        "divisions", "champions", "ranked",
         "total_rows", "matched", "matched_folded", "unmatched", "fighters_in_db",
         "unmapped_divisions", "duplicate_groupings", "rank_mismatches",
         "correcciones_aplicadas", "correcciones_ya_no_necesarias",
@@ -462,6 +487,13 @@ def main() -> None:
     configure_logging()
     counts = scrape_rankings(snapshot_date=args.snapshot_date, dry_run=args.dry_run)
     print(_build_summary(counts))
+    if counts.get("guarda_rankings"):
+        # Red on purpose: the cron must warn, and the old snapshot stays live.
+        sys.exit(
+            "Guarda de rankings: snapshot NO reemplazado "
+            f"({counts.get('divisions_parsed', 0)} divisiones, "
+            f"{counts.get('unmapped_divisions', 0)} sin mapear)."
+        )
 
 
 if __name__ == "__main__":

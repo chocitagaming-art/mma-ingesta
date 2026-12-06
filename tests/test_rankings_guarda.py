@@ -1,0 +1,198 @@
+"""The rankings guard [b-guarda-rankings].
+
+The weekly cron (refresh-rankings.yml, Wednesdays 14:00 UTC) DELETES the day's
+snapshot and writes the new one. If a source half-fails (the Spanish
+ufcespanol.com page gave 3 mapped divisions and 20 unmapped ones, measured
+6-dic-2026), the page would be left with 3 divisions. The guard: fewer than
+12 divisions, or ANY unmapped header, and nothing is deleted or written — a
+WARNING, a counter in the summary, and a non-zero exit so the cron goes red.
+
+No network, no real DB: the fetch is replaced and `connect` must never be
+reached when the guard trips.
+"""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from contextlib import contextmanager
+from datetime import date
+from types import SimpleNamespace
+
+import pytest
+
+from src.scrapers import rankings
+from src.scrapers.rankings import DIVISION_SLUGS
+
+
+HEADERS = [
+    "Men's Pound-for-Pound",
+    "Women's Pound-for-Pound",
+    "Flyweight",
+    "Bantamweight",
+    "Featherweight",
+    "Lightweight",
+    "Welterweight",
+    "Middleweight",
+    "Light Heavyweight",
+    "Heavyweight",
+    "Women's Strawweight",
+    "Women's Flyweight",
+    "Women's Bantamweight",
+]
+assert len(HEADERS) == len(DIVISION_SLUGS) == 13
+
+
+def _division_html(header: str, index: int) -> str:
+    champ = (
+        '<div class="rankings--athlete--champion"><div class="info">'
+        f"<h5><a>Champion {index}</a></h5></div></div>"
+        if "pound" not in header.lower()
+        else ""
+    )
+    rows = "".join(
+        f'<tr><td class="views-field-title">Fighter {index}-{n}</td>'
+        f'<td class="views-field-weight-class-rank">{n}</td></tr>'
+        for n in range(1, 4)
+    )
+    return (
+        '<div class="view-grouping">'
+        f'<div class="view-grouping-header">{header}</div>'
+        f"{champ}<table><tbody>{rows}</tbody></table></div>"
+    )
+
+
+def _page(headers: list[str]) -> str:
+    body = "".join(_division_html(h, i) for i, h in enumerate(headers))
+    return f"<html><body>{body}</body></html>"
+
+
+class _Writes:
+    """Records whether the run reached the database at all, and what it wrote."""
+
+    def __init__(self) -> None:
+        self.connected = False
+        self.deleted = 0
+        self.inserted = 0
+
+
+@pytest.fixture
+def run(monkeypatch):
+    writes = _Writes()
+
+    @contextmanager
+    def fake_connect(_url):
+        writes.connected = True
+        yield SimpleNamespace(commit=lambda: None, rollback=lambda: None)
+
+    def fake_delete(_conn, _promotion_id, _snapshot):
+        writes.deleted += 1
+        return 0
+
+    def fake_insert(_conn, _record):
+        writes.inserted += 1
+
+    monkeypatch.setattr(
+        rankings,
+        "get_settings",
+        lambda: SimpleNamespace(database_url="postgres://fake/db"),
+    )
+    monkeypatch.setattr(rankings, "connect", fake_connect)
+    monkeypatch.setattr(rankings, "ensure_ufc_promotion", lambda _c: 1)
+    monkeypatch.setattr(rankings, "get_all_fighters", lambda _c: [])
+    monkeypatch.setattr(rankings, "delete_rankings_for_snapshot", fake_delete)
+    monkeypatch.setattr(rankings, "insert_ranking", fake_insert)
+
+    def _run(html: str, dry_run: bool = False) -> tuple[Counter, _Writes]:
+        monkeypatch.setattr(
+            rankings,
+            "_fetch_rankings_html",
+            lambda _s: (html, "https://www.ufc.com/rankings"),
+        )
+        counts = rankings.scrape_rankings(snapshot_date=date(2026, 12, 9), dry_run=dry_run)
+        return counts, writes
+
+    return _run
+
+
+def test_three_divisions_write_nothing(run, caplog):
+    counts, writes = run(_page(HEADERS[:3]))
+    assert counts["guarda_rankings"] == 1
+    assert counts["written"] == 0
+    assert writes.connected is False, "the guard must stop BEFORE touching the DB"
+    assert writes.deleted == 0 and writes.inserted == 0
+    assert any(
+        r.levelname == "WARNING" and "guarda" in r.getMessage().lower()
+        for r in caplog.records
+    )
+
+
+def test_eleven_divisions_write_nothing(run):
+    counts, writes = run(_page(HEADERS[:11]))
+    assert counts["guarda_rankings"] == 1
+    assert counts["divisions_parsed"] == 11
+    assert writes.deleted == 0 and writes.inserted == 0
+
+
+def test_twelve_divisions_pass_and_write(run):
+    counts, writes = run(_page(HEADERS[:12]))
+    assert counts["guarda_rankings"] == 0
+    assert counts["divisions_parsed"] == 12
+    assert writes.deleted == 1
+    assert writes.inserted == counts["written"] > 0
+
+
+def test_thirteen_divisions_pass_and_write(run):
+    counts, writes = run(_page(HEADERS))
+    assert counts["guarda_rankings"] == 0
+    assert counts["divisions"] == 13
+    assert writes.inserted == counts["written"] > 0
+
+
+def test_one_unmapped_header_writes_nothing_even_with_all_divisions(run):
+    """13 good divisions + 1 header nobody maps (a renamed or Spanish one):
+    something changed on the page, so the snapshot is not replaced."""
+    counts, writes = run(_page(HEADERS + ["Peso mosca"]))
+    assert counts["unmapped_divisions"] == 1
+    assert counts["guarda_rankings"] == 1
+    assert writes.connected is False
+    assert writes.deleted == 0 and writes.inserted == 0
+
+
+def test_the_guard_also_holds_on_dry_run(run):
+    counts, writes = run(_page(HEADERS[:3]), dry_run=True)
+    assert counts["guarda_rankings"] == 1
+    assert writes.connected is False
+
+
+def test_summary_carries_the_guard_counter():
+    counts = Counter({"guarda_rankings": 1, "divisions_parsed": 3})
+    summary = json.loads(rankings._build_summary(counts))
+    assert summary["guarda_rankings"] == 1
+    assert summary["divisions_parsed"] == 3
+
+
+def test_main_exits_with_error_when_the_guard_trips(monkeypatch, capsys):
+    monkeypatch.setattr(rankings, "configure_logging", lambda: None)
+    monkeypatch.setattr(
+        rankings,
+        "scrape_rankings",
+        lambda **_kw: Counter({"guarda_rankings": 1, "divisions_parsed": 3}),
+    )
+    monkeypatch.setattr("sys.argv", ["rankings"])
+    with pytest.raises(SystemExit) as exc:
+        rankings.main()
+    assert exc.value.code not in (0, None)
+    # The summary is still printed, so the cron log shows WHY it went red.
+    assert '"guarda_rankings": 1' in capsys.readouterr().out
+
+
+def test_main_exits_clean_when_the_guard_passes(monkeypatch):
+    monkeypatch.setattr(rankings, "configure_logging", lambda: None)
+    monkeypatch.setattr(
+        rankings,
+        "scrape_rankings",
+        lambda **_kw: Counter({"guarda_rankings": 0, "divisions": 13, "written": 200}),
+    )
+    monkeypatch.setattr("sys.argv", ["rankings"])
+    rankings.main()  # no SystemExit
