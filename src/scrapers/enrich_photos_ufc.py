@@ -35,6 +35,7 @@ from bs4 import BeautifulSoup
 
 from .config import get_settings
 from .db import connect
+from .identity import BOT_USER_AGENT
 from .logging_config import configure_logging
 from .repositories.fighters import update_fighter_enrichment, update_fighter_record
 
@@ -48,7 +49,7 @@ REQUEST_DELAY_SECONDS = 0.4
 IN_TO_CM = 2.54
 LB_TO_G = 453.59237
 _HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36",
+    "User-Agent": BOT_USER_AGENT,
     "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
 }
 

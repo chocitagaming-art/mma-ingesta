@@ -31,7 +31,7 @@ import requests
 from src.scrapers.config import Settings
 from src.scrapers.enrich_ranked import _build_session as _build_espn_session
 from src.scrapers.news import _RSS_HEADERS
-from src.scrapers.rankings import BROWSER_HEADERS
+from src.scrapers.rankings import PAGE_HEADERS
 from src.scrapers.upcoming_events import HOME_URL
 
 
@@ -98,11 +98,11 @@ def retry_fetch() -> Callable[[str, Callable[[], T]], T]:
 
 @pytest.fixture(scope="session")
 def ufc_session(smoke_settings: Settings) -> requests.Session:
-    """requests.Session with the exact browser headers production uses for
-    ufc.com (rankings/upcoming_events BROWSER_HEADERS), warmed up with a home
+    """requests.Session with the exact bot headers production uses for
+    ufc.com (rankings/upcoming_events PAGE_HEADERS), warmed up with a home
     GET like upcoming_events.scrape_upcoming_events does before /events."""
     session = requests.Session()
-    session.headers.update(BROWSER_HEADERS)
+    session.headers.update(PAGE_HEADERS)
     try:
         session.get(HOME_URL, timeout=smoke_settings.request_timeout_seconds)
     except requests.RequestException:

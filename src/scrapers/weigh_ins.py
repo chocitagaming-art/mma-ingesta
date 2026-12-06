@@ -76,7 +76,7 @@ from .config import get_settings
 from .db import connect
 from .logging_config import configure_logging
 from .matching import IDENTITY_THRESHOLD, fuzzy_match
-from .rankings import BROWSER_HEADERS
+from .rankings import PAGE_HEADERS
 from .repositories.events import _significant_tokens
 
 LOGGER = logging.getLogger(__name__)
@@ -674,7 +674,7 @@ def main() -> None:
 
     settings = get_settings()
     session = requests.Session()
-    session.headers.update(BROWSER_HEADERS)
+    session.headers.update(PAGE_HEADERS)
 
     def fetch_html(url: str, params: dict | None) -> str:
         time.sleep(settings.request_delay_seconds)

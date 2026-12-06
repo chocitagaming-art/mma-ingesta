@@ -48,6 +48,7 @@ def build_espn_session() -> requests.Session:
     pausa, para descartar rate-limiting:
 
         mma-ingesta/1.0 (+https://espn.com)  -> 403   403
+        MMAStatusBot/1.0 (+https://mmastatus.app) -> 403  (6-dic-2026)
         python-requests/2.34.2               -> 200   200
         sin cabecera User-Agent              -> 200
 
@@ -62,6 +63,11 @@ def build_espn_session() -> requests.Session:
     Los otros dos hosts (`sports.core.api`, `site.web.api`) responden 200 con y
     sin UA — medido el mismo día—, así que unificar no les cambia nada hoy y
     les cubre el día que ESPN extienda el bloqueo.
+
+    Por eso ESPN es la ÚNICA excepción a la regla del dueño [d-ua] de
+    presentarse como MMAStatusBot: el scoreboard le da 403 (medido el
+    6-dic-2026, el mismo día que el resto de fuentes le daba 200). Mandar el
+    UA del propio cliente HTTP no suplanta a nadie; solo no es el nuestro.
     """
     session = requests.Session()
     session.headers.update({"Accept": "application/json"})

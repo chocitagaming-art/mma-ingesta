@@ -12,10 +12,8 @@ beautifulsoup4==4.15.0
 lxml==6.1.1
 feedparser==6.0.12
 anthropic==0.111.0
-# Chrome TLS-fingerprint impersonation (src/scrapers/http_browser.py): ESPN
-# Deportes and ufcespanol.com block plain requests by JA3, not headers.
-# Pinned: the impersonation targets are version-sensitive native code.
-curl_cffi==0.15.0
+# Sin curl_cffi desde el 6-dic-2026 [d-ua]: la regla del dueño prohíbe imitar a
+# Chrome. Las noticias se leen como MMAStatusBot/1.0 con requests (medido: 200).
 # Canal alfa de las fotos del Salón de la Fama (src/scrapers/measure_photo_cutout.py:
 # ¿viene recortada o con fondo?). Lo instala también seed-hall-of-fame.yml, y el CI
 # lo recibe por aquí: sin él, tests/test_measure_photo_cutout.py no importaría.

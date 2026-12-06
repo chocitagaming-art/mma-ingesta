@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from difflib import get_close_matches
 from email.utils import parsedate_to_datetime
 from html import unescape
+from urllib.parse import urlsplit
 
 import feedparser
 import requests
@@ -18,7 +19,7 @@ from anthropic import Anthropic
 
 from .config import get_settings
 from .db import connect
-from .http_browser import fetch_url
+from .identity import BOT_USER_AGENT
 from .logging_config import configure_logging
 from .matching import IDENTITY_THRESHOLD, alnum_name as _normalize_name, ratio
 from .repositories.fighters import FighterMatchRecord, get_all_fighters
@@ -39,11 +40,12 @@ CATEGORIES = {
     "transfer",
     "other",
 }
-# Spanish-language sources (match the Spanish UI). ESPN Deportes (since
-# ~2026-06-30) and ufcespanol.com both block non-browser TLS fingerprints
-# (empty 202 body / WAF 403), so their fetches only work through the
-# impersonated client in http_browser.py (curl_cffi, Chrome fingerprint);
-# Marca stays reachable with plain requests. UFC Español is a Drupal RSS with
+# Spanish-language sources (match the Spanish UI). All three are read as the
+# project's bot over plain requests — the owner's rule [d-ua]: never disguised
+# as a browser. Measured 6-dic-2026 with MMAStatusBot/1.0: ESPN Deportes 200
+# (34 items), Marca 200 (50), UFC Español 200 (30), and the article pages 200
+# for og:image. If one blocks the bot again, see _BLOCK_STATUSES: it is
+# skipped with a WARNING and counted, not impersonated. UFC Español is a Drupal RSS with
 # Spanish day/month abbreviations in pubDate (see _spanish_rfc822_to_english)
 # and NO images in the feed — its articles fall through to fetch_og_image.
 # 🪤 Marca froze rss/mma.xml on 6-nov-2026 (it still serves the same 50 old
@@ -55,17 +57,22 @@ RSS_FEEDS = (
     ("Marca", "https://e00-marca.uecdn.es/rss/combates-ufc.xml"),
     ("UFC Español", "https://www.ufcespanol.com/rss/news"),
 )
-# Real-browser headers for the plain-requests fallback (feedparser's default
-# UA is blocked outright). Under curl_cffi the User-Agent is dropped and the
-# impersonation supplies its own (see http_browser._drop_user_agent); the
-# Accept header passes through in both paths.
+# The bot's identity plus an RSS Accept (feedparser's own default UA is
+# blocked outright, so the fetch is ours, not feedparser's).
 _RSS_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-    ),
+    "User-Agent": BOT_USER_AGENT,
     "Accept": "application/rss+xml, application/xml;q=0.9, */*;q=0.8",
 }
+# Answers that mean "this source refuses the bot", as opposed to "it is down"
+# (5xx, timeouts). 202 is how ESPN Deportes blocked from 30-jun-2026: HTTP 202
+# with an EMPTY body, which feedparser parses cleanly to 0 entries.
+_BLOCK_STATUSES = frozenset({401, 403, 429})
+
+
+def _is_bot_block(response) -> bool:
+    if response.status_code in _BLOCK_STATUSES:
+        return True
+    return response.status_code == 202 and not (response.content or b"").strip()
 
 
 @dataclass(frozen=True)
@@ -93,7 +100,7 @@ def scrape_news(max_articles: int = 100) -> Counter:
         exact_name_index = _build_exact_name_index(fighters)
         normalized_name_index = _build_normalized_name_index(fighters)
         existing_urls = get_existing_news_urls(connection)
-        articles, fetched_by_source = fetch_feed_articles(max_articles=max_articles)
+        articles, fetched_by_source = fetch_feed_articles(max_articles=max_articles, counts=counts)
         counts["fetched"] = len(articles)
         for source, fetched in fetched_by_source.items():
             counts[f"fetched_{source}"] = fetched
@@ -114,7 +121,11 @@ def scrape_news(max_articles: int = 100) -> Counter:
                 fighter_id=fighter_id,
                 category=classification.category,
                 relevance=_calculate_relevance(classification.category, fighter_id),
-                image_url=pick_image_url(article.image_url, article.url),
+                image_url=pick_image_url(
+                    article.image_url,
+                    article.url,
+                    fetch_og=lambda page_url: fetch_og_image(page_url, counts=counts),
+                ),
             )
             upsert_news_article(connection, record)
             connection.commit()
@@ -194,21 +205,34 @@ def _extract_json_object(text: str) -> dict:
     return payload
 
 
-def fetch_feed_articles(max_articles: int) -> tuple[list[FeedArticle], dict[str, int]]:
+def fetch_feed_articles(
+    max_articles: int, counts: Counter | None = None
+) -> tuple[list[FeedArticle], dict[str, int]]:
     """Fetch every configured feed; return (articles, parsed count per source).
 
     The per-source counts are pre-dedup/pre-truncation so the run summary shows
     what each feed actually served — a single feed silently dropping to 0 was
     invisible when only the global total was reported.
+
+    A feed that refuses the bot (see _is_bot_block) is skipped with a WARNING
+    and ``counts["blocked_<source>"]`` — never retried disguised as a browser.
     """
     articles: list[FeedArticle] = []
     fetched_by_source: dict[str, int] = {source: 0 for source, _ in RSS_FEEDS}
     per_feed_limit = max(25, max_articles // len(RSS_FEEDS) + 5)
     for source, url in RSS_FEEDS:
         try:
-            # Impersonated client (curl_cffi/Chrome) where available: ESPN and
-            # ufcespanol block on TLS fingerprint, headers alone don't help.
-            response = fetch_url(url, headers=_RSS_HEADERS, timeout=20)
+            response = requests.get(url, headers=_RSS_HEADERS, timeout=20)
+            if _is_bot_block(response):
+                LOGGER.warning(
+                    "Fuente %s bloquea al bot (HTTP %s): se sigue sin ella, sin suplantar un navegador",
+                    source,
+                    response.status_code,
+                )
+                if counts is not None:
+                    counts[f"blocked_{source}"] += 1
+                continue
+            response.raise_for_status()
         except requests.RequestException as exc:
             # One blocked/down feed must not kill the others; the zero-articles
             # guard below still fails the run if EVERY feed comes back empty.
@@ -331,7 +355,7 @@ OG_IMAGE_RES = (
         re.IGNORECASE,
     ),
 )
-_OG_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; mma-ingesta/1.0; +https://ufcstats.com)"}
+_OG_HEADERS = {"User-Agent": BOT_USER_AGENT}
 
 
 def pick_image_url(
@@ -375,17 +399,27 @@ def pick_image_url(
     return de_la_pagina or feed_image
 
 
-def fetch_og_image(url: str, timeout: int = 10) -> str | None:
+def fetch_og_image(url: str, timeout: int = 10, counts: Counter | None = None) -> str | None:
     """Fetch an article page and return its og:image / twitter:image, if any.
 
-    Goes through the impersonated client: UFC Español's feed carries no images,
-    so EVERY image for that source comes from this og:image fetch — and its WAF
-    403s plain requests, same as the feed itself.
+    UFC Español's feed carries no images, so EVERY image for that source comes
+    from this fetch. If the page refuses the bot the article keeps the feed's
+    image (or none): WARNING + ``counts["og_image_blocked"]``, no disguise.
     """
     if not _is_http_url(url):
         return None
     try:
-        response = fetch_url(url, headers=_OG_HEADERS, timeout=timeout)
+        response = requests.get(url, headers=_OG_HEADERS, timeout=timeout)
+        if _is_bot_block(response):
+            LOGGER.warning(
+                "og:image: %s bloquea al bot (HTTP %s): la noticia entra sin la foto de la página",
+                urlsplit(url).netloc,
+                response.status_code,
+            )
+            if counts is not None:
+                counts["og_image_blocked"] += 1
+            return None
+        response.raise_for_status()
         html = response.text[:300_000]
     except Exception as exc:  # noqa: BLE001 - network/parse issues are non-fatal
         LOGGER.debug("og:image fetch failed for %s: %s", url, exc)
@@ -604,6 +638,14 @@ def _build_summary(counts: Counter) -> str:
                 for key, count in counts.items()
                 if key.startswith("fetched_")
             },
+            # Sources that refused the bot this run [d-ua]: the owner's rule is
+            # to report them, never to come back disguised as a browser.
+            "blocked_by_source": {
+                key.removeprefix("blocked_"): count
+                for key, count in counts.items()
+                if key.startswith("blocked_") and count
+            },
+            "og_image_blocked": counts["og_image_blocked"],
             "stored": counts["stored"],
             "skipped_existing": counts["skipped_existing"],
             "classified_claude": counts["classified_claude"],

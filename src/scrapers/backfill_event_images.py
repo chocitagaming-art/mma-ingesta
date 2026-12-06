@@ -47,7 +47,7 @@ from bs4 import BeautifulSoup
 from .config import Settings, get_settings
 from .db import connect
 from .logging_config import configure_logging
-from .rankings import BROWSER_HEADERS
+from .rankings import PAGE_HEADERS
 from .repositories.events import set_event_image
 from .upcoming_events import _parse_detail_image
 
@@ -121,7 +121,7 @@ def get_target_events(connection) -> list[TargetEvent]:
 
 def new_session() -> requests.Session:
     session = requests.Session()
-    session.headers.update(BROWSER_HEADERS)
+    session.headers.update(PAGE_HEADERS)
     return session
 
 

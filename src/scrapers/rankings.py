@@ -3,16 +3,13 @@ and load them into the `rankings` table.
 
 Source note
 -----------
-The handoff targets ufcespanol.com, but that domain is hard-blocked at the edge
-(Varnish 403 even on the homepage), so a JSON/API endpoint is unreachable from a
-server. We therefore read the English ufc.com/rankings page, which is server-rendered
-HTML (no JS needed) and exposes the *identical* official ranking. The data contract is
-unaffected: division slugs are English (derived from the English headers) and fighter
-names are not translated between the two sites. `RANKINGS_SOURCES` still tries
-ufcespanol.com first, so it is used automatically if it ever becomes reachable.
+We read the English ufc.com/rankings page, which is server-rendered HTML (no JS
+needed). ufcespanol.com publishes the identical ranking, but with SPANISH
+division headers that DIVISION_SLUGS does not map, so it is deliberately NOT a
+source (see RANKINGS_SOURCES).
 
 We do not reuse `UfcStatsClient` from http.py because its anti-bot solver is specific to
-ufcstats.com's SHA challenge; ufc.com just needs realistic browser headers + a warm
+ufcstats.com's SHA challenge; ufc.com just needs the bot's identity + a warm
 session. We keep the same good-citizen rate limiting via `Settings.request_delay_seconds`.
 
 Name matching against the `fighters` table reuses espn.py's logic
@@ -43,6 +40,7 @@ from .espn import (
     _match_fighter,
     _normalize_name,
 )
+from .identity import BOT_USER_AGENT
 from .logging_config import configure_logging
 from .matching import fold as _fold, ratio
 from .repositories.fighters import get_all_fighters
@@ -58,30 +56,25 @@ from .repositories.rankings import (
 LOGGER = logging.getLogger(__name__)
 
 # (home_url, rankings_url) candidates, tried in order. The home is fetched first to
-# warm cookies and look like a real navigation.
+# warm the session cookies.
+# 🪤 ufcespanol.com used to sit FIRST here, "in case it ever becomes reachable":
+# it 403'd the Chrome User-Agent but answers 200 to the honest bot (measured
+# 6-dic-2026), and its headers are Spanish ("Peso mosca", "Ligero"): parsed
+# live it gave 3 divisions and 20 unmapped ones, and the run would have
+# replaced the day's snapshot with those 3. Out until the parser maps Spanish.
 RANKINGS_SOURCES: list[tuple[str, str]] = [
-    ("https://www.ufcespanol.com/", "https://www.ufcespanol.com/rankings"),
     ("https://www.ufc.com/", "https://www.ufc.com/rankings"),
 ]
 
-BROWSER_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Accept": (
-        "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,"
-        "image/webp,image/apng,*/*;q=0.8"
-    ),
+# Headers for every ufc.com HTML page the ingest reads (rankings, events,
+# weigh-ins, posters, the Wayback backfill). The owner's rule [d-ua]: the
+# project's bot identity and nothing pretending to be a browser — no Chrome UA,
+# no sec-ch-ua / Sec-Fetch client hints. Accept/Accept-Language are plain
+# content negotiation. Measured 6-dic-2026: ufc.com answers 200 to all of it.
+PAGE_HEADERS = {
+    "User-Agent": BOT_USER_AGENT,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8,en;q=0.7",
-    "sec-ch-ua": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
-    "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": '"Windows"',
-    "Sec-Fetch-Dest": "document",
-    "Sec-Fetch-Mode": "navigate",
-    "Sec-Fetch-Site": "none",
-    "Sec-Fetch-User": "?1",
-    "Upgrade-Insecure-Requests": "1",
 }
 
 # Sentinel stored in rank_change for fighters that (re-)entered the ranking ("NR"/NEW).
@@ -134,7 +127,7 @@ class ParsedDivision:
 
 def _fetch_rankings_html(settings: Settings) -> tuple[str, str]:
     session = requests.Session()
-    session.headers.update(BROWSER_HEADERS)
+    session.headers.update(PAGE_HEADERS)
     last_error: Exception | None = None
     for home_url, rankings_url in RANKINGS_SOURCES:
         try:

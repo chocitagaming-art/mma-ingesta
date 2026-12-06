@@ -30,7 +30,7 @@ import requests
 from .config import get_settings
 from .db import connect
 from .logging_config import configure_logging
-from .rankings import BROWSER_HEADERS, _build_records, _parse_rankings
+from .rankings import PAGE_HEADERS, _build_records, _parse_rankings
 from .repositories.fighters import get_all_fighters
 from .repositories.rankings import (
     delete_rankings_for_snapshot,
@@ -81,7 +81,7 @@ def fetch_wayback(timestamp: str, *, timeout: int = 30, retries: int = 4) -> str
     last_error: Exception | None = None
     for attempt in range(retries):
         try:
-            response = requests.get(url, headers=BROWSER_HEADERS, timeout=timeout)
+            response = requests.get(url, headers=PAGE_HEADERS, timeout=timeout)
             if response.status_code == 200:
                 response.encoding = "utf-8"  # captures carry no charset header
                 return response.text

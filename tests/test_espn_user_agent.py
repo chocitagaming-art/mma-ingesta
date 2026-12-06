@@ -91,10 +91,8 @@ def test_ningun_scraper_de_espn_construye_su_propia_sesion():
 
     🪤 El filtro es `api.espn.com`, no `espn.com`, y la diferencia la cazó este
     mismo test al verlo fallar: con `espn.com` metía a `news.py`, que va contra
-    `espndeportes.espn.com` por `http_browser` — y ahí el User-Agent explícito
-    es CORRECTO (`_drop_user_agent` lo retira cuando impersona Chrome, y el
-    camino de respaldo sin `curl_cffi` lo necesita). Ese host bloquea por JA3 y
-    no por header, que es el problema contrario al de aquí.
+    `espndeportes.espn.com` — y ahí el User-Agent explícito es CORRECTO: es
+    el del bot (MMAStatusBot), que ese host acepta y `site.api` no.
 
     🪤 Y mira `scripts/` además de `src/scrapers/`, porque la primera versión
     solo miraba `src/` y por eso NO cazó `scripts/capture_live_samples.py`, que

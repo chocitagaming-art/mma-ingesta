@@ -119,3 +119,31 @@ def test_assert_no_duplicate_rank_slots_raises_on_collision():
                 _rec("lightweight", 1, "Bob"),  # same (division, rank_position)
             ]
         )
+
+
+# ------------------------------------------------------------ fuente [d-ua]
+#
+# 🪤 ufcespanol.com respondía 403 al User-Agent de Chrome que se mandaba antes;
+# al bot honesto (MMAStatusBot/1.0) le responde 200, con "view-grouping" y todo,
+# medido el 6-dic-2026. Pero sus cabeceras vienen EN ESPAÑOL ("Peso mosca",
+# "Ligero"...) y DIVISION_SLUGS solo conoce las inglesas: parseada en vivo, la
+# página dio 3 divisiones (las dos P4P y una suelta) y 20 unmapped_divisions.
+# Como era la PRIMERA fuente de la lista, el run habría borrado el snapshot del
+# día y escrito solo esas 3. Fuera de la lista hasta que el parser hable español.
+
+
+def test_rankings_only_read_the_english_ufc_com_page():
+    from urllib.parse import urlsplit
+
+    from src.scrapers.rankings import RANKINGS_SOURCES
+
+    hosts = {urlsplit(url).netloc for pair in RANKINGS_SOURCES for url in pair}
+    assert hosts == {"www.ufc.com"}
+
+
+def test_spanish_headers_are_not_mapped_so_ufcespanol_must_stay_out():
+    """The reason for the pin above: a Spanish header maps to nothing."""
+    counts = Counter()
+    html = _division_html("Peso mosca", "Alexandre Pantoja", ["Brandon Royval", "Manel Kape"])
+    assert _parse_rankings(html, counts) == []
+    assert counts["unmapped_divisions"] == 1

@@ -48,7 +48,7 @@ from .db import connect
 from .enrich_photos_ufc import _is_placeholder_image, _normalize_ufc_url
 from .espn import _build_exact_name_index, _build_normalized_name_index, _match_fighter
 from .logging_config import configure_logging
-from .rankings import BROWSER_HEADERS, _build_folded_index, _match_fighter_folded
+from .rankings import PAGE_HEADERS, _build_folded_index, _match_fighter_folded
 from .repositories.events import (
     EventMetaRecord,
     estelar_resuelto_sql,
@@ -183,7 +183,7 @@ def _get_soup(session: requests.Session, url: str, settings: Settings) -> Beauti
 
 def _new_session() -> requests.Session:
     session = requests.Session()
-    session.headers.update(BROWSER_HEADERS)
+    session.headers.update(PAGE_HEADERS)
     return session
 
 

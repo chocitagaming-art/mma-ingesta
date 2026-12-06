@@ -1,27 +1,30 @@
-"""RSS fetching for the news scraper (feeds blocked in GitHub Actions).
+"""RSS fetching for the news scraper.
 
-Since 2026-06-30 the ESPN Deportes feed answers non-browser TLS fingerprints
+Since 2026-06-30 the ESPN Deportes feed answered non-browser TLS fingerprints
 with an empty/block body that feedparser parses to bozo=False + 0 entries, so
-the run stayed GREEN with "fetched": 0. ufcespanol.com's WAF 403s plain
-requests the same way.
+the run stayed GREEN with "fetched": 0, and ufcespanol.com's WAF 403'd plain
+requests. For five months that was dodged by impersonating Chrome (curl_cffi).
+The owner's rule [d-ua] forbids it: every fetch now introduces itself as
+MMAStatusBot/1.0 (+https://mmastatus.app) over plain requests (measured on
+6-dic-2026: all three feeds answer 200 to it). If a source ever blocks the bot
+again, the scraper does NOT go back to disguising itself: it logs a WARNING,
+counts ``blocked_<source>`` and carries on with the other feeds.
 
-The fetch now goes through http_browser.fetch_url (curl_cffi impersonating
-Chrome when installed, plain requests with browser headers otherwise), every
-run reports a per-source breakdown with a ::warning:: annotation for any feed
-at 0 articles, and a run where EVERY feed yields zero articles must still fail
-loudly instead of silently succeeding. Everything is mocked: no network. The
-tests force the requests fallback (or fake the curl path) so results do not
-depend on whether curl_cffi is installed in the environment running the suite.
+Every run reports a per-source breakdown with a ::warning:: annotation for any
+feed at 0 articles, and a run where EVERY feed yields zero articles must still
+fail loudly instead of silently succeeding. Everything is mocked: no network.
 """
 
 from datetime import datetime, timezone
 from collections import Counter
 import json
+import logging
 
 import pytest
 import requests
 
-from src.scrapers import http_browser, news
+from src.scrapers import news
+from src.scrapers.identity import BOT_USER_AGENT
 
 
 VALID_RSS = b"""<?xml version="1.0" encoding="UTF-8"?>
@@ -82,78 +85,114 @@ class FakeResponse:
     def __init__(self, status_code=200, content=b""):
         self.status_code = status_code
         self.content = content
+        self.text = content.decode("utf-8", errors="replace")
 
     def raise_for_status(self):
         if self.status_code >= 400:
             raise requests.HTTPError(f"{self.status_code} Error", response=self)
 
 
-@pytest.fixture
-def no_curl_cffi(monkeypatch):
-    """Force the plain-requests fallback: locally curl_cffi IS installed, so
-    without this the fetch would take the impersonated path and never hit the
-    mocked requests.get."""
-    monkeypatch.setattr(http_browser, "_load_curl_cffi", lambda: None)
-
-
-def test_fetch_uses_browser_headers_and_returns_articles(monkeypatch, no_curl_cffi):
+def test_fetch_introduces_itself_as_the_bot_and_returns_articles(monkeypatch):
     calls = []
 
     def fake_get(url, headers=None, timeout=None):
         calls.append({"url": url, "headers": headers, "timeout": timeout})
         return FakeResponse(200, VALID_RSS)
 
-    monkeypatch.setattr(http_browser.requests, "get", fake_get)
+    monkeypatch.setattr(news.requests, "get", fake_get)
 
     articles, fetched_by_source = news.fetch_feed_articles(max_articles=10)
 
     assert len(articles) == 2  # same payload for every feed -> deduped by URL
     assert articles[0].title == "Islam Makhachev defiende el titulo"
     assert articles[0].url == "https://espndeportes.espn.com/mma/nota/_/id/1"
-    # One explicit fetch per configured feed, with real-browser headers.
+    # One explicit fetch per configured feed, as the bot, never as a browser.
     assert len(calls) == len(news.RSS_FEEDS)
-    headers = calls[0]["headers"]
-    assert headers["User-Agent"].startswith("Mozilla/5.0")
-    assert "feedparser" not in headers["User-Agent"]
-    assert "application/rss+xml" in headers["Accept"]
-    assert calls[0]["timeout"] == 20
+    for call in calls:
+        assert call["headers"]["User-Agent"] == BOT_USER_AGENT
+        assert "application/rss+xml" in call["headers"]["Accept"]
+        assert call["timeout"] == 20
     # Pre-dedup counts: every feed answered with the same 2 items.
     assert fetched_by_source == {source: 2 for source, _ in news.RSS_FEEDS}
 
 
-def test_fetch_prefers_impersonated_client_when_available(monkeypatch):
-    """With curl_cffi present the feed fetch must go through impersonate="chrome"
-    (ESPN/ufcespanol block on TLS fingerprint) and never touch requests.get."""
-    calls = []
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [(403, b"Forbidden"), (401, b""), (429, b"slow down"), (202, b"")],
+    ids=["403", "401", "429", "202-empty"],
+)
+def test_a_source_that_blocks_the_bot_degrades_with_warning_and_counter(monkeypatch, caplog, capsys, status, body):
+    """The rule's other half: blocked -> WARNING + blocked_<source>, never a
+    browser disguise. 202 with an empty body is how ESPN Deportes blocked."""
 
-    class FakeCurlRequests:
-        @staticmethod
-        def get(url, headers=None, timeout=None, impersonate=None):
-            calls.append({"url": url, "headers": headers, "impersonate": impersonate})
-            return FakeResponse(200, VALID_RSS)
+    def fake_get(url, headers=None, timeout=None):
+        if "espndeportes" in url:
+            return FakeResponse(status, body)
+        return FakeResponse(200, VALID_RSS)
 
-    monkeypatch.setattr(http_browser, "_load_curl_cffi", lambda: FakeCurlRequests)
-    monkeypatch.setattr(
-        http_browser.requests,
-        "get",
-        lambda *args, **kwargs: pytest.fail("requests.get must not be used when curl_cffi is available"),
-    )
+    monkeypatch.setattr(news.requests, "get", fake_get)
+    counts = Counter()
 
-    articles, _ = news.fetch_feed_articles(max_articles=10)
+    with caplog.at_level(logging.WARNING, logger=news.LOGGER.name):
+        articles, fetched_by_source = news.fetch_feed_articles(max_articles=10, counts=counts)
 
     assert len(articles) == 2
-    assert len(calls) == len(news.RSS_FEEDS)
-    assert all(call["impersonate"] == "chrome" for call in calls)
-    # Impersonation owns the User-Agent; the Accept header still passes through.
-    for call in calls:
-        assert "User-Agent" not in (call["headers"] or {})
-        assert "application/rss+xml" in call["headers"]["Accept"]
+    assert fetched_by_source["ESPN Deportes"] == 0
+    assert counts["blocked_ESPN Deportes"] == 1
+    assert counts["blocked_Marca"] == 0
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("ESPN Deportes" in m and "bloquea al bot" in m and str(status) in m for m in warnings), warnings
+    assert "::warning::Fuente ESPN Deportes devolvió 0 artículos" in capsys.readouterr().out
+
+
+def test_a_server_error_is_not_counted_as_a_block(monkeypatch):
+    """A 500 is the source being down, not the source refusing the bot."""
+
+    def fake_get(url, headers=None, timeout=None):
+        if "espndeportes" in url:
+            return FakeResponse(500)
+        return FakeResponse(200, VALID_RSS)
+
+    monkeypatch.setattr(news.requests, "get", fake_get)
+    counts = Counter()
+    news.fetch_feed_articles(max_articles=10, counts=counts)
+    assert counts["blocked_ESPN Deportes"] == 0
+
+
+def test_summary_reports_blocked_sources_and_blocked_og_images():
+    counts = Counter({"fetched": 2, "fetched_Marca": 2, "blocked_ESPN Deportes": 1, "og_image_blocked": 3})
+    summary = json.loads(news._build_summary(counts))
+    assert summary["blocked_by_source"] == {"ESPN Deportes": 1}
+    assert summary["og_image_blocked"] == 3
+    # A blocked source must not leak into the per-source fetched breakdown.
+    assert summary["fetched_by_source"] == {"Marca": 2}
+
+
+def test_og_image_fetch_introduces_itself_as_the_bot(monkeypatch):
+    seen = {}
+
+    def fake_get(url, headers=None, timeout=None):
+        seen["headers"] = headers
+        return FakeResponse(200, b'<meta property="og:image" content="https://img/x.jpg">')
+
+    monkeypatch.setattr(news.requests, "get", fake_get)
+    assert news.fetch_og_image("https://www.ufcespanol.com/news/x") == "https://img/x.jpg"
+    assert seen["headers"]["User-Agent"] == BOT_USER_AGENT
+
+
+def test_og_image_blocked_degrades_with_warning_and_counter(monkeypatch, caplog):
+    monkeypatch.setattr(news.requests, "get", lambda url, headers=None, timeout=None: FakeResponse(403, b"no"))
+    counts = Counter()
+    with caplog.at_level(logging.WARNING, logger=news.LOGGER.name):
+        assert news.fetch_og_image("https://www.ufcespanol.com/news/x", counts=counts) is None
+    assert counts["og_image_blocked"] == 1
+    assert any("www.ufcespanol.com" in r.getMessage() and "403" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.parametrize("body", [b"", BLOCK_HTML], ids=["empty-body", "block-html"])
-def test_zero_articles_across_all_feeds_raises(monkeypatch, no_curl_cffi, body):
+def test_zero_articles_across_all_feeds_raises(monkeypatch, body):
     monkeypatch.setattr(
-        http_browser.requests,
+        news.requests,
         "get",
         lambda url, headers=None, timeout=None: FakeResponse(200, body),
     )
@@ -161,7 +200,7 @@ def test_zero_articles_across_all_feeds_raises(monkeypatch, no_curl_cffi, body):
         news.fetch_feed_articles(max_articles=10)
 
 
-def test_one_feed_down_does_not_kill_the_rest(monkeypatch, no_curl_cffi, capsys):
+def test_one_feed_down_does_not_kill_the_rest(monkeypatch, capsys):
     # ESPN blocked with a 403 while the others still answer: the run must
     # survive on the healthy feeds (per-feed tolerance + global zero guard),
     # and the dead feed must be visible as a GitHub Actions ::warning::.
@@ -170,7 +209,7 @@ def test_one_feed_down_does_not_kill_the_rest(monkeypatch, no_curl_cffi, capsys)
             return FakeResponse(403)
         return FakeResponse(200, VALID_RSS)
 
-    monkeypatch.setattr(http_browser.requests, "get", fake_get)
+    monkeypatch.setattr(news.requests, "get", fake_get)
 
     articles, fetched_by_source = news.fetch_feed_articles(max_articles=10)
 
@@ -182,9 +221,9 @@ def test_one_feed_down_does_not_kill_the_rest(monkeypatch, no_curl_cffi, capsys)
     assert "UFC Español devolvió" not in out
 
 
-def test_all_feeds_failing_raises_after_warning_each_source(monkeypatch, no_curl_cffi, capsys):
+def test_all_feeds_failing_raises_after_warning_each_source(monkeypatch, capsys):
     monkeypatch.setattr(
-        http_browser.requests,
+        news.requests,
         "get",
         lambda url, headers=None, timeout=None: FakeResponse(403),
     )
@@ -195,13 +234,13 @@ def test_all_feeds_failing_raises_after_warning_each_source(monkeypatch, no_curl
         assert f"::warning::Fuente {source} devolvió 0 artículos" in out
 
 
-def test_ufcespanol_feed_parses_spanish_dates_and_has_no_feed_images(monkeypatch, no_curl_cffi):
+def test_ufcespanol_feed_parses_spanish_dates_and_has_no_feed_images(monkeypatch):
     def fake_get(url, headers=None, timeout=None):
         if "ufcespanol" in url:
             return FakeResponse(200, UFC_ESPANOL_RSS)
         return FakeResponse(403)
 
-    monkeypatch.setattr(http_browser.requests, "get", fake_get)
+    monkeypatch.setattr(news.requests, "get", fake_get)
 
     articles, fetched_by_source = news.fetch_feed_articles(max_articles=10)
 
