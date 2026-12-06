@@ -77,11 +77,16 @@ from .parsers.fights import (
     build_fight_stats_round_record,
     parse_event_fights,
     parse_fight_stats,
+    is_title_label,
+    parse_bout_label,
     parse_fight_stats_rounds,
     parse_scheduled_rounds,
 )
 from .repositories.fights import (
+    fights_have_bout_label,
+    update_fight_bout_label,
     update_fight_scheduled_rounds,
+    update_fight_title_flag,
     upsert_fight_stats,
     upsert_fight_stats_rounds,
 )
@@ -588,6 +593,8 @@ def _match_fight(bout: _Bout, fights: list[FightPageRecord]) -> FightPageRecord 
 def _fill_event(connection, client, settings, event_id, bouts, detail_url, counts, dry_run):
     page = client.fetch(detail_url)
     fights = parse_event_fights(page.soup, settings)
+    # Asked once per event: migration 036 may not be applied yet [b-rotulo-titulo].
+    has_label_column = None if dry_run else fights_have_bout_label(connection)
     for bout in bouts:
         needs_result = bout.needs_result()
         needs_stats = not bout.has_stats or not bout.has_round_stats
@@ -607,6 +614,7 @@ def _fill_event(connection, client, settings, event_id, bouts, detail_url, count
         # none, so a non-title 5-round co-main arrives here stored at its 3-round
         # guess (fight 21246, Garry-Amosov, finished in R4) [n-6].
         _fill_scheduled_rounds(connection, bout, fight_page.soup, counts, dry_run)
+        _fill_bout_label(connection, bout, fight_page.soup, counts, dry_run, has_label_column)
         # Only fill a result when ufcstats actually has a method; writing NULL over
         # NULL is a no-op that re-qualifies the bout forever and inflates the count.
         if needs_result and fight.method is not None:
@@ -680,6 +688,28 @@ def _fill_scheduled_rounds(connection, bout, fight_page_soup, counts, dry_run) -
     if update_fight_scheduled_rounds(connection, bout.id, rounds):
         counts["scheduled_rounds_fixed"] += 1
         LOGGER.info("  %s vs %s -> %s scheduled rounds (ufcstats)", bout.red_name, bout.blue_name, rounds)
+
+
+def _fill_bout_label(connection, bout, fight_page_soup, counts, dry_run, has_column) -> None:
+    """Store UFCStats' bout label and the title flag it states [b-rotulo-titulo].
+
+    Same page already in hand (zero extra fetches). The label goes to
+    fights.bout_label only when migration 036 is applied (else counted as
+    bout_label_sin_columna); the flag ("Title Bout" in the label) is written
+    either way, because once the bout is fought UFCStats is the authority on
+    it and ufc.com's pre-fight class text is not.
+    """
+    label = parse_bout_label(fight_page_soup)
+    if label is None or dry_run:
+        return
+    if has_column:
+        if update_fight_bout_label(connection, bout.id, label):
+            counts["bout_labels_written"] += 1
+    else:
+        counts["bout_label_sin_columna"] += 1
+    if update_fight_title_flag(connection, bout.id, is_title_label(label)):
+        counts["title_flags_from_ufcstats"] += 1
+        LOGGER.info("  %s vs %s -> %r (ufcstats)", bout.red_name, bout.blue_name, label)
 
 
 def _fill_round_stats(connection, bout, fight_page_soup, counts, dry_run) -> None:

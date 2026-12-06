@@ -1,0 +1,249 @@
+"""UFCStats' bout label, stored as it is [b-rotulo-titulo].
+
+Every UFCStats fight-details page heads the bout with its own label:
+"Light Heavyweight Bout", "UFC Heavyweight Title Bout", "Ultimate Fighter 33
+Welterweight Tournament Title Bout", "Road to UFC Season 4 Flyweight Tournament
+Title Bout". Until now nobody read it, and the web had to GUESS what was a belt
+from the 5 rounds (4 bouts had to be fixed by hand on 6-dic-2026).
+
+backfill_results already opens that page once per bout after the velada (for
+the result, the stats and the rounds), so the label costs zero extra requests:
+  - it goes to fights.bout_label (migration 036) — skipped and counted, never
+    a crash, while the column does not exist yet;
+  - and, since UFCStats is the authority once the bout is fought, it sets
+    fights.is_title_fight ("Title Bout" in the label), with or without the column.
+
+HTML inline + the real 2026-12 fixture + fakedb; no network, no real DB.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from bs4 import BeautifulSoup
+
+from src.scrapers.backfill_results import _Bout, _fill_event
+from src.scrapers.config import Settings
+from src.scrapers.parsers.fights import is_title_label, parse_bout_label
+from src.scrapers.repositories.fights import (
+    fights_have_bout_label,
+    update_fight_bout_label,
+)
+
+FIXTURES = Path(__file__).parent / "fixtures"
+SETTINGS = Settings(database_url="postgres://fake/db", anthropic_api_key=None)
+
+EVENT_URL = "http://ufcstats.com/event-details/e1"
+FIGHT_URL = "http://ufcstats.com/fight-details/f1"
+RED_HREF = "http://ufcstats.com/fighter-details/r1"
+BLUE_HREF = "http://ufcstats.com/fighter-details/b1"
+
+
+def _soup(html: str) -> BeautifulSoup:
+    return BeautifulSoup(html, "lxml")
+
+
+def _head(label_inner_html: str) -> str:
+    """The fight head exactly as UFCStats renders it: icons first, then text."""
+    return (
+        '<div class="b-fight-details__fight"><div class="b-fight-details__fight-head">'
+        f'<i class="b-fight-details__fight-title">{label_inner_html}</i>'
+        "</div></div>"
+    )
+
+
+# ------------------------------------------------------------------ 1) parser
+
+
+def test_parses_the_label_of_the_real_2026_12_page():
+    html = (FIXTURES / "ufcstats_fight_2026_12_satybaldiev_gnizditskiy.html").read_text(
+        encoding="utf-8"
+    )
+    assert parse_bout_label(_soup(html)) == "Light Heavyweight Bout"
+
+
+def test_parses_a_title_label_and_ignores_the_belt_icon():
+    html = _head(
+        '\n  <img src="http://1e49bc5171d173577ecd-1323f4090557a33db01577564f60846c'
+        '.r80.cf1.rackcdn.com/belt.png">\n  \n  UFC Heavyweight Title Bout\n'
+    )
+    assert parse_bout_label(_soup(html)) == "UFC Heavyweight Title Bout"
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Ultimate Fighter 33 Welterweight Tournament Title Bout",
+        "Road to UFC Season 4 Flyweight Tournament Title Bout",
+        "UFC Interim Lightweight Title Bout",
+        "Women's Strawweight Bout",
+        "Catch Weight Bout",
+    ],
+)
+def test_keeps_the_label_verbatim(label):
+    html = _head(f'<img src="http://x/perf.png">\n   {label}  ')
+    assert parse_bout_label(_soup(html)) == label
+
+
+def test_no_head_or_empty_head_is_none_not_an_empty_string():
+    assert parse_bout_label(_soup("<html><body></body></html>")) is None
+    assert parse_bout_label(_soup(_head('<img src="http://x/belt.png">  '))) is None
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        ("UFC Heavyweight Title Bout", True),
+        ("UFC Interim Lightweight Title Bout", True),
+        ("Ultimate Fighter 33 Welterweight Tournament Title Bout", True),
+        ("Road to UFC Season 4 Flyweight Tournament Title Bout", True),
+        ("Light Heavyweight Bout", False),
+        ("Catch Weight Bout", False),
+        (None, None),
+    ],
+)
+def test_is_title_label(label, expected):
+    assert is_title_label(label) is expected
+
+
+# ------------------------------------------------------------- 2) repository
+
+
+def test_update_bout_label_is_guarded(fakedb):
+    conn = fakedb.Connection(lambda sql, params=None: [(1,)])
+    assert update_fight_bout_label(conn, 21246, "UFC Heavyweight Title Bout") is True
+    ((sql, params),) = conn.cursors[0].executed
+    flat = " ".join(sql.split())
+    assert "SET bout_label = %s" in flat
+    assert "bout_label IS DISTINCT FROM %s" in flat
+    assert params == ("UFC Heavyweight Title Bout", 21246, "UFC Heavyweight Title Bout")
+
+
+def test_column_check_reads_information_schema(fakedb):
+    present = fakedb.Connection(lambda sql, params=None: [(1,)])
+    absent = fakedb.Connection(lambda sql, params=None: [])
+    assert fights_have_bout_label(present) is True
+    assert fights_have_bout_label(absent) is False
+    sql, params = absent.cursors[0].executed[0]
+    assert "information_schema.columns" in sql
+    assert params == ("fights", "bout_label")
+
+
+# ------------------------------------------------- 3) backfill_results wiring
+
+
+def _event_html() -> str:
+    return f"""<html><body><table><tbody>
+<tr data-link="{FIGHT_URL}">
+  <td><p>W</p><p>L</p></td>
+  <td><p><a href="{RED_HREF}">Ciryl Gane</a></p>
+      <p><a href="{BLUE_HREF}">Josh Hokit</a></p></td>
+  <td><p>25</p><p>22</p></td><td><p>2</p><p>0</p></td>
+  <td><p>0</p><p>0</p></td><td><p>0</p><p>0</p></td>
+  <td><img src="http://x/belt.png"><p>Heavyweight</p></td>
+  <td><p>KO/TKO</p><p>Punches</p></td><td><p>2</p></td><td><p>3:44</p></td>
+</tr></tbody></table></body></html>"""
+
+
+def _details_html(label_inner: str) -> str:
+    return f"""<html><body>
+<div class="b-fight-details__persons clearfix">
+  <div class="b-fight-details__person">
+    <i class="b-fight-details__person-status">W</i>
+    <h3 class="b-fight-details__person-name"><a href="{RED_HREF}">Ciryl Gane </a></h3>
+  </div>
+  <div class="b-fight-details__person">
+    <i class="b-fight-details__person-status">L</i>
+    <h3 class="b-fight-details__person-name"><a href="{BLUE_HREF}">Josh Hokit </a></h3>
+  </div>
+</div>
+{_head(label_inner)}
+</body></html>"""
+
+
+class _FakeClient:
+    def __init__(self, pages):
+        self.pages = pages
+        self.fetched: list[str] = []
+
+    def fetch(self, url):
+        self.fetched.append(url)
+        return SimpleNamespace(soup=_soup(self.pages[url]))
+
+
+def _bout() -> _Bout:
+    # Result already filled (ESPN-free, real ufcstats method): only the rounds,
+    # the label and the title flag can still be written on this pass.
+    return _Bout(19300, 201, 202, "Ciryl Gane", "Josh Hokit", method="KO/TKO")
+
+
+def _responder(column_exists: bool):
+    def respond(sql, params=None):
+        if "information_schema.columns" in sql:
+            return [(1,)] if column_exists else []
+        return [(1,)]
+
+    return respond
+
+
+def _writes(conn, marker: str):
+    return [
+        params
+        for cursor in conn.cursors
+        for sql, params in cursor.executed
+        if marker in " ".join(sql.split())
+    ]
+
+
+def _run(fakedb, column_exists: bool, label_inner: str, dry_run: bool = False):
+    conn = fakedb.Connection(_responder(column_exists))
+    client = _FakeClient({EVENT_URL: _event_html(), FIGHT_URL: _details_html(label_inner)})
+    counts: Counter = Counter()
+    _fill_event(conn, client, SETTINGS, 1096, [_bout()], EVENT_URL, counts, dry_run)
+    return conn, client, counts
+
+
+def test_fill_event_stores_the_label_with_no_extra_request(fakedb):
+    conn, client, counts = _run(fakedb, True, '<img src="http://x/belt.png"> UFC Heavyweight Title Bout')
+    assert _writes(conn, "SET bout_label") == [
+        ("UFC Heavyweight Title Bout", 19300, "UFC Heavyweight Title Bout")
+    ]
+    assert counts["bout_labels_written"] == 1
+    # The same two pages as before: event + fight details. Nothing new fetched.
+    assert client.fetched == [EVENT_URL, FIGHT_URL]
+
+
+def test_fill_event_sets_the_title_flag_from_the_label(fakedb):
+    conn, _client, counts = _run(fakedb, True, " UFC Heavyweight Title Bout")
+    assert _writes(conn, "SET is_title_fight") == [(True, 19300, True)]
+    assert counts["title_flags_from_ufcstats"] == 1
+
+
+def test_fill_event_clears_a_wrong_title_flag_from_the_label(fakedb):
+    """A plain 'Heavyweight Bout' is NOT a belt, whatever ufc.com guessed."""
+    conn, _client, _counts = _run(fakedb, True, " Heavyweight Bout")
+    assert _writes(conn, "SET is_title_fight") == [(False, 19300, False)]
+
+
+def test_fill_event_without_the_column_skips_the_label_but_not_the_flag(fakedb):
+    """Migration 036 not applied yet: no UPDATE that would abort the whole
+    transaction; counted instead, and the title flag still lands."""
+    conn, _client, counts = _run(fakedb, False, " UFC Heavyweight Title Bout")
+    assert _writes(conn, "SET bout_label") == []
+    assert counts["bout_label_sin_columna"] == 1
+    assert _writes(conn, "SET is_title_fight") == [(True, 19300, True)]
+
+
+def test_fill_event_without_a_label_touches_neither(fakedb):
+    conn, _client, _counts = _run(fakedb, True, "")
+    assert _writes(conn, "SET bout_label") == []
+    assert _writes(conn, "SET is_title_fight") == []
+
+
+def test_fill_event_dry_run_writes_nothing(fakedb):
+    conn, _client, _counts = _run(fakedb, True, " UFC Heavyweight Title Bout", dry_run=True)
+    assert _writes(conn, "SET bout_label") == []
+    assert _writes(conn, "SET is_title_fight") == []

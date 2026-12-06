@@ -522,6 +522,37 @@ def parse_scheduled_rounds(soup: BeautifulSoup) -> int | None:
         return int(match.group(1)) if match else None
     return None
 
+def parse_bout_label(soup: BeautifulSoup) -> str | None:
+    """UFCStats' own label for the bout, verbatim [b-rotulo-titulo].
+
+    The fight-details page heads each bout with it: "Light Heavyweight Bout",
+    "UFC Heavyweight Title Bout", "Ultimate Fighter 33 Welterweight Tournament
+    Title Bout", "Road to UFC Season 4 Flyweight Tournament Title Bout". The
+    belt / bonus icons sit inside the same element as <img> (no text), so the
+    text alone is the label. Whitespace is collapsed; None when the head is
+    missing or carries no text (never an empty string).
+    """
+    el = soup.select_one("i.b-fight-details__fight-title")
+    if el is None:
+        return None
+    text = " ".join(el.get_text(" ", strip=True).split())
+    return text or None
+
+
+def is_title_label(label: str | None) -> bool | None:
+    """Whether a UFCStats bout label is a title bout; None if there is no label.
+
+    "Title Bout" covers the UFC belts (interim included) AND the tournament
+    finals (TUF, Road to UFC) — the same scope as the belt icon and as ufc.com's
+    "... Title Bout" class text, so is_title_fight keeps one meaning. Telling a
+    UFC belt from a tournament final is the label's job (fights.bout_label),
+    not this flag's.
+    """
+    if label is None:
+        return None
+    return "title bout" in label.lower()
+
+
 def scheduled_rounds_from_detail(soup: BeautifulSoup, fallback: int | None) -> int | None:
     """The rounds to store for a bout whose fight-details page is in hand.
 

@@ -585,6 +585,58 @@ def set_fight_title_flag(
         return cursor.rowcount > 0
 
 
+def fights_have_bout_label(connection: PgConnection) -> bool:
+    """True once migration 036 (fights.bout_label) is applied.
+
+    Asked before writing the label so an un-migrated database skips it instead
+    of raising: a failed UPDATE would abort the whole transaction, i.e. the
+    results and stats of the velada filled in the same pass.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT 1 FROM information_schema.columns
+             WHERE table_schema = current_schema()
+               AND table_name = %s AND column_name = %s
+            """,
+            ("fights", "bout_label"),
+        )
+        return cursor.fetchone() is not None
+
+
+def update_fight_bout_label(connection: PgConnection, fight_id: int, label: str) -> bool:
+    """Store UFCStats' bout label (migration 036). No-op (False) when unchanged."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE fights SET bout_label = %s, updated_at = NOW()
+             WHERE id = %s AND bout_label IS DISTINCT FROM %s
+            RETURNING id
+            """,
+            (label, fight_id, label),
+        )
+        return bool(cursor.rowcount)
+
+
+def update_fight_title_flag(connection: PgConnection, fight_id: int, is_title_fight: bool) -> bool:
+    """Set is_title_fight on one fight by id. No-op (False) when unchanged.
+
+    Used by backfill_results with the flag UFCStats' label states for a fought
+    bout: from then on UFCStats is the authority, and upsert_upcoming_fight no
+    longer touches the flag of a bout with a result.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE fights SET is_title_fight = %s, updated_at = NOW()
+             WHERE id = %s AND is_title_fight IS DISTINCT FROM %s
+            RETURNING id
+            """,
+            (is_title_fight, fight_id, is_title_fight),
+        )
+        return bool(cursor.rowcount)
+
+
 def title_flag_would_change(
     connection: PgConnection, source: str, source_id: str, is_title_fight: bool
 ) -> bool:
