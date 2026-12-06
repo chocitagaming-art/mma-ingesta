@@ -129,3 +129,33 @@ def test_per_round_stats_read_the_tbody_round_markers():
     assert sat[1]["control_time_seconds"] == 175  # 2:55
     # Rounds add up to the fight total parse_fight_stats reports.
     assert sat[1]["sig_strikes_landed"] + sat[2]["sig_strikes_landed"] == 34
+
+
+def _fight_page_without_round_1() -> BeautifulSoup:
+    """The real fight page with Round 1 cut out of the per-round 'KD' table.
+
+    Only the Round 2 marker and its data <tbody> remain, so the row's position
+    (1st) and the round written in its marker (2) disagree: the round can only
+    come out right if it is read from the <tbody> marker.
+    """
+    soup = _soup(FIGHT_PAGE)
+    marker = soup.find(
+        "tbody",
+        class_="b-fight-details__table-row_type_head",
+    )
+    assert "Round 1" in marker.get_text(" ", strip=True)
+    data = marker.find_next_sibling("tbody")
+    marker.decompose()
+    data.decompose()
+    return soup
+
+
+def test_per_round_number_comes_from_the_tbody_marker_not_the_row_position():
+    rounds = parse_fight_stats_rounds(_fight_page_without_round_1())
+
+    assert sorted((r.fighter_source_id, r.round) for r in rounds) == sorted(
+        [(SATYBALDIEV, 2), (GNIZDITSKIY, 2)]
+    )
+    sat = next(r for r in rounds if r.fighter_source_id == SATYBALDIEV)
+    assert sat.stats["sig_strikes_landed"] == 18
+    assert sat.stats["sig_strikes_attempted"] == 33

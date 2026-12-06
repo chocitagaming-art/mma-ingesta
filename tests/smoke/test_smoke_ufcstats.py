@@ -12,14 +12,18 @@ from datetime import date
 
 import pytest
 
+from src.scrapers.backfill_results import _winner_name_from_soup
 from src.scrapers.http import UfcStatsClient
 from src.scrapers.main import EVENTS_URL as COMPLETED_INDEX_URL
 from src.scrapers.parsers.events import parse_events_index
 from src.scrapers.parsers.fights import (
+    card_row_detail_url,
+    card_rows,
     parse_event_fights,
     parse_fight_stats,
     parse_fight_stats_rounds,
 )
+from src.scrapers.recover_winners_eventpage import _extract_row_result
 
 
 pytestmark = pytest.mark.smoke
@@ -140,4 +144,28 @@ def test_fight_details_parse(
         assert max(r.round for r in rounds) == headliner.end_round, (
             f"PARSER BREAK: per-round rows reach round {max(r.round for r in rounds)} "
             f"but the card says the fight ended in round {headliner.end_round}"
+        )
+    # The winner: backfill_results writes winner_id from _winner_name_from_soup.
+    # Only demanded when the event card flags a winner ("win"), so a draw or a
+    # no-contest headliner does not turn the smoke red.
+    row = next(
+        (
+            r
+            for r in card_rows(detail.soup)
+            if card_row_detail_url(r) == headliner.detail_url
+        ),
+        None,
+    )
+    assert row is not None, (
+        f"PARSER BREAK: the headliner {headliner.detail_url} has no matching card row"
+    )
+    _, _, card_status = _extract_row_result(row)
+    if card_status == "decided":
+        winner = _winner_name_from_soup(page.soup)
+        assert winner in {headliner.red_name, headliner.blue_name}, (
+            f"PARSER BREAK: the card flags a winner for {headliner.detail_url} but "
+            f"_winner_name_from_soup read {winner!r} (fighters: "
+            f"{headliner.red_name!r}, {headliner.blue_name!r}) — the W/L status "
+            f"(.b-fight-details__person-status) or the name links "
+            f"(.b-fight-details__person-name) likely changed"
         )

@@ -22,6 +22,10 @@ MAX_HTTP_RETRIES = 3
 RETRY_BACKOFF_CAP_SECONDS = 30.0
 
 
+def _sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True)
 class FetchResult:
     url: str
@@ -189,6 +193,16 @@ class UfcStatsClient:
             return "0" * int(array_join.group(1))
         return None
 
+    @staticmethod
+    def _origin_of(url: str) -> str:
+        """``scheme://host[:port]`` of ``url``, without the scheme's default port."""
+        parsed = urlparse(url)
+        default_port = {"http": 80, "https": 443}.get(parsed.scheme)
+        origin = f"{parsed.scheme}://{parsed.hostname}"
+        if parsed.port is not None and parsed.port != default_port:
+            origin += f":{parsed.port}"
+        return origin
+
     def _solve_challenge(self, page_url: str, html: str) -> None:
         # The lookbehind skips the quoted form field ('nonce='+...) in xhr.send.
         nonce_match = re.search(r"""(?<![\w'"])nonce\s*=\s*["']([^"']+)["']""", html)
@@ -196,16 +210,18 @@ class UfcStatsClient:
         if not nonce_match or not target:
             raise RuntimeError("Unable to parse UFCStats anti-bot challenge.")
         nonce = nonce_match.group(1)
-        width = len(target)
         prefix = f"{nonce}:"
         n = 0
-        while hashlib.sha256(f"{prefix}{n}".encode("utf-8")).hexdigest()[:width] != target:
+        while not _sha256_hex(f"{prefix}{n}").startswith(target):
             n += 1
         challenge_url = urljoin(page_url, "/__c")
-        # ufcstats.com now 301s to https://www.ufcstats.com: the POST goes to the
-        # host that served the challenge, so Origin must be that host too.
-        parsed_page = urlparse(page_url)
-        origin = f"{parsed_page.scheme}://{parsed_page.netloc}"
+        # ufcstats.com now 301s to https://www.ufcstats.com and the POST goes to
+        # the host that served the challenge; Origin names that host, as the
+        # page's own XHR would. The redirect's Location spells the default port
+        # (https://ufcstats.com:443/...), so response.url keeps ":443"; a
+        # browser never writes a default port in Origin, so drop it. (Checked
+        # 2026-12-06: the server also accepts the old fixed http://ufcstats.com.)
+        origin = self._origin_of(page_url)
         response = self._session.post(
             challenge_url,
             data={"nonce": nonce, "n": n},

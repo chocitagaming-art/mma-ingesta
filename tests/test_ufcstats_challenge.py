@@ -91,6 +91,52 @@ def test_origin_and_referer_follow_the_page_host():
     assert headers["Referer"] == WWW_URL
 
 
+# What requests really reports after ufcstats.com's 301: the Location header
+# carries the default port (``https://ufcstats.com:443/...``), so response.url
+# keeps it. A browser never writes :443 in Origin.
+WWW_URL_WITH_PORT = "https://www.ufcstats.com:443/fight-details/0e287c6363802ad6"
+
+
+def test_origin_drops_the_default_port_requests_keeps_after_the_redirect():
+    client = _client()
+    client._session.post.return_value = FakeResponse("ok", url=WWW_URL_WITH_PORT)
+
+    client._solve_challenge(WWW_URL_WITH_PORT, _real_page())
+
+    args, kwargs = client._session.post.call_args
+    assert kwargs["headers"]["Origin"] == "https://www.ufcstats.com"
+    assert kwargs["headers"]["Referer"] == WWW_URL_WITH_PORT
+    assert args[0] == "https://www.ufcstats.com:443/__c"
+
+
+def test_origin_drops_port_80_on_http_and_keeps_a_non_default_port():
+    client = _client()
+    client._session.post.return_value = FakeResponse("ok")
+
+    client._solve_challenge("http://ufcstats.com:80/x", OLD_FORMAT_PAGE)
+    assert client._session.post.call_args.kwargs["headers"]["Origin"] == "http://ufcstats.com"
+
+    client._solve_challenge("http://localhost:8080/x", OLD_FORMAT_PAGE)
+    assert client._session.post.call_args.kwargs["headers"]["Origin"] == "http://localhost:8080"
+
+
+def test_fetch_sends_the_portless_origin_of_the_redirected_page():
+    """End to end through fetch(): the challenge arrives from the :443 URL."""
+    client = _client()
+    real = "<html><body><table class='b-statistics__table'></table>REAL</body></html>"
+    client._session.get.side_effect = [
+        FakeResponse(_real_page(), url=WWW_URL_WITH_PORT),
+        FakeResponse(real, url=WWW_URL_WITH_PORT),
+    ]
+    client._session.post.return_value = FakeResponse("ok", url=WWW_URL_WITH_PORT)
+
+    client.fetch("http://ufcstats.com/fight-details/0e287c6363802ad6")
+
+    assert client._session.post.call_args.kwargs["headers"]["Origin"] == (
+        "https://www.ufcstats.com"
+    )
+
+
 def test_old_array_join_format_still_solves():
     client = _client()
     client._session.post.return_value = FakeResponse("ok")
