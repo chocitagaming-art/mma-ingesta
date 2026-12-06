@@ -302,8 +302,9 @@ def _get_target_events(connection, lookback_days: int) -> list[tuple[int, str]]:
     "Finished" is status='completed' OR an event still marked 'upcoming' whose
     date has passed and whose main bout already has a result. The second branch
     is the Monday case: ufc.com keeps the Saturday card listed on Sunday, and the
-    daily refresh that closes it (cron 06:00 UTC) really starts between 14:00 and
-    19:00 UTC, after this job's Monday 08:00 run. With 'completed' only, the 1105
+    daily refresh that closes it (cron 06:00 UTC) starts with a variable delay of
+    hours (measured 29-nov..6-dic-2026: from 01:48 to 18:49 UTC), so it can run
+    after this job's Monday 08:00 run. With 'completed' only, the 1105
     (5-dic-2026) would have waited a whole week for its bonuses.
     """
     with connection.cursor() as cursor:

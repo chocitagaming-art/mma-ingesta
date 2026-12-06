@@ -301,7 +301,7 @@ def pase(monkeypatch, fakedb):
     return _pase
 
 
-# ------------------------------------------------------ (a) el slug numerado sin su numero
+# ------------------------------------------- (a) el slug numerado sin su numero
 
 
 @pytest.mark.parametrize(
@@ -382,7 +382,8 @@ def test_el_fantasma_no_se_escribe_y_pone_el_rojo(pase, caplog):
 def test_el_fantasma_que_ya_esta_en_la_base_y_vuelve_a_listarse_no_queda_congelado(
     pase,
 ):
-    """Si contara como "sigue en el listado", nunca se cerraria: congelado en 'upcoming'.
+    """Si contara como "sigue en el listado", nunca se cerraria:
+    se quedaria congelado en 'upcoming'.
 
     Con fecha pasada, el cierre por ausencia lo cierra como a cualquier otro.
     """
@@ -421,7 +422,7 @@ def test_el_fantasma_futuro_que_vuelve_a_listarse_se_avisa_y_no_se_borra(pase, c
     assert "1102" in caplog.text
 
 
-# ------------------------------------------------------ (b) + (c) el cierre por resultado
+# ------------------------------------------- (b) + (c) el cierre por resultado
 
 
 def _fichas_1105() -> dict:
