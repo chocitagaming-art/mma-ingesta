@@ -51,7 +51,7 @@ class ParsedRoundStats:
     stats: dict[str, int | None]
 
 
-# A fight row of an event page. Until 6-dic-2026 it carried
+# A fight row of an event page. Until ~27-nov-2026 it carried
 # data-link="http://ufcstats.com/fight-details/<id>"; since then it carries
 # data-href="/fight-details/<id>" (relative). Both are read.
 FIGHT_ROW_SELECTOR = "tr[data-link], tr[data-href]"
@@ -229,7 +229,7 @@ def parse_fight_stats(soup: BeautifulSoup) -> list[ParsedFightStats]:
 
 _ROUND_MARKER_RE = re.compile(r"round\s+(\d+)", re.IGNORECASE)
 
-# The "Round N" marker of a per-round table. Until 6-dic-2026 a <thead> sibling
+# The "Round N" marker of a per-round table. Until ~27-nov-2026 a <thead> sibling
 # of the data rows; since then a <tbody> of its own, each round's data row in
 # the next <tbody>. Both are read.
 _ROUND_MARKER_CLASS = "b-fight-details__table-row_type_head"
@@ -243,11 +243,12 @@ def parse_fight_stats_rounds(soup: BeautifulSoup) -> list[ParsedRoundStats]:
 
     Same "overall" table (header contains 'KD') that :func:`parse_fight_stats`
     sums: one data row per round, each preceded by a "Round N" marker (a
-    ``<thead>`` sibling in the old markup, a ``<tbody>`` since 6-dic-2026).
+    ``<thead>`` sibling in the old markup, a ``<tbody>`` since ~27-nov).
     The round number is read from that marker and falls back to the row's
     document position, so both markups and a marker-less variant parse. A
-    table without any Round marker (an all-rounds totals table, older markup) is never mistaken for per-round data: rows are
-    only accepted when at least one marker exists in the table.
+    table without any Round marker (an all-rounds totals table, older markup)
+    is never mistaken for per-round data: rows are only accepted when at least
+    one marker exists in the table.
     """
     tables = soup.select("table.b-fight-details__table")
     overall = _find_stats_table(tables, "KD") or (tables[0] if tables else None)
@@ -299,7 +300,7 @@ def _round_number_for_row(row, row_index: int) -> int:
     """
     marker = row.find_previous_sibling("thead")
     if marker is None and row.parent is not None and row.parent.name == "tbody":
-        # Since 6-dic-2026: <tbody class="..._type_head">Round N</tbody><tbody><tr>
+        # Since ~27-nov-2026: <tbody class="..._type_head">Round N</tbody><tbody><tr>
         marker = row.parent.find_previous_sibling(class_=_ROUND_MARKER_CLASS)
     if marker is not None:
         match = _ROUND_MARKER_RE.search(marker.get_text(" ", strip=True))

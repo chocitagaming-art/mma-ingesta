@@ -1,4 +1,4 @@
-"""UFCStats markup as served since 6-dic-2026 (Issue #160).
+"""UFCStats markup as served since ~27-nov-2026 (Issues #157, #160).
 
 Besides the anti-bot challenge, two parts of the pages changed the same week:
 

@@ -22,14 +22,14 @@ MAX_HTTP_RETRIES = 3
 RETRY_BACKOFF_CAP_SECONDS = 30.0
 
 # The challenge asks for n with sha256(nonce:n) starting with `zeros` hex
-# zeros: ~16**zeros hashes. 2 zeros (6-dic-2026) is ~256 tries. Anything past
+# zeros: ~16**zeros hashes. 2 zeros (served on 6-dic-2026) is ~256 tries. Anything past
 # this cap would be hours of CPU in a cron, so it is refused, not attempted.
 MAX_CHALLENGE_ZEROS = 6
 
 # How the target is written in the challenge page. Each pattern captures
 # either the zeros string itself or their count.
-#   legacy (until 6-dic-2026): target = new Array(2+1).join('0')
-#   current (since 6-dic-2026): target="00"
+#   legacy (until ~27-nov-2026): target = new Array(2+1).join('0')
+#   current (since ~27-nov-2026): target="00"
 _CHALLENGE_TARGET_COUNT = re.compile(r"target\s*=\s*new Array\((\d+)\+1\)\.join\('0'\)")
 _CHALLENGE_TARGET_LITERAL = re.compile(r"""target\s*=\s*["'](0+)["']""")
 _CHALLENGE_NONCE = re.compile(r"""\bvar\s+nonce\s*=\s*["']([^"']+)["']""")
@@ -227,7 +227,7 @@ class UfcStatsClient:
         while hashlib.sha256(f"{prefix}{n}".encode("utf-8")).hexdigest()[:zeros] != target:
             n += 1
         challenge_url = urljoin(page_url, "/__c")
-        # The page's own origin: since 6-dic-2026 the site answers from
+        # The page's own origin: since ~27-nov-2026 the site answers from
         # https://www.ufcstats.com, so a fixed http://ufcstats.com was cross-origin.
         parsed = urlparse(page_url)
         origin = f"{parsed.scheme}://{parsed.hostname}"

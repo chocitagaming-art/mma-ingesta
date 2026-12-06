@@ -1,6 +1,7 @@
-"""UFCStats proof-of-work challenge (Issues #159, #160, #161, 6-dic-2026).
+"""UFCStats proof-of-work challenge (Issues #159, #160, #161, seen 6-dic-2026).
 
-On 6-dic-2026 ufcstats.com moved to https://www.ufcstats.com and changed the
+Around 27-nov-2026 (between the green smoke run of 25-nov and the red one
+of 27-nov, Issue #157) ufcstats.com moved to https://www.ufcstats.com and changed the
 way its "Checking your browser" page writes the target: from
 ``target=new Array(2+1).join('0')`` to a literal ``target="00"``. Our parser
 only knew the old form, so every UFCStats fetch raised "Unable to parse
