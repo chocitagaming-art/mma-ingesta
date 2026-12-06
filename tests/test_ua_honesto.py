@@ -55,15 +55,11 @@ ALLOWED_UA_VALUES = {
 HTTP_VERBS = {"get", "post", "put", "patch", "delete", "head", "request"}
 
 # Direct ``requests.<verb>(URL, ...)`` calls allowed to go out WITHOUT
-# ``headers=``: only the keyed APIs, which identify us by our API key (The
-# Odds API and the YouTube Data API). Everything else must send the bot UA.
-# ESPN does not appear here because it goes through a Session (espn.py).
-KEYED_API_CALLS = {
-    ("src/scrapers/odds.py", "ODDS_API_URL"),
-    ("src/scrapers/match_faceoffs.py", "PLAYLIST_ITEMS_ENDPOINT"),
-    ("src/scrapers/match_faceoffs.py", "VIDEOS_ENDPOINT"),
-    ("src/scrapers/youtube_search.py", "SEARCH_ENDPOINT"),
-}
+# ``headers=``. Used to list the keyed APIs (The Odds API and the YouTube Data
+# API, which identify us by our key); since 7-dic-2026 [b-apis-clave] they send
+# the bot UA too, so there is no exception left. ESPN does not appear here
+# because it goes through a Session (espn.py).
+KEYED_API_CALLS: set[tuple[str, str]] = set()
 
 
 def _where(path: Path) -> str:

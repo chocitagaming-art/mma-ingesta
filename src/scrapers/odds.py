@@ -25,6 +25,7 @@ import requests
 
 from .config import get_settings
 from .db import connect, cursor
+from .identity import BOT_USER_AGENT
 from .logging_config import configure_logging
 from .matching import fold, fold_ratio
 
@@ -77,6 +78,9 @@ def fetch_odds(api_key: str, *, timeout: int = 30) -> list[dict]:
             "markets": "h2h",
             "oddsFormat": "decimal",
         },
+        # The key identifies the account; the UA still says who we are, like
+        # every other request (owner's rule, b-apis-clave).
+        headers={"User-Agent": BOT_USER_AGENT},
         timeout=timeout,
     )
     response.raise_for_status()

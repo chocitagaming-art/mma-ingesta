@@ -13,6 +13,8 @@ from dataclasses import dataclass
 
 import requests
 
+from .identity import BOT_USER_AGENT
+
 LOGGER = logging.getLogger(__name__)
 
 # Official UFC channel (verified, mirrors mma-app/src/lib/youtube.ts).
@@ -36,7 +38,12 @@ class YouTubeVideo:
 
 def _requests_fetcher(timeout: int = 15) -> Fetcher:
     def fetch(params: dict) -> dict:
-        response = requests.get(SEARCH_ENDPOINT, params=params, timeout=timeout)
+        response = requests.get(
+            SEARCH_ENDPOINT,
+            params=params,
+            headers={"User-Agent": BOT_USER_AGENT},
+            timeout=timeout,
+        )
         response.raise_for_status()
         return response.json()
 

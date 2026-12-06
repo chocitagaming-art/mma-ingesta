@@ -253,7 +253,9 @@ def parse_playlist_page(data: dict) -> list[FeedVideo]:
 
 def _requests_playlist_fetcher(timeout: int = 15) -> _PlaylistFetcher:
     def fetch(params: dict) -> dict:
-        response = requests.get(PLAYLIST_ITEMS_ENDPOINT, params=params, timeout=timeout)
+        response = requests.get(
+            PLAYLIST_ITEMS_ENDPOINT, params=params, headers=_HEADERS, timeout=timeout
+        )
         response.raise_for_status()
         return response.json()
 
@@ -360,7 +362,9 @@ def parse_iso8601_duration(text: str | None) -> int | None:
 
 def _requests_videos_fetcher(timeout: int = 15) -> _PlaylistFetcher:
     def fetch(params: dict) -> dict:
-        response = requests.get(VIDEOS_ENDPOINT, params=params, timeout=timeout)
+        response = requests.get(
+            VIDEOS_ENDPOINT, params=params, headers=_HEADERS, timeout=timeout
+        )
         response.raise_for_status()
         return response.json()
 
