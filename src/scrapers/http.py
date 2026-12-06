@@ -219,6 +219,16 @@ class UfcStatsClient:
             )
         return nonce_match.group(1), zeros
 
+    @staticmethod
+    def _origin_of(url: str) -> str:
+        """``scheme://host[:port]`` of ``url``, without the scheme's default port."""
+        parsed = urlparse(url)
+        default_port = {"http": 80, "https": 443}.get(parsed.scheme)
+        origin = f"{parsed.scheme}://{parsed.hostname}"
+        if parsed.port is not None and parsed.port != default_port:
+            origin += f":{parsed.port}"
+        return origin
+
     def _solve_challenge(self, page_url: str, html: str) -> None:
         nonce, zeros = self._parse_challenge(html)
         target = "0" * zeros
@@ -229,11 +239,9 @@ class UfcStatsClient:
         challenge_url = urljoin(page_url, "/__c")
         # The page's own origin: since ~27-nov-2026 the site answers from
         # https://www.ufcstats.com, so a fixed http://ufcstats.com was cross-origin.
-        parsed = urlparse(page_url)
-        origin = f"{parsed.scheme}://{parsed.hostname}"
-        default_port = {"http": 80, "https": 443}.get(parsed.scheme)
-        if parsed.port and parsed.port != default_port:
-            origin = f"{origin}:{parsed.port}"
+        # The 301's Location spells the default port (https://ufcstats.com:443/...),
+        # so response.url keeps ":443"; _origin_of drops it, as a browser would.
+        origin = self._origin_of(page_url)
         response = self._session.post(
             challenge_url,
             data={"nonce": nonce, "n": n},

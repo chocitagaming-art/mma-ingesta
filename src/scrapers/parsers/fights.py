@@ -59,9 +59,10 @@ FIGHT_ROW_SELECTOR = "tr[data-link], tr[data-href]"
 
 def fight_row_detail_url(row) -> str | None:
     """Absolute fight-details URL of an event-page row, in the historical
-    ``http://ufcstats.com/...`` form (source_ids in the DB are derived from it)."""
+    ``http://ufcstats.com/...`` form (source_ids in the DB are derived from it).
+    None for a row that does not point at a fight (it is not a card row)."""
     link = row.get("data-link") or row.get("data-href")
-    if not link:
+    if not link or "/fight-details/" not in link:
         return None
     return urljoin(BASE_URL, link)
 
@@ -295,13 +296,15 @@ def _round_number_for_row(row, row_index: int) -> int:
     """Round of a per-round data row: nearest preceding "Round N" marker.
 
     The per-round table interleaves ``<thead class="...__table-row_type_head">
-    <th>Round N</th></thead>`` with the data rows inside one tbody. Falls back
-    to the row's 1-based document position when no marker precedes it.
+    <th>Round N</th></thead>`` with the data rows inside one tbody (old markup),
+    or puts each round's row in its own ``<tbody>`` right after a
+    ``<tbody class="...__table-row_type_head">`` marker (since ~27-nov-2026).
+    Falls back to the row's 1-based document position when no marker precedes it.
     """
     marker = row.find_previous_sibling("thead")
     if marker is None and row.parent is not None and row.parent.name == "tbody":
         # Since ~27-nov-2026: <tbody class="..._type_head">Round N</tbody><tbody><tr>
-        marker = row.parent.find_previous_sibling(class_=_ROUND_MARKER_CLASS)
+        marker = row.parent.find_previous_sibling("tbody", class_=_ROUND_MARKER_CLASS)
     if marker is not None:
         match = _ROUND_MARKER_RE.search(marker.get_text(" ", strip=True))
         if match:
