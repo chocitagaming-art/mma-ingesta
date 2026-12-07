@@ -580,6 +580,19 @@ def test_insert_live_fight_stat_sample_copies_merged_row(fakedb):
     assert params == (11, 11)
 
 
+def test_sample_dedup_compares_status_name_so_the_bell_is_kept(fakedb):
+    # codex-c1: the bell (STATUS_END_OF_ROUND) often arrives with the same
+    # clock and stats as the last STATUS_IN_PROGRESS sample. If the dedup
+    # ignores status_name, the bell sample is dropped and mma-app's 20-min
+    # judges cap never starts counting.
+    conn = fakedb.Connection(lambda sql, params=None: [("inserted",)])
+    insert_live_fight_stat_sample(conn, 11)
+    sql, _ = conn.cursors[0].executed[0]
+    flat = " ".join(sql.split())
+    assert "SELECT state, status_name, period, display_clock, stats" in flat
+    assert "last.status_name IS NOT DISTINCT FROM lfs.status_name" in flat
+
+
 def test_delete_live_fight_stat_samples_by_fight_id(fakedb):
     conn = fakedb.Connection(lambda sql, params=None: [])
     delete_live_fight_stat_samples(conn, 11)

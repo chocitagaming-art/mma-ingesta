@@ -219,8 +219,9 @@ def replay_capture(
                 # Pegajoso: una vez 'post', ningún scoreboard rezagado de la
                 # captura la devuelve a 'in' (mismo CASE del upsert real).
                 state = "post" if fight_id in posted else "in"
+                # status_name too: same dedup as insert_live_fight_stat_sample.
                 key = (
-                    state, fight.end_round, fight.end_time,
+                    state, fight.status_name, fight.end_round, fight.end_time,
                     json.dumps(snapshot, sort_keys=True),
                 )
                 if last_key.get(fight_id) == key:

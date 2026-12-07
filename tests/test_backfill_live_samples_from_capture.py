@@ -266,6 +266,25 @@ def test_replay_post_is_sticky(fakedb, tmp_path):
     assert [p[1] for p in inserts] == ["in", "post", "post"]
 
 
+def test_replay_keeps_the_bell_when_only_status_changes(fakedb, tmp_path):
+    # codex-c1: same clock and stats, but IN_PROGRESS -> END_OF_ROUND. The
+    # bell must be its own sample, like in the live writer's SQL dedup.
+    _write_poll(tmp_path, "20260711T210000Z", _board(period=3, clock="0:01"),
+                red=_stats_payload(3, 16), blue=_stats_payload(2, 10))
+    _write_poll(
+        tmp_path, "20260711T210200Z",
+        _board(period=3, clock="0:01", status="STATUS_END_OF_ROUND"),
+        red=_stats_payload(3, 16), blue=_stats_payload(2, 10),
+    )
+    conn = fakedb.Connection(_responder)
+    replay_capture(conn, tmp_path, promotion_id=1, apply=True)
+    inserts = [
+        params for cur in conn.cursors for sql, params in cur.executed
+        if "INSERT INTO live_fight_stat_samples" in sql
+    ]
+    assert [p[2] for p in inserts] == ["STATUS_IN_PROGRESS_2", "STATUS_END_OF_ROUND"]
+
+
 def _responder_with_existing(n):
     def responder(sql, params=None):
         flat = " ".join(sql.split())

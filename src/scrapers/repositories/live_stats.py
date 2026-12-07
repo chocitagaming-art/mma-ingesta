@@ -126,10 +126,12 @@ def insert_live_fight_stat_sample(connection: PgConnection, fight_id: int) -> in
       - sin stats (NULL o '{}' — el merge del upsert convierte NULL||NULL en
         '{}') o en walkouts (period 0) no hay muestra: la serie empieza con
         el primer asalto;
-      - dedup contra la ÚLTIMA muestra de la pelea (state, period, reloj y
-        stats idénticos => 0 filas): el cron de respaldo live-results (*/10)
-        solapado con el bucle no duplica, y los descansos no acumulan filas
-        congeladas.
+      - dedup contra la ÚLTIMA muestra de la pelea (state, status_name,
+        period, reloj y stats idénticos => 0 filas): el cron de respaldo
+        live-results (*/10) solapado con el bucle no duplica, y los descansos
+        no acumulan filas congeladas. status_name entra (codex-c1) para que
+        la campana (END_OF_ROUND con el reloj y las stats del último
+        IN_PROGRESS) quede guardada como muestra propia.
     sampled_at usa clock_timestamp() (hora REAL del insert), no NOW(): NOW()
     es el INICIO de la transacción, y como la transacción por evento abarca
     los GETs a ESPN, un escritor solapado lento (cron */10) estamparía
@@ -154,13 +156,16 @@ def insert_live_fight_stat_sample(connection: PgConnection, fight_id: int) -> in
               AND NOT EXISTS (
                   SELECT 1
                   FROM (
-                      SELECT state, period, display_clock, stats
+                      SELECT state, status_name, period, display_clock, stats
                       FROM live_fight_stat_samples
                       WHERE fight_id = %s
                       ORDER BY sampled_at DESC, id DESC
                       LIMIT 1
                   ) last
                   WHERE last.state = lfs.state
+                    -- The bell (END_OF_ROUND) can repeat the last IN_PROGRESS
+                    -- clock and stats: it must still be its own sample.
+                    AND last.status_name IS NOT DISTINCT FROM lfs.status_name
                     AND last.period IS NOT DISTINCT FROM lfs.period
                     AND last.display_clock IS NOT DISTINCT FROM lfs.display_clock
                     AND last.stats IS NOT DISTINCT FROM lfs.stats
