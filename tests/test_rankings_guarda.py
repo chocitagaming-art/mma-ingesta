@@ -205,6 +205,20 @@ def test_missing_division_plus_a_short_womens_table_still_pass(run):
     assert writes.inserted == counts["written"] > 0
 
 
+def test_every_table_at_ten_writes_nothing_by_the_row_total_alone(run):
+    """[codex-c7, I3] 13 headers, 10 per weight division and 15 per P4P:
+    11*10 + 2*15 + 11 champions = 151 rows. Every per-division check passes
+    (all 8 men's divisions have 10), so only MIN_TOTAL_ROWS stops it."""
+    p4p = {"Men's Pound-for-Pound": 15, "Women's Pound-for-Pound": 15}
+    counts, writes = run(_page(HEADERS, ranked=10, ranked_by_header=p4p))
+    assert counts["divisions_parsed"] == 13
+    assert counts["unmapped_divisions"] == 0
+    assert counts["full_mens_divisions"] == 8
+    assert counts["rows_parsed"] == 151 < rankings.MIN_TOTAL_ROWS
+    assert counts["guarda_rankings"] == 1
+    assert writes.connected is False
+
+
 @pytest.mark.parametrize("ranked", [1, 0])
 def test_cropped_tables_write_nothing_even_with_all_divisions(run, ranked, caplog):
     """13 well-mapped headers, but each table cut down to `ranked` fighters."""
