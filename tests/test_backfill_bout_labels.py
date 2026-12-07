@@ -297,6 +297,19 @@ def test_main_dry_run_without_limit_is_capped(monkeypatch, capsys):
     assert _spy_main(monkeypatch, ["--dry-run", "--limit", "300"])["limit"] == 300
 
 
+def test_main_exits_non_zero_when_a_bout_failed(monkeypatch, capsys):
+    """A run with errors must not look green to whoever runs it: the report is
+    still printed, then exit 1."""
+    with pytest.raises(SystemExit) as exc:
+        _spy_main(monkeypatch, ["--limit", "2"], result={"combates_en_tanda": 2, "errores": 1})
+    assert exc.value.code == 1
+    assert '"errores": 1' in capsys.readouterr().out
+
+
+def test_main_exits_zero_without_errors(monkeypatch):
+    _spy_main(monkeypatch, ["--limit", "2"], result={"combates_en_tanda": 2, "errores": 0})
+
+
 def test_main_real_run_opens_a_writable_session(monkeypatch):
     seen = _spy_main(monkeypatch, [])
     assert seen["readonly"] is False and seen["dry_run"] is False and seen["limit"] is None

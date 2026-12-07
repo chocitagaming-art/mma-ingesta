@@ -332,6 +332,10 @@ def main() -> None:
         )
     if counts.get("sin_columna"):
         sys.exit(1)
+    if counts.get("errores"):
+        # Not green: what failed stays NULL and is selected again next run.
+        print(f"{counts['errores']} errores: mira el log. Lo que fallo sigue sin rotulo.")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
