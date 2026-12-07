@@ -626,21 +626,22 @@ def update_fight_bout_label(connection: PgConnection, fight_id: int, label: str)
         return bool(cursor.rowcount)
 
 
-def update_fight_title_flag(connection: PgConnection, fight_id: int, is_title_fight: bool) -> bool:
-    """Set is_title_fight on one fight by id. No-op (False) when unchanged.
+def raise_fight_title_flag(connection: PgConnection, fight_id: int) -> bool:
+    """Raise is_title_fight to TRUE on one fight by id; never lowers it.
 
-    Used by backfill_results with the flag UFCStats' label states for a fought
-    bout: from then on UFCStats is the authority, and upsert_upcoming_fight no
-    longer touches the flag of a bout with a result.
+    Used by backfill_results when UFCStats' label states a UFC belt. The
+    owner's rule [e-title-fix]: UFCStats may PUT a title, never TAKE it away
+    (ufc.com > UFCStats), so there is deliberately no writer that sets FALSE.
+    No-op (False) when the flag is already TRUE.
     """
     with connection.cursor() as cursor:
         cursor.execute(
             """
-            UPDATE fights SET is_title_fight = %s, updated_at = NOW()
-             WHERE id = %s AND is_title_fight IS DISTINCT FROM %s
+            UPDATE fights SET is_title_fight = TRUE, updated_at = NOW()
+             WHERE id = %s AND is_title_fight IS NOT TRUE
             RETURNING id
             """,
-            (is_title_fight, fight_id, is_title_fight),
+            (fight_id,),
         )
         return bool(cursor.rowcount)
 

@@ -77,7 +77,7 @@ from .parsers.fights import (
     build_fight_stats_round_record,
     parse_event_fights,
     parse_fight_stats,
-    is_title_label,
+    is_ufc_belt_label,
     parse_bout_label,
     parse_fight_stats_rounds,
     parse_scheduled_rounds,
@@ -85,8 +85,8 @@ from .parsers.fights import (
 from .repositories.fights import (
     fights_have_bout_label,
     update_fight_bout_label,
+    raise_fight_title_flag,
     update_fight_scheduled_rounds,
-    update_fight_title_flag,
     upsert_fight_stats,
     upsert_fight_stats_rounds,
 )
@@ -695,9 +695,10 @@ def _fill_bout_label(connection, bout, fight_page_soup, counts, dry_run, has_col
 
     Same page already in hand (zero extra fetches). The label goes to
     fights.bout_label only when migration 036 is applied (else counted as
-    bout_label_sin_columna); the flag ("Title Bout" in the label) is written
-    either way, because once the bout is fought UFCStats is the authority on
-    it and ufc.com's pre-fight class text is not.
+    bout_label_sin_columna). The title flag, with or without the column, may
+    only be RAISED, and only for a UFC belt [e-title-fix]: UFCStats may put a
+    title, never take one away (ufc.com > UFCStats), and the BMF and the
+    tournament finals stay non-belts [d-titulo, b-pre2001].
     """
     label = parse_bout_label(fight_page_soup)
     if label is None or dry_run:
@@ -707,7 +708,7 @@ def _fill_bout_label(connection, bout, fight_page_soup, counts, dry_run, has_col
             counts["bout_labels_written"] += 1
     else:
         counts["bout_label_sin_columna"] += 1
-    if update_fight_title_flag(connection, bout.id, is_title_label(label)):
+    if is_ufc_belt_label(label) and raise_fight_title_flag(connection, bout.id):
         counts["title_flags_from_ufcstats"] += 1
         LOGGER.info("  %s vs %s -> %r (ufcstats)", bout.red_name, bout.blue_name, label)
 

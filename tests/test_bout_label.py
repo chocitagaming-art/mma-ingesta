@@ -10,8 +10,8 @@ backfill_results already opens that page once per bout after the velada (for
 the result, the stats and the rounds), so the label costs zero extra requests:
   - it goes to fights.bout_label (migration 036) — skipped and counted, never
     a crash, while the column does not exist yet;
-  - and, since UFCStats is the authority once the bout is fought, it sets
-    fights.is_title_fight ("Title Bout" in the label), with or without the column.
+  - and it may RAISE fights.is_title_fight for a UFC belt, with or without the
+    column, but never lower it [e-title-fix].
 
 HTML inline + the real 2026-12 fixture + fakedb; no network, no real DB.
 """
@@ -218,14 +218,72 @@ def test_fill_event_stores_the_label_with_no_extra_request(fakedb):
 
 def test_fill_event_sets_the_title_flag_from_the_label(fakedb):
     conn, _client, counts = _run(fakedb, True, " UFC Heavyweight Title Bout")
-    assert _writes(conn, "SET is_title_fight") == [(True, 19300, True)]
+    assert _writes(conn, "SET is_title_fight = TRUE") == [(19300,)]
     assert counts["title_flags_from_ufcstats"] == 1
 
 
-def test_fill_event_clears_a_wrong_title_flag_from_the_label(fakedb):
-    """A plain 'Heavyweight Bout' is NOT a belt, whatever ufc.com guessed."""
-    conn, _client, _counts = _run(fakedb, True, " Heavyweight Bout")
-    assert _writes(conn, "SET is_title_fight") == [(False, 19300, False)]
+# ------------------- [e-title-fix] UFCStats may PUT a title, never TAKE it away
+#
+# The owner's call (Ronda 3): ufc.com > UFCStats in the project's order of
+# authority, so a true that ufc.com set is never lowered by a UFCStats label.
+# The label can only raise false/NULL to true, and only for a UFC belt: the
+# BMF and the tournament finals (TUF, Road to UFC) stay non-belts [b-pre2001,
+# d-titulo].
+
+
+def test_fill_event_never_lowers_a_title_flag(fakedb):
+    """A plain 'Heavyweight Bout' over a ufc.com true: the flag is left alone."""
+    conn, _client, counts = _run(fakedb, True, " Heavyweight Bout")
+    assert _writes(conn, "is_title_fight") == []
+    assert counts["title_flags_from_ufcstats"] == 0
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Ultimate Fighter 33 Welterweight Tournament Title Bout",
+        "Road to UFC Season 4 Flyweight Tournament Title Bout",
+    ],
+)
+def test_fill_event_tournament_final_does_not_raise_the_flag(fakedb, label):
+    conn, _client, counts = _run(fakedb, True, f'<img src="http://x/belt.png"> {label}')
+    assert _writes(conn, "SET bout_label") == [(label, 19300, label)]
+    assert _writes(conn, "is_title_fight") == []
+    assert counts["title_flags_from_ufcstats"] == 0
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        ("UFC Heavyweight Title Bout", True),
+        ("UFC Interim Lightweight Title Bout", True),
+        ("UFC Women's Strawweight Title Bout", True),
+        ("Ultimate Fighter 33 Welterweight Tournament Title Bout", False),
+        ("Road to UFC Season 4 Flyweight Tournament Title Bout", False),
+        ("UFC BMF Title Bout", False),
+        ("Light Heavyweight Bout", False),
+        (None, False),
+    ],
+)
+def test_is_ufc_belt_label(label, expected):
+    from src.scrapers.parsers.fights import is_ufc_belt_label
+
+    assert is_ufc_belt_label(label) is expected
+
+
+def test_raise_title_flag_only_ever_sets_true(fakedb):
+    from src.scrapers.repositories import fights as repo
+
+    assert not hasattr(repo, "update_fight_title_flag"), "a writer that can lower the flag must not exist"
+    conn = fakedb.Connection(lambda sql, params=None: [(1,)])
+    assert repo.raise_fight_title_flag(conn, 21246) is True
+    ((sql, params),) = conn.cursors[0].executed
+    flat = " ".join(sql.split())
+    assert "SET is_title_fight = TRUE" in flat
+    assert "is_title_fight IS NOT TRUE" in flat
+    assert params == (21246,)
+    untouched = fakedb.Connection(lambda sql, params=None: [])
+    assert repo.raise_fight_title_flag(untouched, 21246) is False
 
 
 def test_fill_event_without_the_column_skips_the_label_but_not_the_flag(fakedb):
@@ -234,7 +292,7 @@ def test_fill_event_without_the_column_skips_the_label_but_not_the_flag(fakedb):
     conn, _client, counts = _run(fakedb, False, " UFC Heavyweight Title Bout")
     assert _writes(conn, "SET bout_label") == []
     assert counts["bout_label_sin_columna"] == 1
-    assert _writes(conn, "SET is_title_fight") == [(True, 19300, True)]
+    assert _writes(conn, "SET is_title_fight = TRUE") == [(19300,)]
 
 
 def test_fill_event_without_a_label_touches_neither(fakedb):
@@ -273,7 +331,8 @@ def test_fill_event_bmf_keeps_the_label_but_not_the_flag(fakedb):
     assert _writes(conn, "SET bout_label") == [
         ("UFC BMF Title Bout", 19300, "UFC BMF Title Bout")
     ]
-    assert _writes(conn, "SET is_title_fight") == [(False, 19300, False)]
+    # [e-title-fix]: not a belt, and the flag is never lowered either.
+    assert _writes(conn, "is_title_fight") == []
     assert counts["bout_labels_written"] == 1
 
 

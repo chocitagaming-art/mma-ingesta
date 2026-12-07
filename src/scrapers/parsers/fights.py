@@ -563,6 +563,16 @@ def is_title_label(label: str | None) -> bool | None:
     return "title bout" in lowered
 
 
+def is_ufc_belt_label(label: str | None) -> bool:
+    """Whether a UFCStats label may RAISE fights.is_title_fight [e-title-fix].
+
+    Only a UFC belt (interim included): is_title_label minus the tournament
+    finals (TUF, Road to UFC, the pre-2001 one-night tournaments), which the
+    owner ruled are not belts [d-titulo, b-pre2001]. The BMF is already out.
+    """
+    return bool(is_title_label(label)) and "tournament" not in label.lower().split()
+
+
 def scheduled_rounds_from_detail(soup: BeautifulSoup, fallback: int | None) -> int | None:
     """The rounds to store for a bout whose fight-details page is in hand.
 
