@@ -124,12 +124,20 @@ MIN_DIVISIONS = 12
 # guard also asks for:
 #   - MIN_TOTAL_ROWS parsed rows (ranked + champions). One division missing,
 #     the owner's rule above, still gives 12 * 15 + 10 = 190;
-#   - at least MIN_FULL_WEIGHT_DIVISIONS of the 11 WEIGHT divisions (P4P not
-#     counted: there are only 11) with MIN_RANKED_PER_DIVISION fighters or
-#     more. 10 of 11 leaves room for the one missing division.
+#   - at least MIN_FULL_MENS_DIVISIONS of the 8 MEN'S weight divisions with
+#     MIN_RANKED_PER_DIVISION fighters or more. 7 of 8 leaves room for the one
+#     missing division. Only the men's: they are deep and always list 15, so
+#     a short one means a cropped table. The women's rosters are thin and a
+#     real page may list fewer (I1: no Heavyweight + Women's Bantamweight
+#     with 9 = 184 rows, a real-looking page, used to be blocked); a cropped
+#     women's table is still caught by MIN_TOTAL_ROWS.
 MIN_TOTAL_ROWS = 180
 MIN_RANKED_PER_DIVISION = 10
-MIN_FULL_WEIGHT_DIVISIONS = 10
+MENS_WEIGHT_SLUGS = {
+    "flyweight", "bantamweight", "featherweight", "lightweight",
+    "welterweight", "middleweight", "light_heavyweight", "heavyweight",
+}
+MIN_FULL_MENS_DIVISIONS = 7
 
 
 @dataclass
@@ -438,27 +446,27 @@ def scrape_rankings(snapshot_date: date | None = None, dry_run: bool = False) ->
     counts["rows_parsed"] = sum(
         len(d.entries) + (1 if d.champion_name else 0) for d in divisions
     )
-    counts["full_weight_divisions"] = sum(
+    counts["full_mens_divisions"] = sum(
         1 for d in divisions
-        if d.slug not in P4P_SLUGS and len(d.entries) >= MIN_RANKED_PER_DIVISION
+        if d.slug in MENS_WEIGHT_SLUGS and len(d.entries) >= MIN_RANKED_PER_DIVISION
     )
 
     if (
         len(divisions) < MIN_DIVISIONS
         or counts["unmapped_divisions"] > 0
         or counts["rows_parsed"] < MIN_TOTAL_ROWS
-        or counts["full_weight_divisions"] < MIN_FULL_WEIGHT_DIVISIONS
+        or counts["full_mens_divisions"] < MIN_FULL_MENS_DIVISIONS
     ):
         counts["guarda_rankings"] = 1
         counts["written"] = 0
         LOGGER.warning(
             "Guarda de rankings: %d divisiones (minimo %d), %d cabeceras sin mapear, "
-            "%d filas (minimo %d) y %d divisiones de peso con %d+ puestos (minimo %d) "
+            "%d filas (minimo %d) y %d divisiones masculinas con %d+ puestos (minimo %d) "
             "en %s. No se borra ni se escribe el snapshot %s.",
             len(divisions), MIN_DIVISIONS, counts["unmapped_divisions"],
             counts["rows_parsed"], MIN_TOTAL_ROWS,
-            counts["full_weight_divisions"], MIN_RANKED_PER_DIVISION,
-            MIN_FULL_WEIGHT_DIVISIONS, source_url, snapshot.isoformat(),
+            counts["full_mens_divisions"], MIN_RANKED_PER_DIVISION,
+            MIN_FULL_MENS_DIVISIONS, source_url, snapshot.isoformat(),
         )
         return counts
 
@@ -491,7 +499,7 @@ def scrape_rankings(snapshot_date: date | None = None, dry_run: bool = False) ->
 def _build_summary(counts: Counter) -> str:
     keys = [
         "snapshot_date", "source_url", "guarda_rankings", "divisions_parsed",
-        "rows_parsed", "full_weight_divisions",
+        "rows_parsed", "full_mens_divisions",
         "divisions", "champions", "ranked",
         "total_rows", "matched", "matched_folded", "unmatched", "fighters_in_db",
         "unmapped_divisions", "duplicate_groupings", "rank_mismatches",
@@ -522,7 +530,7 @@ def main() -> None:
             f"({counts.get('divisions_parsed', 0)} divisiones, "
             f"{counts.get('unmapped_divisions', 0)} sin mapear, "
             f"{counts.get('rows_parsed', 0)} filas, "
-            f"{counts.get('full_weight_divisions', 0)} divisiones de peso llenas)."
+            f"{counts.get('full_mens_divisions', 0)} divisiones masculinas llenas)."
         )
 
 

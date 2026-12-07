@@ -11,8 +11,9 @@ WARNING, a counter in the summary, and a non-zero exit so the cron goes red.
 cropped tables (1 or 0 fighters each) used to pass and replace the good
 snapshot (~206 rows) with 11-24 rows. The guard now also asks for
 MIN_TOTAL_ROWS parsed rows (ranked + champions) and for at least
-MIN_FULL_WEIGHT_DIVISIONS of the 11 weight divisions with
-MIN_RANKED_PER_DIVISION fighters or more.
+MIN_FULL_MENS_DIVISIONS of the 8 men's weight divisions with
+MIN_RANKED_PER_DIVISION fighters or more (the women's rosters are thin and a
+real page may list fewer; a cropped women's table falls to the row total).
 
 No network, no real DB: the fetch is replaced and `connect` must never be
 reached when the guard trips.
@@ -178,7 +179,7 @@ def test_good_page_passes_with_its_206_rows(run):
     counts, writes = run(_page(HEADERS))
     assert counts["guarda_rankings"] == 0
     assert counts["rows_parsed"] == 13 * FULL_TABLE + 11 == 206
-    assert counts["full_weight_divisions"] == 11
+    assert counts["full_mens_divisions"] == 8
     assert writes.inserted == counts["written"] == 206
 
 
@@ -189,6 +190,18 @@ def test_twelve_divisions_with_a_thin_womens_table_still_pass(run):
     counts, writes = run(_page(headers, ranked_by_header={"Women's Bantamweight": 12}))
     assert counts["guarda_rankings"] == 0
     assert counts["rows_parsed"] == 11 * FULL_TABLE + 12 + 10
+    assert writes.inserted == counts["written"] > 0
+
+
+def test_missing_division_plus_a_short_womens_table_still_pass(run):
+    """[codex-c7, I1] No Heavyweight (the owner's one missing division) AND
+    Women's Bantamweight with 9: 12 divisions, 184 rows. A real page can look
+    like this (women's rosters are thin), so it is published, not blocked."""
+    headers = [h for h in HEADERS if h != "Heavyweight"]
+    counts, writes = run(_page(headers, ranked_by_header={"Women's Bantamweight": 9}))
+    assert counts["rows_parsed"] == 2 * 15 + 9 * 15 + 9 + 10 == 184
+    assert counts["full_mens_divisions"] == 7
+    assert counts["guarda_rankings"] == 0
     assert writes.inserted == counts["written"] > 0
 
 
@@ -207,13 +220,13 @@ def test_cropped_tables_write_nothing_even_with_all_divisions(run, ranked, caplo
     )
 
 
-def test_two_thin_weight_divisions_write_nothing_even_above_the_row_minimum(run):
+def test_two_thin_mens_divisions_write_nothing_even_above_the_row_minimum(run):
     """Total rows still above MIN_TOTAL_ROWS (11*15 + 2*5 + 11 = 186), but two
-    weight tables cut to 5: only 9 of 11 weight divisions are full."""
+    men's tables cut to 5: only 6 of the 8 men's divisions are full."""
     thin = {"Flyweight": 5, "Bantamweight": 5}
     counts, writes = run(_page(HEADERS, ranked_by_header=thin))
     assert counts["rows_parsed"] == 186 >= rankings.MIN_TOTAL_ROWS
-    assert counts["full_weight_divisions"] == 9
+    assert counts["full_mens_divisions"] == 6
     assert counts["guarda_rankings"] == 1
     assert writes.connected is False
 
@@ -239,7 +252,7 @@ def test_summary_and_exit_message_carry_the_parsed_rows(monkeypatch, capsys):
         "scrape_rankings",
         lambda **_kw: Counter(
             {"guarda_rankings": 1, "divisions_parsed": 13, "rows_parsed": 24,
-             "full_weight_divisions": 0}
+             "full_mens_divisions": 0}
         ),
     )
     monkeypatch.setattr("sys.argv", ["rankings"])
@@ -248,7 +261,7 @@ def test_summary_and_exit_message_carry_the_parsed_rows(monkeypatch, capsys):
     assert "24 filas" in str(exc.value.code)
     summary = json.loads(capsys.readouterr().out)
     assert summary["rows_parsed"] == 24
-    assert summary["full_weight_divisions"] == 0
+    assert summary["full_mens_divisions"] == 0
 
 
 def test_main_exits_with_error_when_the_guard_trips(monkeypatch, capsys):
