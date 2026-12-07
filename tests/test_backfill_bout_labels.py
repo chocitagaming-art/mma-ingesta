@@ -339,10 +339,10 @@ def _spy_main(monkeypatch, argv, result=None):
         seen["readonly"] = readonly
         return _Conn()
 
-    def fake_run(_conn, _client, _settings, dry_run, limit, offset=0):
+    def fake_run(_conn, _client, _settings, dry_run, limit, after=None):
         seen.update(dry_run=dry_run, limit=limit)
-        if offset:
-            seen["offset"] = offset
+        if after:
+            seen["after"] = after
         return result or {"candidatos_total": 900}
 
     monkeypatch.setattr(bbl, "get_settings", lambda: SETTINGS)
@@ -499,14 +499,20 @@ def test_run_against_a_real_sql_engine(monkeypatch):
 # A bout whose page has no label, that cannot be matched or that fails stays
 # NULL, so it is selected again — newest first, at the top of every --limit
 # batch. Without a way past them, a batched run asks for the same pages forever
-# and fills nothing. --offset skips them, and the report says the next one.
+# and fills nothing. --after starts the next batch right after the last bout of
+# this one (keyset on event date + id), and the report says it. Not an OFFSET:
+# the cron filling a stuck bout between batches made an offset skip one never
+# tried (review of 7-dic-2026).
 
 
-def test_offset_goes_to_the_sql_as_a_parameter():
-    sql, params = bbl.candidates_sql(limit=20, offset=5)
-    assert _flat(sql).endswith("LIMIT %s OFFSET %s")
-    assert params == [20, 5]
-    sql, params = bbl.candidates_sql(limit=20, offset=0)
+def test_after_goes_to_the_sql_as_a_keyset_parameter():
+    sql, params = bbl.candidates_sql(limit=20, after=("2025-06-01", 202))
+    flat = _flat(sql)
+    assert "AND (e.event_date < %s OR (e.event_date = %s AND fi.id > %s))" in flat
+    assert "OFFSET" not in flat
+    assert flat.endswith("ORDER BY e.event_date DESC, fi.id LIMIT %s")
+    assert params == ["2025-06-01", "2025-06-01", 202, 20]
+    sql, params = bbl.candidates_sql(limit=20)
     assert _flat(sql).endswith("LIMIT %s") and params == [20]
 
 
@@ -529,52 +535,76 @@ def _stuck_conn():
     return conn
 
 
+STUCK_PAGES = {**TWO_PAGES, URL_STUCK1: STUCK_EMPTY, URL_STUCK2: STUCK_EMPTY}
+
+
 def test_a_limited_batch_moves_past_the_bouts_that_never_fill(monkeypatch):
     monkeypatch.setattr(bbl, "fights_have_bout_label", lambda _c: True)
     conn = _stuck_conn()
-    pages = {**TWO_PAGES, URL_STUCK1: STUCK_EMPTY, URL_STUCK2: STUCK_EMPTY}
 
-    first_client = _FakeClient(pages)
+    first_client = _FakeClient(STUCK_PAGES)
     first = bbl.run(conn, first_client, SETTINGS, dry_run=False, limit=2)
     assert sorted(first_client.fetched) == [URL_STUCK1, URL_STUCK2]
     assert first["rotulos_guardados"] == 0
     assert first["siguen_sin_rotulo"] == 2
-    assert first["siguiente_offset"] == 2
+    assert first["siguiente_after"] == "2025-06-01:202"
 
-    second_client = _FakeClient(pages)
-    second = bbl.run(conn, second_client, SETTINGS, dry_run=False, limit=2, offset=2)
+    second_client = _FakeClient(STUCK_PAGES)
+    after = bbl.parse_after(first["siguiente_after"])
+    second = bbl.run(conn, second_client, SETTINGS, dry_run=False, limit=2, after=after)
     assert sorted(second_client.fetched) == [URL_F1, URL_F2]
     assert second["rotulos_guardados"] == 2
     assert second["siguen_sin_rotulo"] == 0
-    assert second["siguiente_offset"] == 2
+    assert second["siguiente_after"] == "2025-03-08:102"
 
-    third_client = _FakeClient(pages)
-    third = bbl.run(conn, third_client, SETTINGS, dry_run=False, limit=2, offset=2)
+    third_client = _FakeClient(STUCK_PAGES)
+    after = bbl.parse_after(second["siguiente_after"])
+    third = bbl.run(conn, third_client, SETTINGS, dry_run=False, limit=2, after=after)
     assert third["candidatos_total"] == 2  # only the two that never fill
-    assert third_client.fetched == []
+    assert third["combates_en_tanda"] == 0 and third_client.fetched == []
+
+
+def test_the_cron_filling_a_stuck_bout_between_batches_skips_nothing(monkeypatch):
+    """The daily cron fills bout 201 between two batches: the next batch must
+    still try 101 (an OFFSET of 2 skipped it)."""
+    monkeypatch.setattr(bbl, "fights_have_bout_label", lambda _c: True)
+    conn = _stuck_conn()
+    first = bbl.run(conn, _FakeClient(STUCK_PAGES), SETTINGS, dry_run=False, limit=2)
+    conn.db.execute("UPDATE fights SET bout_label = 'Welterweight Bout' WHERE id = 201")
+    conn.db.commit()
+
+    client = _FakeClient(STUCK_PAGES)
+    after = bbl.parse_after(first["siguiente_after"])
+    bbl.run(conn, client, SETTINGS, dry_run=False, limit=2, after=after)
+    assert sorted(client.fetched) == [URL_F1, URL_F2]
 
 
 def test_a_dry_run_batch_counts_every_bout_as_still_unlabelled(fakedb):
     _conn, _client, counts = _run(fakedb, TWO_UFCSTATS, TWO_PAGES, dry_run=True, limit=2)
     assert counts["siguen_sin_rotulo"] == 2
-    assert counts["siguiente_offset"] == 2
+    assert counts["siguiente_after"] == "2025-03-08:102"
 
 
-def test_main_passes_the_offset_and_tells_the_next_one(monkeypatch, capsys):
+def test_main_passes_after_and_tells_the_next_one(monkeypatch, capsys):
     seen = _spy_main(
-        monkeypatch, ["--limit", "2", "--offset", "4"],
-        result={"combates_en_tanda": 2, "siguen_sin_rotulo": 1, "siguiente_offset": 5},
+        monkeypatch, ["--limit", "2", "--after", "2025-06-01:202"],
+        result={"combates_en_tanda": 2, "siguen_sin_rotulo": 0, "siguiente_after": "2025-03-08:102"},
     )
-    assert seen["limit"] == 2 and seen["offset"] == 4
-    assert "--limit 2 --offset 5" in capsys.readouterr().out
+    assert seen["limit"] == 2 and seen["after"] == ("2025-06-01", 202)
+    # Even with nothing stuck in THIS batch: earlier stuck ones still head the selection.
+    assert "--limit 2 --after 2025-03-08:102" in capsys.readouterr().out
 
 
-def test_main_says_nothing_about_the_offset_when_the_batch_filled_all(monkeypatch, capsys):
-    _spy_main(
-        monkeypatch, ["--limit", "2"],
-        result={"combates_en_tanda": 2, "siguen_sin_rotulo": 0, "siguiente_offset": 0},
-    )
-    assert "--offset" not in capsys.readouterr().out
+def test_main_says_nothing_about_after_when_the_batch_was_empty(monkeypatch, capsys):
+    _spy_main(monkeypatch, ["--limit", "2"], result={"combates_en_tanda": 0, "siguen_sin_rotulo": 0})
+    assert "--after" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad", ["2025-06-01", "202", "2025-13-01:202", "2025-06-01:x"])
+def test_main_rejects_a_malformed_after(monkeypatch, bad):
+    with pytest.raises(SystemExit) as exc:
+        _spy_main(monkeypatch, ["--limit", "2", "--after", bad])
+    assert exc.value.code == 2
 
 
 @pytest.mark.parametrize("readonly", [True, False])

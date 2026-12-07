@@ -26,19 +26,22 @@ and this is the one explicit, bounded way to do it, by hand:
 A page with no label, or a ufc.com bout that cannot be matched, stays NULL and
 is selected again next run (counted as sin_rotulo / sin_emparejar). Newest
 first, those stuck bouts would head every --limit batch and it would never move
-on, so --offset skips them: the report counts them (siguen_sin_rotulo) and
-prints the --offset of the next batch. A last run with no --limit/--offset
-retries them all.
+on, so --after starts the next batch right after the last bout of this one
+(keyset: event date + fight id), and the report prints it (siguiente_after).
+Not an OFFSET: the daily cron may fill a stuck bout between batches, and an
+offset would then skip one never tried. A last run with no --limit/--after
+retries the stuck ones.
 
-    python -m scripts.backfill_bout_labels --dry-run              # rehearsal (20)
-    python -m scripts.backfill_bout_labels --limit 300            # one batch
-    python -m scripts.backfill_bout_labels --limit 300 --offset 4 # the next one
-    python -m scripts.backfill_bout_labels                        # the rest
+    python -m scripts.backfill_bout_labels --dry-run                          # rehearsal (20)
+    python -m scripts.backfill_bout_labels --limit 300                        # one batch
+    python -m scripts.backfill_bout_labels --limit 300 --after 2019-03-02:6418 # the next one
+    python -m scripts.backfill_bout_labels                                    # the rest
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import logging
 import sys
@@ -86,7 +89,15 @@ _WHERE = """
 """
 
 
-def candidates_sql(limit: int | None, offset: int = 0) -> tuple[str, list]:
+def candidates_sql(limit: int | None, after: tuple[str, int] | None = None) -> tuple[str, list]:
+    """The batch, newest first. ``after`` = (event date ISO, fight id) of the
+    last bout of the previous batch: this one starts right after it in the same
+    ORDER BY (keyset), whatever was filled in between."""
+    params: list = []
+    keyset = ""
+    if after is not None:
+        keyset = "AND (e.event_date < %s OR (e.event_date = %s AND fi.id > %s))"
+        params += [after[0], after[0], after[1]]
     sql = f"""
         SELECT fi.id, fi.event_id, e.name, e.event_date, fi.source, fi.source_id,
                COALESCE(red.name, fi.fighter_red_name) AS red_name_c,
@@ -95,16 +106,12 @@ def candidates_sql(limit: int | None, offset: int = 0) -> tuple[str, list]:
         JOIN events e ON e.id = fi.event_id
         LEFT JOIN fighters red ON red.id = fi.fighter_red_id
         LEFT JOIN fighters blue ON blue.id = fi.fighter_blue_id
-        WHERE {_WHERE}
+        WHERE {_WHERE} {keyset}
         ORDER BY e.event_date DESC, fi.id
     """
-    params: list = []
     if limit is not None:
         sql += " LIMIT %s"
         params.append(limit)
-    if offset:
-        sql += " OFFSET %s"
-        params.append(offset)
     return sql, params
 
 
@@ -214,7 +221,8 @@ def _safe_rollback(connection) -> None:
 
 
 def run(
-    connection, client, settings, dry_run: bool, limit: int | None, offset: int = 0
+    connection, client, settings, dry_run: bool, limit: int | None,
+    after: tuple[str, int] | None = None,
 ) -> Counter:
     counts: Counter = Counter()
     if not fights_have_bout_label(connection):
@@ -223,7 +231,7 @@ def run(
         return counts
     counts["candidatos_total"] = int(_select(connection, *count_sql())[0][0])
     candidates = [
-        Candidate(*row) for row in _select(connection, *candidates_sql(limit, offset))
+        Candidate(*row) for row in _select(connection, *candidates_sql(limit, after))
     ]
     counts["combates_en_tanda"] = len(candidates)
     connection.rollback()  # only reads so far: no transaction across the requests
@@ -243,7 +251,7 @@ def run(
         _fetch_and_label(connection, http, cand.fight_id, who, url, counts, dry_run)
 
     if not by_event:
-        return _tally_batch(counts, offset)
+        return _tally_batch(counts, candidates)
     # ufc.com-keyed bouts carry no ufcstats link: their event page is needed,
     # found on the completed index read ONCE down to the oldest one.
     index = cargar_indice_completo(http, settings, min(key[2] for key in by_event))
@@ -276,18 +284,29 @@ def run(
         for bout, fight in matched:
             who = f"{bout.red_name} vs {bout.blue_name}"
             _fetch_and_label(connection, http, bout.id, who, fight.detail_url, counts, dry_run)
-    return _tally_batch(counts, offset)
+    return _tally_batch(counts, candidates)
 
 
-def _tally_batch(counts: Counter, offset: int) -> Counter:
-    """What this batch left NULL is still at the top of the selection, right
-    after the `offset` skipped before it: the next batch skips them too. Every
-    bout not stored counts (a dry-run stores none), so it never re-asks a page
-    that failed; at worst it skips one more, which a last run with no
-    --limit/--offset retries."""
+def _tally_batch(counts: Counter, candidates: list[Candidate]) -> Counter:
+    """What this batch left NULL (siguen_sin_rotulo) is still at the top of
+    the selection: the next batch starts after this one's last bout
+    (siguiente_after, keyset), so it never re-asks those pages and never skips
+    one that was not tried, even if the cron filled some in between. A last run
+    with no --limit/--after retries them."""
     counts["siguen_sin_rotulo"] = counts["combates_en_tanda"] - counts["rotulos_guardados"]
-    counts["siguiente_offset"] = offset + counts["siguen_sin_rotulo"]
+    if candidates:
+        last = candidates[-1]
+        counts["siguiente_after"] = f"{last.event_date}:{last.fight_id}"
     return counts
+
+
+def parse_after(text: str) -> tuple[str, int]:
+    """--after 'YYYY-MM-DD:ID' -> ('YYYY-MM-DD', ID), validated."""
+    day, _, fight_id = text.rpartition(":")
+    try:
+        return datetime.date.fromisoformat(day).isoformat(), int(fight_id)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected YYYY-MM-DD:ID, got {text!r}") from exc
 
 
 def _open_connection(dsn: str, readonly: bool):
@@ -302,7 +321,7 @@ KEYS = [
     "rotulos_a_guardar", "titulos_a_subir",
     "rotulos_guardados", "titulos_subidos",
     "sin_rotulo", "sin_emparejar", "errores", "sin_columna",
-    "siguen_sin_rotulo", "siguiente_offset",
+    "siguen_sin_rotulo", "siguiente_after",
 ]
 
 
@@ -323,8 +342,8 @@ def main() -> None:
         ),
     )
     parser.add_argument(
-        "--offset", type=int, default=0,
-        help="Skip this many bouts first: the ones earlier batches left without label.",
+        "--after", type=parse_after, default=None, metavar="YYYY-MM-DD:ID",
+        help="Start right after this bout (the previous batch's siguiente_after).",
     )
     args = parser.parse_args()
     if args.dry_run and args.limit is None:
@@ -335,7 +354,7 @@ def main() -> None:
     try:
         counts = run(
             connection, UfcStatsClient(settings), settings,
-            dry_run=args.dry_run, limit=args.limit, offset=args.offset,
+            dry_run=args.dry_run, limit=args.limit, after=args.after,
         )
     except UfcStatsChallengeError as exc:
         LOGGER.error("UFCStats blocked the run: %s", exc)
@@ -346,11 +365,10 @@ def main() -> None:
     print(json.dumps({k: counts.get(k, 0) for k in KEYS}, indent=2))
     if args.dry_run:
         print("Ensayo: no se ha escrito nada. Sin --dry-run guarda los rotulos.")
-    elif args.limit is not None and counts.get("siguen_sin_rotulo"):
+    elif args.limit is not None and counts.get("siguiente_after"):
         print(
-            f"{counts['siguen_sin_rotulo']} combates de esta tanda siguen sin rotulo y "
-            "volverian a salir los primeros. Siguiente tanda: "
-            f"--limit {args.limit} --offset {counts['siguiente_offset']}"
+            f"{counts.get('siguen_sin_rotulo', 0)} combates de esta tanda siguen sin rotulo. "
+            f"Siguiente tanda: --limit {args.limit} --after {counts['siguiente_after']}"
         )
     if counts.get("sin_columna"):
         sys.exit(1)
