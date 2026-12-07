@@ -422,3 +422,129 @@ def test_title_flag_would_rise_is_read_only(fakedb):
     assert params == (21246,)
     assert fakedb.mutating_statements(conn) == []
     assert title_flag_would_rise(fakedb.Connection(lambda sql, params=None: []), 21246) is False
+
+
+# ------------------------- [codex-c6] a COMPLETE bout also gets its label stored
+#
+# The label used to ride only on a pass made for something else (result,
+# stats, referee), so a bout already complete kept bout_label NULL forever.
+# The daily cron (60-day window, ufc.com events) now also comes back for a
+# missing label, once the column exists. Two traps it must NOT fall into:
+#   (a) --historico never asks for labels: with no window it would open every
+#       fight page of the back catalogue (~8.800 requests). The back catalogue
+#       has its own bounded, explicit tool [e-backfill];
+#   (b) no mass change of is_title_fight: a visit can only RAISE a UFC belt
+#       [e-title-fix], and only inside the 60-day window.
+
+
+def _flat_sql(**kw) -> str:
+    from src.scrapers.backfill_results import events_needing_results_sql
+
+    sql, _params = events_needing_results_sql(**kw)
+    return " ".join(sql.split())
+
+
+def test_events_sql_asks_for_labels_only_in_cron_mode_with_the_column():
+    assert "fi.bout_label IS NULL" in _flat_sql(with_label=True)
+    assert "fi.bout_label" not in _flat_sql()
+    # Trap (a): the back catalogue never re-qualifies for a label.
+    assert "fi.bout_label" not in _flat_sql(historico=True, with_label=True)
+
+
+def _complete_bout(bout_label=None) -> _Bout:
+    return _Bout(
+        19300, 201, 202, "Ciryl Gane", "Josh Hokit", method="KO/TKO - Punches",
+        has_stats=True, has_round_stats=True, referee="Herb Dean", bout_label=bout_label,
+    )
+
+
+def _run_complete(fakedb, bout, label_reason: bool):
+    conn = fakedb.Connection(_responder(True))
+    client = _FakeClient(
+        {EVENT_URL: _event_html(), FIGHT_URL: _details_html(" UFC Heavyweight Title Bout")}
+    )
+    counts: Counter = Counter()
+    _fill_event(
+        conn, client, SETTINGS, 1096, [bout], EVENT_URL, counts, False, label_reason=label_reason
+    )
+    return conn, client, counts
+
+
+def test_fill_event_stores_the_label_of_a_complete_bout(fakedb):
+    conn, client, counts = _run_complete(fakedb, _complete_bout(), label_reason=True)
+    assert client.fetched == [EVENT_URL, FIGHT_URL]
+    assert _writes(conn, "SET bout_label") == [
+        ("UFC Heavyweight Title Bout", 19300, "UFC Heavyweight Title Bout")
+    ]
+    assert counts["bout_labels_written"] == 1
+    # Nothing else of a complete bout is rewritten on that visit.
+    assert _writes(conn, "SET winner_id") == []
+    assert _writes(conn, "fight_stats") == []
+
+
+def test_fill_event_skips_a_complete_bout_that_already_has_its_label(fakedb):
+    conn, client, _counts = _run_complete(
+        fakedb, _complete_bout("UFC Heavyweight Title Bout"), label_reason=True
+    )
+    assert client.fetched == [EVENT_URL]
+    assert fakedb.mutating_statements(conn) == []
+
+
+def test_fill_event_without_the_label_reason_skips_a_complete_bout(fakedb):
+    """historico, or a database without migration 036: as before."""
+    conn, client, _counts = _run_complete(fakedb, _complete_bout(), label_reason=False)
+    assert client.fetched == [EVENT_URL]
+    assert fakedb.mutating_statements(conn) == []
+
+
+def _bout_row(*extra):
+    return (
+        11, 201, 202, "Ciryl Gane", "Josh Hokit", "KO/TKO - Punches",
+        True, True, "Herb Dean", False, None, None, None, None, None, None, *extra,
+    )
+
+
+def test_get_bouts_reads_the_label_only_when_asked(fakedb):
+    from src.scrapers.backfill_results import _get_bouts
+
+    with_col = fakedb.Connection(lambda sql, params=None: [_bout_row("Heavyweight Bout")])
+    assert _get_bouts(with_col, 5, True)[0].bout_label == "Heavyweight Bout"
+    assert "fi.bout_label" in with_col.cursors[0].executed[0][0]
+
+    without = fakedb.Connection(lambda sql, params=None: [_bout_row()])
+    assert _get_bouts(without, 5)[0].bout_label is None
+    assert "fi.bout_label" not in without.cursors[0].executed[0][0]
+
+
+def _spy_backfill(monkeypatch, column_exists: bool):
+    import contextlib
+
+    import src.scrapers.backfill_results as br
+
+    seen: dict = {}
+
+    @contextlib.contextmanager
+    def fake_connect(_url):
+        yield object()
+
+    def fake_events(_conn, _limit, **kw):
+        seen.update(kw)
+        return []
+
+    monkeypatch.setattr(br, "get_settings", lambda: SETTINGS)
+    monkeypatch.setattr(br, "connect", fake_connect)
+    monkeypatch.setattr(br, "fights_have_bout_label", lambda _c: column_exists)
+    monkeypatch.setattr(br, "_get_events_needing_results", fake_events)
+    return br, seen
+
+
+@pytest.mark.parametrize(
+    ("historico", "column_exists", "expected"),
+    [(False, True, True), (False, False, False), (True, True, False)],
+)
+def test_backfill_asks_for_labels_only_in_cron_mode_with_the_column(
+    monkeypatch, historico, column_exists, expected
+):
+    br, seen = _spy_backfill(monkeypatch, column_exists)
+    br.backfill(dry_run=True, historico=historico)
+    assert seen["with_label"] is expected

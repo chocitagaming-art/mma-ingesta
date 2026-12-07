@@ -224,6 +224,8 @@ def _backfill_with_one_event(monkeypatch, fill_error):
     fill = mock.Mock(side_effect=fill_error)
     monkeypatch.setattr(backfill_results, "get_settings", lambda: settings)
     monkeypatch.setattr(backfill_results, "connect", fake_connect)
+    # backfill() asks the schema for fights.bout_label once [codex-c6].
+    monkeypatch.setattr(backfill_results, "fights_have_bout_label", lambda _c: False)
     monkeypatch.setattr(
         backfill_results, "_get_events_needing_results", lambda *_a, **_k: events
     )

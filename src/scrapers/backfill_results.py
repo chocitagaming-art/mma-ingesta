@@ -125,6 +125,7 @@ class _Bout:
         "has_stats", "has_round_stats",
         "referee", "has_scorecards", "red_source_id", "blue_source_id",
         "red_alt_name", "blue_alt_name", "red_nickname", "blue_nickname",
+        "bout_label",
     )
 
     def __init__(
@@ -132,6 +133,7 @@ class _Bout:
         has_stats=False, has_round_stats=False,
         referee=None, has_scorecards=False, red_source_id=None, blue_source_id=None,
         red_alt_name=None, blue_alt_name=None, red_nickname=None, blue_nickname=None,
+        bout_label=None,
     ):
         self.id = id
         self.red_id = red_id
@@ -157,6 +159,8 @@ class _Bout:
         self.blue_alt_name = blue_alt_name or None
         self.red_nickname = red_nickname or None
         self.blue_nickname = blue_nickname or None
+        # fights.bout_label (migration 036); None when not read [codex-c6].
+        self.bout_label = bout_label
 
     def _names(self, corner: str) -> tuple[str, ...]:
         """Every non-empty name this corner answers to, primary first.
@@ -275,7 +279,9 @@ class _Bout:
         return None
 
 
-def events_needing_results_sql(historico: bool = False) -> tuple[str, list]:
+def events_needing_results_sql(
+    historico: bool = False, with_label: bool = False
+) -> tuple[str, list]:
     """The 'which cards still need a pass' query, built so it can be tested.
 
     THREE THINGS MEASURED AGAINST THE REAL DB ON 2026-07-26, none documented:
@@ -312,6 +318,12 @@ def events_needing_results_sql(historico: bool = False) -> tuple[str, list]:
     (see the CLI). The daily cron keeps both: the window exists so a bout that
     can never be matched can't re-qualify forever and grow the cron without
     bound, and that reasoning still holds.
+
+    ``with_label`` (only once migration 036 exists) also re-qualifies a fought
+    bout still missing its UFCStats label, so a COMPLETE bout gets it too
+    [codex-c6]. Cron mode only, on purpose: ``historico`` has no window and
+    would open every fight page of the back catalogue (~8.800 requests); the
+    back catalogue is scripts/backfill_bout_labels.py's job [e-backfill].
     """
     filtros = ["e.event_date IS NOT NULL", "e.event_date < CURRENT_DATE"]
     params: list = []
@@ -320,6 +332,12 @@ def events_needing_results_sql(historico: bool = False) -> tuple[str, list]:
         params.append(UFC_SOURCE)
         filtros.append("e.event_date >= CURRENT_DATE - (%s * INTERVAL '1 day')")
         params.append(BACKFILL_WINDOW_DAYS)
+
+    label_branch = ""
+    if with_label and not historico:
+        label_branch = """
+                -- fought but still without its UFCStats label [codex-c6]
+                OR (fi.bout_label IS NULL AND fi.method IS NOT NULL)"""
 
     sql = f"""
         SELECT e.id, e.name, e.event_date
@@ -357,7 +375,7 @@ def events_needing_results_sql(historico: bool = False) -> tuple[str, list]:
                 -- result filled but the referee never was (migration 011 /
                 -- BE8): officials ride on the same fight page as the result
                 OR (fi.referee IS NULL
-                    AND (fi.winner_id IS NOT NULL OR fi.method IS NOT NULL))
+                    AND (fi.winner_id IS NOT NULL OR fi.method IS NOT NULL)){label_branch}
               )
           )
         ORDER BY e.event_date DESC
@@ -366,16 +384,16 @@ def events_needing_results_sql(historico: bool = False) -> tuple[str, list]:
 
 
 def _get_events_needing_results(
-    connection, limit: int | None, historico: bool = False
+    connection, limit: int | None, historico: bool = False, with_label: bool = False
 ) -> list[tuple[int, str, object]]:
-    sql, params = events_needing_results_sql(historico=historico)
+    sql, params = events_needing_results_sql(historico=historico, with_label=with_label)
     with connection.cursor() as cursor:
         cursor.execute(sql, params)
         rows = [(int(r[0]), str(r[1]), r[2]) for r in cursor.fetchall()]
     return rows[:limit] if limit is not None else rows
 
 
-def _get_bouts(connection, event_id: int) -> list[_Bout]:
+def _get_bouts(connection, event_id: int, with_label: bool = False) -> list[_Bout]:
     """All bouts of an event with result/stats state, so we fill whichever is missing.
 
     ``has_round_stats`` means the breakdown is COMPLETE, not merely present: one
@@ -386,10 +404,14 @@ def _get_bouts(connection, event_id: int) -> list[_Bout]:
     re-qualify and every one of its bouts would still be skipped in _fill_event.
     COALESCE(end_round, 1) keeps the old behaviour for a bout with no result yet:
     with 0 rows stored it is False, exactly as "< 2 fighters" was.
+
+    ``with_label`` also reads fights.bout_label: only when migration 036 is
+    applied, the column does not exist before [codex-c6].
     """
+    label_col = ", fi.bout_label" if with_label else ""
     with connection.cursor() as cursor:
         cursor.execute(
-            """
+            f"""
             SELECT fi.id, fi.fighter_red_id, fi.fighter_blue_id,
                    COALESCE(red.name, fi.fighter_red_name) AS red_name,
                    COALESCE(blue.name, fi.fighter_blue_name) AS blue_name,
@@ -406,7 +428,7 @@ def _get_bouts(connection, event_id: int) -> list[_Bout]:
                            WHERE sc.fight_id = fi.id) AS has_scorecards,
                    red.source_id, blue.source_id,
                    fi.fighter_red_name, fi.fighter_blue_name,
-                   red.nickname, blue.nickname
+                   red.nickname, blue.nickname{label_col}
             FROM fights fi
             LEFT JOIN fighters red ON red.id = fi.fighter_red_id
             LEFT JOIN fighters blue ON blue.id = fi.fighter_blue_id
@@ -418,6 +440,7 @@ def _get_bouts(connection, event_id: int) -> list[_Bout]:
             _Bout(
                 int(r[0]), r[1], r[2], r[3], r[4], r[5], bool(r[6]), bool(r[7]),
                 r[8], bool(r[9]), r[10], r[11], r[12], r[13], r[14], r[15],
+                r[16] if with_label else None,
             )
             for r in cursor.fetchall()
         ]
@@ -591,7 +614,10 @@ def _match_fight(bout: _Bout, fights: list[FightPageRecord]) -> FightPageRecord 
     return candidates[0] if len(candidates) == 1 else None
 
 
-def _fill_event(connection, client, settings, event_id, bouts, detail_url, counts, dry_run):
+def _fill_event(
+    connection, client, settings, event_id, bouts, detail_url, counts, dry_run,
+    label_reason: bool = False,
+):
     page = client.fetch(detail_url)
     fights = parse_event_fights(page.soup, settings)
     # Asked once per event: migration 036 may not be applied yet [b-rotulo-titulo].
@@ -602,7 +628,10 @@ def _fill_event(connection, client, settings, event_id, bouts, detail_url, count
         # DB-state check only here; re-checked against the ufcstats method
         # below so a result filled THIS pass pulls its scorecards in too.
         needs_officials = bout.needs_officials()
-        if not needs_result and not needs_stats and not needs_officials:
+        # A missing UFCStats label brings a complete bout back too, but only
+        # when the caller says so (cron mode with migration 036) [codex-c6].
+        needs_label = label_reason and bout.bout_label is None
+        if not needs_result and not needs_stats and not needs_officials and not needs_label:
             continue
         fight = _match_fight(bout, fights)
         if fight is None:
@@ -829,7 +858,11 @@ def backfill(
     settings = get_settings()
     counts: Counter = Counter()
     with connect(settings.database_url) as connection:
-        events = _get_events_needing_results(connection, limit, historico=historico)
+        # Cron mode only, and only once migration 036 exists [codex-c6].
+        with_label = not historico and fights_have_bout_label(connection)
+        events = _get_events_needing_results(
+            connection, limit, historico=historico, with_label=with_label
+        )
         counts["events_candidate"] = len(events)
         LOGGER.info("Past events missing results: %d", len(events))
         if not events:
@@ -874,10 +907,16 @@ def backfill(
                 # Every event commits on its own, so reconnecting costs nothing
                 # already written.
                 connection = reconectar_si_hace_falta(connection, _reabrir)
-                bouts = _get_bouts(connection, event_id)
+                bouts = (
+                    _get_bouts(connection, event_id, True) if with_label
+                    else _get_bouts(connection, event_id)
+                )
                 LOGGER.info("%r (%s) -> %s | %d bouts", name, event_date, detail_url, len(bouts))
                 try:
-                    _fill_event(connection, client, settings, event_id, bouts, detail_url, counts, dry_run)
+                    _fill_event(
+                        connection, client, settings, event_id, bouts, detail_url,
+                        counts, dry_run, label_reason=with_label,
+                    )
                     if not dry_run:
                         connection.commit()
                 except UfcStatsChallengeError:
