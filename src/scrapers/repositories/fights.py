@@ -646,6 +646,24 @@ def raise_fight_title_flag(connection: PgConnection, fight_id: int) -> bool:
         return bool(cursor.rowcount)
 
 
+def title_flag_would_rise(connection: PgConnection, fight_id: int) -> bool:
+    """Dry-run twin of raise_fight_title_flag: True if it would change the row.
+
+    Read-only (a SELECT), so a --dry-run can report the flags it would raise
+    [codex-c8] without writing anything.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT 1 FROM fights
+             WHERE id = %s AND is_title_fight IS NOT TRUE
+             LIMIT 1
+            """,
+            (fight_id,),
+        )
+        return cursor.fetchone() is not None
+
+
 def title_flag_would_change(
     connection: PgConnection, source: str, source_id: str, is_title_fight: bool
 ) -> bool:

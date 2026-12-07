@@ -86,6 +86,7 @@ from .repositories.fights import (
     fights_have_bout_label,
     update_fight_bout_label,
     raise_fight_title_flag,
+    title_flag_would_rise,
     update_fight_scheduled_rounds,
     upsert_fight_stats,
     upsert_fight_stats_rounds,
@@ -699,9 +700,21 @@ def _fill_bout_label(connection, bout, fight_page_soup, counts, dry_run, has_col
     only be RAISED, and only for a UFC belt [e-title-fix]: UFCStats may put a
     title, never take one away (ufc.com > UFCStats), and the BMF and the
     tournament finals stay non-belts [d-titulo, b-pre2001].
+
+    On --dry-run nothing is written, but the flag it WOULD raise is asked with
+    a read-only SELECT, counted and logged [codex-c8]; the label itself is not
+    counted there.
     """
     label = parse_bout_label(fight_page_soup)
-    if label is None or dry_run:
+    if label is None:
+        return
+    if dry_run:
+        if is_ufc_belt_label(label) and title_flag_would_rise(connection, bout.id):
+            counts["title_flags_from_ufcstats"] += 1
+            LOGGER.info(
+                "  %s vs %s -> %r (ufcstats, dry-run: would raise the title flag)",
+                bout.red_name, bout.blue_name, label,
+            )
         return
     if has_column:
         if update_fight_bout_label(connection, bout.id, label):

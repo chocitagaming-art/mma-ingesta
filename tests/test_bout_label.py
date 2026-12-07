@@ -357,3 +357,68 @@ def test_main_summary_prints_the_bout_label_counters(monkeypatch, capsys):
     assert out["bout_label_sin_columna"] == 2
     assert out["title_flags_from_ufcstats"] == 1
     assert out["bouts_filled"] == 11
+
+
+# ----------------------------- [codex-c8] the dry-run shows the flag it would raise
+#
+# Until now `_fill_bout_label` returned early on --dry-run, so the rehearsal
+# always said "0 titles" even when the real run would change some. The dry-run
+# now ASKS (one read-only SELECT) and counts + logs, with the same raise-only
+# rule as the real run [e-title-fix].
+
+
+def _dry_responder(flag_would_rise: bool):
+    def respond(sql, params=None):
+        if "information_schema.columns" in sql:
+            return [(1,)]
+        if "SELECT 1 FROM fights" in " ".join(sql.split()):
+            return [(1,)] if flag_would_rise else []
+        return [(1,)]
+
+    return respond
+
+
+def _run_dry(fakedb, label_inner: str, flag_would_rise: bool):
+    conn = fakedb.Connection(_dry_responder(flag_would_rise))
+    client = _FakeClient({EVENT_URL: _event_html(), FIGHT_URL: _details_html(label_inner)})
+    counts: Counter = Counter()
+    _fill_event(conn, client, SETTINGS, 1096, [_bout()], EVENT_URL, counts, True)
+    return conn, counts
+
+
+def test_dry_run_counts_and_logs_the_title_flag_it_would_raise(fakedb, caplog):
+    caplog.set_level("INFO", logger="src.scrapers.backfill_results")
+    conn, counts = _run_dry(fakedb, " UFC Heavyweight Title Bout", flag_would_rise=True)
+    assert counts["title_flags_from_ufcstats"] == 1
+    assert fakedb.mutating_statements(conn) == []
+    assert "UFC Heavyweight Title Bout" in caplog.text
+    assert "dry-run" in caplog.text
+
+
+def test_dry_run_does_not_count_a_flag_already_true(fakedb):
+    conn, counts = _run_dry(fakedb, " UFC Heavyweight Title Bout", flag_would_rise=False)
+    assert counts["title_flags_from_ufcstats"] == 0
+    assert fakedb.mutating_statements(conn) == []
+
+
+@pytest.mark.parametrize(
+    "label", [" UFC BMF Title Bout", " Heavyweight Bout", " Ultimate Fighter 33 Welterweight Tournament Title Bout"]
+)
+def test_dry_run_never_counts_a_lowering_or_a_non_belt(fakedb, label):
+    conn, counts = _run_dry(fakedb, label, flag_would_rise=True)
+    assert counts["title_flags_from_ufcstats"] == 0
+    assert fakedb.mutating_statements(conn) == []
+
+
+def test_title_flag_would_rise_is_read_only(fakedb):
+    from src.scrapers.repositories.fights import title_flag_would_rise
+
+    conn = fakedb.Connection(lambda sql, params=None: [(1,)])
+    assert title_flag_would_rise(conn, 21246) is True
+    ((sql, params),) = conn.cursors[0].executed
+    flat = " ".join(sql.split())
+    assert flat.startswith("SELECT 1 FROM fights")
+    assert "is_title_fight IS NOT TRUE" in flat
+    assert params == (21246,)
+    assert fakedb.mutating_statements(conn) == []
+    assert title_flag_would_rise(fakedb.Connection(lambda sql, params=None: []), 21246) is False
