@@ -127,6 +127,7 @@ def test_selects_only_unlabelled_title_or_five_round_fought_bouts():
     assert "fi.bout_label IS NULL" in flat
     assert "(fi.is_title_fight IS TRUE OR fi.scheduled_rounds = 5)" in flat
     assert "fi.status IS DISTINCT FROM 'cancelled'" in flat
+    assert "fi.method IS NOT NULL" in flat
     assert "e.event_date < CURRENT_DATE" in flat
     assert "ORDER BY e.event_date DESC" in flat
     assert "LIMIT" not in flat and params == []
@@ -356,17 +357,18 @@ CREATE TABLE fights (
     fighter_red_id INTEGER, fighter_blue_id INTEGER,
     fighter_red_name TEXT, fighter_blue_name TEXT,
     bout_label TEXT, is_title_fight BOOLEAN, scheduled_rounds INTEGER,
-    status TEXT, updated_at TEXT
+    status TEXT, updated_at TEXT, method TEXT
 );
 INSERT INTO events VALUES (900, 'UFC 313', '2025-03-08'), (901, 'UFC 999', '2099-01-01');
---          id   ev   source      source_id          label         title  rnds status
+--          id   ev   source      source_id          label         title  rnds status   method
 INSERT INTO fights VALUES
- (101, 900, 'ufcstats', '/fight-details/aaa111', NULL, NULL, 'A', 'B', NULL, 0, 5, NULL, NULL),
- (102, 900, 'ufcstats', '/fight-details/bbb222', NULL, NULL, 'C', 'D', NULL, 1, 3, NULL, NULL),
- (104, 900, 'ufcstats', '/fight-details/ddd444', NULL, NULL, 'E', 'F', NULL, 0, 3, NULL, NULL),
- (105, 900, 'ufcstats', '/fight-details/eee555', NULL, NULL, 'G', 'H', 'Heavyweight Bout', 0, 5, NULL, NULL),
- (106, 900, 'ufcstats', '/fight-details/fff666', NULL, NULL, 'I', 'J', NULL, 1, 5, 'cancelled', NULL),
- (107, 901, 'ufcstats', '/fight-details/ggg777', NULL, NULL, 'K', 'L', NULL, 1, 5, NULL, NULL);
+ (101, 900, 'ufcstats', '/fight-details/aaa111', NULL, NULL, 'A', 'B', NULL, 0, 5, NULL, NULL, 'KO/TKO'),
+ (102, 900, 'ufcstats', '/fight-details/bbb222', NULL, NULL, 'C', 'D', NULL, 1, 3, NULL, NULL, 'Decision'),
+ (104, 900, 'ufcstats', '/fight-details/ddd444', NULL, NULL, 'E', 'F', NULL, 0, 3, NULL, NULL, 'KO/TKO'),
+ (105, 900, 'ufcstats', '/fight-details/eee555', NULL, NULL, 'G', 'H', 'Heavyweight Bout', 0, 5, NULL, NULL, 'KO/TKO'),
+ (106, 900, 'ufcstats', '/fight-details/fff666', NULL, NULL, 'I', 'J', NULL, 1, 5, 'cancelled', NULL, NULL),
+ (107, 901, 'ufcstats', '/fight-details/ggg777', NULL, NULL, 'K', 'L', NULL, 1, 5, NULL, NULL, NULL),
+ (108, 900, 'ufcstats', '/fight-details/jjj000', NULL, NULL, 'Q', 'R', NULL, 1, 5, 'scheduled', NULL, NULL);
 """
 
 
@@ -438,6 +440,7 @@ def test_run_against_a_real_sql_engine(monkeypatch):
         (105, "Heavyweight Bout", 0),  # already labelled
         (106, None, 1),  # cancelled
         (107, None, 1),  # not fought yet
+        (108, None, 1),  # past event but never fought (scheduled, no method)
     ]
 
     last_client = _FakeClient(TWO_PAGES)
@@ -473,8 +476,8 @@ def _stuck_conn():
         """
         INSERT INTO events VALUES (902, 'UFC 316', '2025-06-01');
         INSERT INTO fights VALUES
-         (201, 902, 'ufcstats', '/fight-details/hhh888', NULL, NULL, 'M', 'N', NULL, 0, 5, NULL, NULL),
-         (202, 902, 'ufcstats', '/fight-details/iii999', NULL, NULL, 'O', 'P', NULL, 0, 5, NULL, NULL);
+         (201, 902, 'ufcstats', '/fight-details/hhh888', NULL, NULL, 'M', 'N', NULL, 0, 5, NULL, NULL, 'KO/TKO'),
+         (202, 902, 'ufcstats', '/fight-details/iii999', NULL, NULL, 'O', 'P', NULL, 0, 5, NULL, NULL, 'KO/TKO');
         """
     )
     return conn

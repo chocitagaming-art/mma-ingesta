@@ -78,6 +78,9 @@ _WHERE = """
     fi.bout_label IS NULL
     AND (fi.is_title_fight IS TRUE OR fi.scheduled_rounds = 5)
     AND fi.status IS DISTINCT FROM 'cancelled'
+    -- fought: same test as backfill_results' label branch [codex-c6]; a past
+    -- event can still hold a bout never fought (scheduled, no method)
+    AND fi.method IS NOT NULL
     AND e.event_date IS NOT NULL
     AND e.event_date < CURRENT_DATE
 """
