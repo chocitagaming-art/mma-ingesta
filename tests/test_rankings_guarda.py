@@ -7,6 +7,13 @@ ufcespanol.com page gave 3 mapped divisions and 20 unmapped ones, measured
 12 divisions, or ANY unmapped header, and nothing is deleted or written — a
 WARNING, a counter in the summary, and a non-zero exit so the cron goes red.
 
+[codex-c7] Divisions alone are not enough: a page with the 13 headers but
+cropped tables (1 or 0 fighters each) used to pass and replace the good
+snapshot (~206 rows) with 11-24 rows. The guard now also asks for
+MIN_TOTAL_ROWS parsed rows (ranked + champions) and for at least
+MIN_FULL_WEIGHT_DIVISIONS of the 11 weight divisions with
+MIN_RANKED_PER_DIVISION fighters or more.
+
 No network, no real DB: the fetch is replaced and `connect` must never be
 reached when the guard trips.
 """
@@ -43,7 +50,12 @@ HEADERS = [
 assert len(HEADERS) == len(DIVISION_SLUGS) == 13
 
 
-def _division_html(header: str, index: int) -> str:
+# A normal ufc.com page: 15 ranked per division (P4P included) + 11 champions
+# = 13 * 15 + 11 = 206 rows.
+FULL_TABLE = 15
+
+
+def _division_html(header: str, index: int, ranked: int = FULL_TABLE) -> str:
     champ = (
         '<div class="rankings--athlete--champion"><div class="info">'
         f"<h5><a>Champion {index}</a></h5></div></div>"
@@ -53,7 +65,7 @@ def _division_html(header: str, index: int) -> str:
     rows = "".join(
         f'<tr><td class="views-field-title">Fighter {index}-{n}</td>'
         f'<td class="views-field-weight-class-rank">{n}</td></tr>'
-        for n in range(1, 4)
+        for n in range(1, ranked + 1)
     )
     return (
         '<div class="view-grouping">'
@@ -62,8 +74,11 @@ def _division_html(header: str, index: int) -> str:
     )
 
 
-def _page(headers: list[str]) -> str:
-    body = "".join(_division_html(h, i) for i, h in enumerate(headers))
+def _page(headers: list[str], ranked: int = FULL_TABLE, ranked_by_header=None) -> str:
+    ranked_by_header = ranked_by_header or {}
+    body = "".join(
+        _division_html(h, i, ranked_by_header.get(h, ranked)) for i, h in enumerate(headers)
+    )
     return f"<html><body>{body}</body></html>"
 
 
@@ -159,6 +174,50 @@ def test_one_unmapped_header_writes_nothing_even_with_all_divisions(run):
     assert writes.deleted == 0 and writes.inserted == 0
 
 
+def test_good_page_passes_with_its_206_rows(run):
+    counts, writes = run(_page(HEADERS))
+    assert counts["guarda_rankings"] == 0
+    assert counts["rows_parsed"] == 13 * FULL_TABLE + 11 == 206
+    assert counts["full_weight_divisions"] == 11
+    assert writes.inserted == counts["written"] == 206
+
+
+def test_twelve_divisions_with_a_thin_womens_table_still_pass(run):
+    """The owner's rule (one division missing is still published) must survive
+    the row guard, even with a women's table a bit short that week."""
+    headers = [h for h in HEADERS if h != "Heavyweight"]
+    counts, writes = run(_page(headers, ranked_by_header={"Women's Bantamweight": 12}))
+    assert counts["guarda_rankings"] == 0
+    assert counts["rows_parsed"] == 11 * FULL_TABLE + 12 + 10
+    assert writes.inserted == counts["written"] > 0
+
+
+@pytest.mark.parametrize("ranked", [1, 0])
+def test_cropped_tables_write_nothing_even_with_all_divisions(run, ranked, caplog):
+    """13 well-mapped headers, but each table cut down to `ranked` fighters."""
+    counts, writes = run(_page(HEADERS, ranked=ranked))
+    assert counts["divisions_parsed"] == 13
+    assert counts["guarda_rankings"] == 1
+    assert counts["written"] == 0
+    assert writes.connected is False, "the guard must stop BEFORE touching the DB"
+    assert writes.deleted == 0 and writes.inserted == 0
+    assert any(
+        r.levelname == "WARNING" and "filas" in r.getMessage().lower()
+        for r in caplog.records
+    )
+
+
+def test_two_thin_weight_divisions_write_nothing_even_above_the_row_minimum(run):
+    """Total rows still above MIN_TOTAL_ROWS (11*15 + 2*5 + 11 = 186), but two
+    weight tables cut to 5: only 9 of 11 weight divisions are full."""
+    thin = {"Flyweight": 5, "Bantamweight": 5}
+    counts, writes = run(_page(HEADERS, ranked_by_header=thin))
+    assert counts["rows_parsed"] == 186 >= rankings.MIN_TOTAL_ROWS
+    assert counts["full_weight_divisions"] == 9
+    assert counts["guarda_rankings"] == 1
+    assert writes.connected is False
+
+
 def test_the_guard_also_holds_on_dry_run(run):
     counts, writes = run(_page(HEADERS[:3]), dry_run=True)
     assert counts["guarda_rankings"] == 1
@@ -170,6 +229,26 @@ def test_summary_carries_the_guard_counter():
     summary = json.loads(rankings._build_summary(counts))
     assert summary["guarda_rankings"] == 1
     assert summary["divisions_parsed"] == 3
+
+
+def test_summary_and_exit_message_carry_the_parsed_rows(monkeypatch, capsys):
+    """If the guard trips on rows, the cron log must say so, not only divisions."""
+    monkeypatch.setattr(rankings, "configure_logging", lambda: None)
+    monkeypatch.setattr(
+        rankings,
+        "scrape_rankings",
+        lambda **_kw: Counter(
+            {"guarda_rankings": 1, "divisions_parsed": 13, "rows_parsed": 24,
+             "full_weight_divisions": 0}
+        ),
+    )
+    monkeypatch.setattr("sys.argv", ["rankings"])
+    with pytest.raises(SystemExit) as exc:
+        rankings.main()
+    assert "24 filas" in str(exc.value.code)
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["rows_parsed"] == 24
+    assert summary["full_weight_divisions"] == 0
 
 
 def test_main_exits_with_error_when_the_guard_trips(monkeypatch, capsys):
