@@ -479,3 +479,19 @@ def test_main_says_nothing_about_the_offset_when_the_batch_filled_all(monkeypatc
         result={"combates_en_tanda": 2, "siguen_sin_rotulo": 0, "siguiente_offset": 0},
     )
     assert "--offset" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("readonly", [True, False])
+def test_open_connection_sets_the_session_read_only_on_the_dry_run(monkeypatch, readonly):
+    """The second barrier of the dry-run: Postgres itself rejects any write.
+    main() is tested with _open_connection faked, so this checks the real one
+    (with psycopg2.connect faked: no database)."""
+    calls: list = []
+
+    class _Conn:
+        def set_session(self, **kw):
+            calls.append(kw)
+
+    monkeypatch.setattr(bbl.psycopg2, "connect", lambda dsn: _Conn())
+    bbl._open_connection("postgres://fake/db", readonly=readonly)
+    assert calls == [{"readonly": readonly}]
