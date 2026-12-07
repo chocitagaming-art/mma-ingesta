@@ -263,6 +263,12 @@ def test_fill_event_tournament_final_does_not_raise_the_flag(fakedb, label):
         ("UFC BMF Title Bout", False),
         ("Light Heavyweight Bout", False),
         (None, False),
+        # Same rule as the web's cinturonPorRotuloSql: "UFC ... Title Bout" only.
+        ("ufc heavyweight title bout", True),
+        ("Strikeforce Light Heavyweight Title Bout", False),
+        ("Pride Title Bout", False),
+        ("UFC Heavyweight Title Bout Rematch", False),
+        ("UFC Flyweight Tournaments Title Bout", False),
     ],
 )
 def test_is_ufc_belt_label(label, expected):

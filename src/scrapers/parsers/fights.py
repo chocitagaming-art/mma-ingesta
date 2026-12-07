@@ -569,8 +569,20 @@ def is_ufc_belt_label(label: str | None) -> bool:
     Only a UFC belt (interim included): is_title_label minus the tournament
     finals (TUF, Road to UFC, the pre-2001 one-night tournaments), which the
     owner ruled are not belts [d-titulo, b-pre2001]. The BMF is already out.
+
+    Same rule as the web's cinturonPorRotuloSql (cinturon-ufc.ts):
+    ``ILIKE 'UFC %Title Bout'`` and neither "tournament" nor "bmf" anywhere,
+    so another promotion's belt ("Strikeforce ... Title Bout") never counts.
     """
-    return bool(is_title_label(label)) and "tournament" not in label.lower().split()
+    if label is None:
+        return False
+    lowered = label.lower()
+    return (
+        lowered.startswith("ufc ")
+        and lowered.endswith("title bout")
+        and "tournament" not in lowered
+        and "bmf" not in lowered
+    )
 
 
 def scheduled_rounds_from_detail(soup: BeautifulSoup, fallback: int | None) -> int | None:
