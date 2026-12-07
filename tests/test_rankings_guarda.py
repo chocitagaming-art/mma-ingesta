@@ -218,11 +218,28 @@ def test_two_womens_tables_cropped_to_two_write_nothing(run):
     assert writes.connected is False
 
 
+def test_two_womens_tables_cropped_to_five_write_nothing(run):
+    """[codex-c7, Codex 2nd round] Two women's tables at 5: 186 rows and the 8
+    men's divisions full. Below MIN_RANKED_FLOOR, both count as broken."""
+    thin = {"Women's Strawweight": 5, "Women's Flyweight": 5}
+    counts, writes = run(_page(HEADERS, ranked_by_header=thin))
+    assert counts["rows_parsed"] == 186 >= rankings.MIN_TOTAL_ROWS
+    assert counts["thin_weight_divisions"] == 2
+    assert counts["guarda_rankings"] == 1
+    assert writes.connected is False
+
+
 def test_missing_division_plus_a_cropped_womens_table_write_nothing(run):
-    """One division missing is the owner's allowance; a second broken one
-    (a women's table cut to 2) is one too many."""
-    headers = [h for h in HEADERS if h != "Heavyweight"]
-    counts, writes = run(_page(headers, ranked_by_header={"Women's Bantamweight": 2}))
+    """One division missing is the owner's allowance; a second broken one is
+    one too many. Isolated: without the women's P4P table and with Women's
+    Bantamweight at 7 there are still 183 rows and 8 full men's divisions, so
+    only missing + thin > allowed stops it."""
+    headers = [h for h in HEADERS if h != "Women's Pound-for-Pound"]
+    counts, writes = run(_page(headers, ranked_by_header={"Women's Bantamweight": 7}))
+    assert counts["divisions_parsed"] == 12
+    assert counts["rows_parsed"] == 183 >= rankings.MIN_TOTAL_ROWS
+    assert counts["full_mens_divisions"] == 8
+    assert counts["thin_weight_divisions"] == 1
     assert counts["guarda_rankings"] == 1
     assert writes.connected is False
 

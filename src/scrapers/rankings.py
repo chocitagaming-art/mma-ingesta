@@ -133,9 +133,10 @@ MIN_DIVISIONS = 12
 #   - a floor for EVERY weight division (men's and women's): fewer than
 #     MIN_RANKED_FLOOR ranked counts as a broken table. Broken tables plus
 #     missing divisions may add up to the owner's one-division allowance and
-#     no more (two women's tables cut to 2 still reach 180 rows).
+#     no more (two women's tables cut to 5 still reach 186 rows). 8, not 10:
+#     a real women's table with 9 (Codex I1) is published.
 MIN_TOTAL_ROWS = 180
-MIN_RANKED_FLOOR = 5
+MIN_RANKED_FLOOR = 8
 MIN_RANKED_PER_DIVISION = 10
 MENS_WEIGHT_SLUGS = {
     "flyweight", "bantamweight", "featherweight", "lightweight",
