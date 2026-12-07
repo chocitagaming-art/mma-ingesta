@@ -179,6 +179,16 @@ def _end_transaction(connection, dry_run: bool) -> None:
         connection.commit()
 
 
+def _label_and_close(connection, fight_id: int, who: str, soup, counts: Counter, dry_run: bool) -> None:
+    """Label one bout and close its transaction; only then does it count. If
+    the title UPDATE or the COMMIT fails, the bout is rolled back by the caller
+    and the report must not say its label was stored."""
+    pending: Counter = Counter()
+    _label_one(connection, fight_id, who, soup, pending, dry_run)
+    _end_transaction(connection, dry_run)
+    counts.update(pending)
+
+
 def _safe_rollback(connection) -> None:
     try:
         connection.rollback()
@@ -214,8 +224,7 @@ def run(
             continue
         who = f"{cand.red_name} vs {cand.blue_name}"
         try:
-            _label_one(connection, cand.fight_id, who, http.fetch(url).soup, counts, dry_run)
-            _end_transaction(connection, dry_run)
+            _label_and_close(connection, cand.fight_id, who, http.fetch(url).soup, counts, dry_run)
         except UfcStatsChallengeError:
             _safe_rollback(connection)
             raise
@@ -245,8 +254,9 @@ def run(
                     LOGGER.info("  no ufcstats fight for %s vs %s", bout.red_name, bout.blue_name)
                     continue
                 who = f"{bout.red_name} vs {bout.blue_name}"
-                _label_one(connection, bout.id, who, http.fetch(fight.detail_url).soup, counts, dry_run)
-                _end_transaction(connection, dry_run)
+                _label_and_close(
+                    connection, bout.id, who, http.fetch(fight.detail_url).soup, counts, dry_run
+                )
         except UfcStatsChallengeError:
             _safe_rollback(connection)
             raise

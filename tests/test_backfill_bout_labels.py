@@ -183,6 +183,31 @@ def test_real_run_stores_the_labels_and_only_raises_the_belt(fakedb):
     assert conn.commits == 2
 
 
+@pytest.mark.parametrize("fails_on", ["SET is_title_fight", "COMMIT"])
+def test_a_bout_rolled_back_is_not_counted_as_stored(fakedb, fails_on):
+    """The label UPDATE goes through, then the title UPDATE (or the commit)
+    fails and the bout is rolled back: the report must not count it."""
+    respond = _responder(TWO_UFCSTATS[:1])
+
+    def failing(sql, params=None):
+        if fails_on in _flat(sql):
+            raise RuntimeError("boom")
+        return respond(sql, params)
+
+    conn = fakedb.Connection(failing)
+    if fails_on == "COMMIT":
+        def boom():
+            raise RuntimeError("commit lost")
+
+        conn.commit = boom
+    counts = bbl.run(conn, _FakeClient(TWO_PAGES), SETTINGS, dry_run=False, limit=None)
+    assert _writes(conn, "SET bout_label"), "the label UPDATE did run"
+    assert counts["errores"] == 1
+    assert counts["rotulos_guardados"] == 0
+    assert counts["titulos_subidos"] == 0
+    assert counts["siguen_sin_rotulo"] == 1
+
+
 @pytest.mark.parametrize(
     "label", ["UFC BMF Title Bout", "Ultimate Fighter 33 Welterweight Tournament Title Bout"]
 )
