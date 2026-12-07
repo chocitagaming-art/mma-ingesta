@@ -30,7 +30,7 @@ on, so --offset skips them: the report counts them (siguen_sin_rotulo) and
 prints the --offset of the next batch. A last run with no --limit/--offset
 retries them all.
 
-    python -m scripts.backfill_bout_labels --dry-run --limit 20   # rehearsal
+    python -m scripts.backfill_bout_labels --dry-run              # rehearsal (20)
     python -m scripts.backfill_bout_labels --limit 300            # one batch
     python -m scripts.backfill_bout_labels --limit 300 --offset 4 # the next one
     python -m scripts.backfill_bout_labels                        # the rest
@@ -68,6 +68,10 @@ from src.scrapers.repositories.fights import (
 LOGGER = logging.getLogger("backfill_bout_labels")
 
 UFCSTATS_BASE_URL = "http://ufcstats.com"
+
+# A bare --dry-run would select the whole scope (~900 bouts) and read every
+# page just to rehearse: it gets this batch unless --limit says otherwise.
+DRY_RUN_DEFAULT_LIMIT = 20
 
 # The owner's scope [e-backfill]: only where the label tells something.
 _WHERE = """
@@ -291,13 +295,19 @@ def main() -> None:
     )
     parser.add_argument(
         "--limit", type=int, default=None,
-        help="At most this many bouts this run (newest first). Re-runs resume.",
+        help=(
+            "At most this many bouts this run (newest first). Re-runs resume. "
+            f"A --dry-run without it reads {DRY_RUN_DEFAULT_LIMIT}."
+        ),
     )
     parser.add_argument(
         "--offset", type=int, default=0,
         help="Skip this many bouts first: the ones earlier batches left without label.",
     )
     args = parser.parse_args()
+    if args.dry_run and args.limit is None:
+        args.limit = DRY_RUN_DEFAULT_LIMIT
+        print(f"Ensayo sin --limit: solo los {DRY_RUN_DEFAULT_LIMIT} primeros (pon --limit para mas).")
     settings = get_settings()
     connection = _open_connection(settings.database_url, readonly=args.dry_run)
     try:

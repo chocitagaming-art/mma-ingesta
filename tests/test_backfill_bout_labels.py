@@ -288,6 +288,15 @@ def test_main_dry_run_opens_a_read_only_session(monkeypatch, capsys):
     assert "no se ha escrito nada" in capsys.readouterr().out
 
 
+def test_main_dry_run_without_limit_is_capped(monkeypatch, capsys):
+    """A bare --dry-run would select the ~900 bouts and read every page: it
+    gets a safe default batch instead; a bigger one needs an explicit --limit."""
+    seen = _spy_main(monkeypatch, ["--dry-run"])
+    assert seen["limit"] == bbl.DRY_RUN_DEFAULT_LIMIT == 20
+    assert "--limit" in capsys.readouterr().out
+    assert _spy_main(monkeypatch, ["--dry-run", "--limit", "300"])["limit"] == 300
+
+
 def test_main_real_run_opens_a_writable_session(monkeypatch):
     seen = _spy_main(monkeypatch, [])
     assert seen["readonly"] is False and seen["dry_run"] is False and seen["limit"] is None
