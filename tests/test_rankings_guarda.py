@@ -205,6 +205,37 @@ def test_missing_division_plus_a_short_womens_table_still_pass(run):
     assert writes.inserted == counts["written"] > 0
 
 
+def test_two_womens_tables_cropped_to_two_write_nothing(run):
+    """[codex-c7, I1 review] All 13 headers, but two women's tables cut to 2:
+    180 rows reach MIN_TOTAL_ROWS and the 8 men's divisions are full, so only
+    the per-division floor stops it."""
+    thin = {"Women's Strawweight": 2, "Women's Flyweight": 2}
+    counts, writes = run(_page(HEADERS, ranked_by_header=thin))
+    assert counts["rows_parsed"] == 180 >= rankings.MIN_TOTAL_ROWS
+    assert counts["full_mens_divisions"] == 8
+    assert counts["thin_weight_divisions"] == 2
+    assert counts["guarda_rankings"] == 1
+    assert writes.connected is False
+
+
+def test_missing_division_plus_a_cropped_womens_table_write_nothing(run):
+    """One division missing is the owner's allowance; a second broken one
+    (a women's table cut to 2) is one too many."""
+    headers = [h for h in HEADERS if h != "Heavyweight"]
+    counts, writes = run(_page(headers, ranked_by_header={"Women's Bantamweight": 2}))
+    assert counts["guarda_rankings"] == 1
+    assert writes.connected is False
+
+
+def test_one_empty_womens_table_is_the_one_allowed_gap(run):
+    """A single women's table with nobody ranked counts as the one division the
+    owner allows to be missing: published."""
+    counts, writes = run(_page(HEADERS, ranked_by_header={"Women's Strawweight": 0}))
+    assert counts["thin_weight_divisions"] == 1
+    assert counts["guarda_rankings"] == 0
+    assert writes.inserted == counts["written"] > 0
+
+
 def test_every_table_at_ten_writes_nothing_by_the_row_total_alone(run):
     """[codex-c7, I3] 13 headers, 10 per weight division and 15 per P4P:
     11*10 + 2*15 + 11 champions = 151 rows. Every per-division check passes

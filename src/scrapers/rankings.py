@@ -129,9 +129,13 @@ MIN_DIVISIONS = 12
 #     missing division. Only the men's: they are deep and always list 15, so
 #     a short one means a cropped table. The women's rosters are thin and a
 #     real page may list fewer (I1: no Heavyweight + Women's Bantamweight
-#     with 9 = 184 rows, a real-looking page, used to be blocked); a cropped
-#     women's table is still caught by MIN_TOTAL_ROWS.
+#     with 9 = 184 rows, a real-looking page, used to be blocked);
+#   - a floor for EVERY weight division (men's and women's): fewer than
+#     MIN_RANKED_FLOOR ranked counts as a broken table. Broken tables plus
+#     missing divisions may add up to the owner's one-division allowance and
+#     no more (two women's tables cut to 2 still reach 180 rows).
 MIN_TOTAL_ROWS = 180
+MIN_RANKED_FLOOR = 5
 MIN_RANKED_PER_DIVISION = 10
 MENS_WEIGHT_SLUGS = {
     "flyweight", "bantamweight", "featherweight", "lightweight",
@@ -450,12 +454,19 @@ def scrape_rankings(snapshot_date: date | None = None, dry_run: bool = False) ->
         1 for d in divisions
         if d.slug in MENS_WEIGHT_SLUGS and len(d.entries) >= MIN_RANKED_PER_DIVISION
     )
+    counts["thin_weight_divisions"] = sum(
+        1 for d in divisions
+        if d.slug not in P4P_SLUGS and len(d.entries) < MIN_RANKED_FLOOR
+    )
+    missing_divisions = len(set(DIVISION_SLUGS.values())) - len(divisions)
+    allowed_gaps = len(set(DIVISION_SLUGS.values())) - MIN_DIVISIONS
 
     if (
         len(divisions) < MIN_DIVISIONS
         or counts["unmapped_divisions"] > 0
         or counts["rows_parsed"] < MIN_TOTAL_ROWS
         or counts["full_mens_divisions"] < MIN_FULL_MENS_DIVISIONS
+        or missing_divisions + counts["thin_weight_divisions"] > allowed_gaps
     ):
         counts["guarda_rankings"] = 1
         counts["written"] = 0
@@ -499,7 +510,7 @@ def scrape_rankings(snapshot_date: date | None = None, dry_run: bool = False) ->
 def _build_summary(counts: Counter) -> str:
     keys = [
         "snapshot_date", "source_url", "guarda_rankings", "divisions_parsed",
-        "rows_parsed", "full_mens_divisions",
+        "rows_parsed", "full_mens_divisions", "thin_weight_divisions",
         "divisions", "champions", "ranked",
         "total_rows", "matched", "matched_folded", "unmatched", "fighters_in_db",
         "unmapped_divisions", "duplicate_groupings", "rank_mismatches",
