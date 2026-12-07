@@ -192,6 +192,20 @@ def _label_and_close(connection, fight_id: int, who: str, soup, counts: Counter,
     counts.update(pending)
 
 
+def _fetch_and_label(connection, http, fight_id: int, who: str, url: str, counts: Counter, dry_run: bool) -> None:
+    """One bout, on its own: a bad page or a failed write is rolled back and
+    counted, and the batch goes on. Only a UFCStats challenge stops the run."""
+    try:
+        _label_and_close(connection, fight_id, who, http.fetch(url).soup, counts, dry_run)
+    except UfcStatsChallengeError:
+        _safe_rollback(connection)
+        raise
+    except Exception as exc:  # noqa: BLE001 - one bad page never stops the batch
+        _safe_rollback(connection)
+        counts["errores"] += 1
+        LOGGER.exception("Fight %s failed: %s", fight_id, exc)
+
+
 def _safe_rollback(connection) -> None:
     try:
         connection.rollback()
@@ -226,15 +240,7 @@ def run(
             by_event.setdefault((cand.event_id, cand.event_name, cand.event_date), []).append(cand)
             continue
         who = f"{cand.red_name} vs {cand.blue_name}"
-        try:
-            _label_and_close(connection, cand.fight_id, who, http.fetch(url).soup, counts, dry_run)
-        except UfcStatsChallengeError:
-            _safe_rollback(connection)
-            raise
-        except Exception as exc:  # noqa: BLE001 - one bad page never stops the batch
-            _safe_rollback(connection)
-            counts["errores"] += 1
-            LOGGER.exception("Fight %s failed: %s", cand.fight_id, exc)
+        _fetch_and_label(connection, http, cand.fight_id, who, url, counts, dry_run)
 
     if not by_event:
         return _tally_batch(counts, offset)
@@ -250,16 +256,14 @@ def run(
         try:
             fights = parse_event_fights(http.fetch(detail_url).soup, settings)
             wanted = {c.fight_id for c in cands}
+            matched = []
             for bout in (b for b in _get_bouts(connection, event_id) if b.id in wanted):
                 fight = _match_fight(bout, fights)
                 if fight is None:
                     counts["sin_emparejar"] += 1
                     LOGGER.info("  no ufcstats fight for %s vs %s", bout.red_name, bout.blue_name)
                     continue
-                who = f"{bout.red_name} vs {bout.blue_name}"
-                _label_and_close(
-                    connection, bout.id, who, http.fetch(fight.detail_url).soup, counts, dry_run
-                )
+                matched.append((bout, fight))
         except UfcStatsChallengeError:
             _safe_rollback(connection)
             raise
@@ -267,6 +271,11 @@ def run(
             _safe_rollback(connection)
             counts["errores"] += 1
             LOGGER.exception("Event %r failed: %s", name, exc)
+            continue
+        # One bout failing never drops the rest of its event.
+        for bout, fight in matched:
+            who = f"{bout.red_name} vs {bout.blue_name}"
+            _fetch_and_label(connection, http, bout.id, who, fight.detail_url, counts, dry_run)
     return _tally_batch(counts, offset)
 
 

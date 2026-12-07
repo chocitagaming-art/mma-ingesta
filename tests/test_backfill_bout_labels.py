@@ -272,6 +272,52 @@ def test_a_ufc_com_bout_goes_through_its_event_page(fakedb, monkeypatch):
     ]
 
 
+UFC_COM_FIGHT_URL_2 = "http://ufcstats.com/fight-details/ddd444"
+
+
+def test_one_failing_ufc_com_bout_does_not_drop_the_rest_of_its_event(fakedb, monkeypatch):
+    """Two ufc.com bouts of the same event: the first one's page fails, the
+    second one is still labelled."""
+    index = [
+        SimpleNamespace(
+            event=SimpleNamespace(event_date=D, name="UFC 313: Oliveira vs. Lopes"),
+            detail_url=EVENT_URL,
+        )
+    ]
+    monkeypatch.setattr(bbl, "cargar_indice_completo", lambda *_a: index)
+    second_row = (
+        _event_html()
+        .split("<tbody>")[1]
+        .split("</tbody>")[0]
+        .replace(UFC_COM_FIGHT_URL, UFC_COM_FIGHT_URL_2)
+        .replace("Charles Oliveira", "Alex Pereira")
+        .replace("Diego Lopes", "Magomed Ankalaev")
+        .replace("fighter-details/r1", "fighter-details/r2")
+        .replace("fighter-details/b1", "fighter-details/b2")
+    )
+    event_html = _event_html().replace("</tbody>", second_row + "</tbody>")
+    rest = ("KO/TKO", True, True, "Herb Dean", False, None, None, None, None, None, None)
+    bouts = [
+        (103, 201, 202, "Charles Oliveira", "Diego Lopes", *rest),
+        (104, 203, 204, "Alex Pereira", "Magomed Ankalaev", *rest),
+    ]
+    name = "UFC 313: Oliveira vs. Lopes"
+    conn, client, counts = _run(
+        fakedb,
+        [_cand(103, "ufc.com", "a", name=name), _cand(104, "ufc.com", "b", name=name)],
+        # The first bout's page is missing: the fake client raises KeyError.
+        {EVENT_URL: event_html, UFC_COM_FIGHT_URL_2: _details("UFC Light Heavyweight Title Bout")},
+        dry_run=False,
+        bout_rows=bouts,
+    )
+    assert client.fetched == [EVENT_URL, UFC_COM_FIGHT_URL, UFC_COM_FIGHT_URL_2]
+    assert counts["errores"] == 1
+    assert _writes(conn, "SET bout_label") == [
+        ("UFC Light Heavyweight Title Bout", 104, "UFC Light Heavyweight Title Bout")
+    ]
+    assert counts["rotulos_guardados"] == 1
+
+
 def test_no_index_walk_when_every_bout_has_its_own_link(fakedb, monkeypatch):
     monkeypatch.setattr(
         bbl, "cargar_indice_completo", lambda *_a: pytest.fail("index walked for nothing")
