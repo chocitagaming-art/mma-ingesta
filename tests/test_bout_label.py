@@ -548,3 +548,66 @@ def test_backfill_asks_for_labels_only_in_cron_mode_with_the_column(
     br, seen = _spy_backfill(monkeypatch, column_exists)
     br.backfill(dry_run=True, historico=historico)
     assert seen["with_label"] is expected
+
+
+def _spy_backfill_loop(monkeypatch, column_exists: bool):
+    """Runs backfill() through ONE matched event and spies what reaches the
+    two calls that carry the label: _get_bouts and _fill_event [codex-c6]."""
+    import contextlib
+
+    import src.scrapers.backfill_results as br
+
+    seen: dict = {"get_bouts": [], "fill_event": []}
+
+    @contextlib.contextmanager
+    def fake_connect(_url):
+        yield object()
+
+    class FakeClient:
+        def __init__(self, _settings):
+            pass
+
+        def fetch(self, _url):
+            return SimpleNamespace(soup=None)
+
+    def fake_get_bouts(_conn, event_id, *args):
+        seen["get_bouts"].append((event_id, *args))
+        return []
+
+    def fake_fill_event(*_args, **kw):
+        seen["fill_event"].append(kw)
+
+    monkeypatch.setattr(br, "get_settings", lambda: SETTINGS)
+    monkeypatch.setattr(br, "connect", fake_connect)
+    monkeypatch.setattr(br, "fights_have_bout_label", lambda _c: column_exists)
+    monkeypatch.setattr(
+        br, "_get_events_needing_results",
+        lambda _c, _l, **_kw: [(5, "UFC 335", "2026-12-12")],
+    )
+    monkeypatch.setattr(br, "UfcStatsClient", FakeClient)
+    monkeypatch.setattr(br, "parse_events_index", lambda _soup, _s: [])
+    monkeypatch.setattr(br, "cargar_indice_completo", lambda *_a, **_kw: [])
+    monkeypatch.setattr(br, "_match_event", lambda *_a: EVENT_URL)
+    monkeypatch.setattr(br, "emparejar_en_indice", lambda *_a: EVENT_URL)
+    monkeypatch.setattr(br, "reconectar_si_hace_falta", lambda c, _abrir: c)
+    monkeypatch.setattr(br, "_get_bouts", fake_get_bouts)
+    monkeypatch.setattr(br, "_fill_event", fake_fill_event)
+    return br, seen
+
+
+@pytest.mark.parametrize(
+    ("historico", "column_exists", "expected"),
+    [(False, True, True), (False, False, False), (True, True, False)],
+)
+def test_backfill_passes_the_label_to_get_bouts_and_fill_event(
+    monkeypatch, historico, column_exists, expected
+):
+    """Cron mode with the column: _get_bouts reads the label AND _fill_event
+    gets label_reason=True. Otherwise neither. Without this wiring the cron
+    would pick the event for its missing label and then skip every complete
+    bout, so the label is never stored and the event comes back every day."""
+    br, seen = _spy_backfill_loop(monkeypatch, column_exists)
+    br.backfill(dry_run=True, historico=historico)
+    assert seen["get_bouts"] == ([(5, True)] if expected else [(5,)])
+    assert len(seen["fill_event"]) == 1
+    assert seen["fill_event"][0]["label_reason"] is expected
