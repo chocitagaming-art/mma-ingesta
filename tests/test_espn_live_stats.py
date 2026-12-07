@@ -585,12 +585,50 @@ def test_sample_dedup_compares_status_name_so_the_bell_is_kept(fakedb):
     # clock and stats as the last STATUS_IN_PROGRESS sample. If the dedup
     # ignores status_name, the bell sample is dropped and mma-app's 20-min
     # judges cap never starts counting.
+    # The captured SQL is EXECUTED (in SQLite, same pattern as
+    # test_scheduled_rounds): matching its text alone would stay green with
+    # the condition commented out or written backwards (codex review).
+    import sqlite3
+
     conn = fakedb.Connection(lambda sql, params=None: [("inserted",)])
     insert_live_fight_stat_sample(conn, 11)
-    sql, _ = conn.cursors[0].executed[0]
-    flat = " ".join(sql.split())
-    assert "SELECT state, status_name, period, display_clock, stats" in flat
-    assert "last.status_name IS NOT DISTINCT FROM lfs.status_name" in flat
+    sql, params = conn.cursors[0].executed[0]
+    # Only the Postgres-only bits change; everything else runs as written.
+    lite_sql = sql.replace("'{}'::jsonb", "'{}'").replace("%s", "?")
+    assert "::" not in lite_sql and "%s" not in lite_sql
+
+    db = sqlite3.connect(":memory:")
+    ticks = iter(range(1, 1000))
+    db.create_function("clock_timestamp", 0, lambda: next(ticks))
+    columns = "fight_id, state, status_name, status_detail, period, display_clock, stats"
+    db.execute(f"CREATE TABLE live_fight_stats ({columns})")
+    db.execute(
+        "CREATE TABLE live_fight_stat_samples "
+        f"(id INTEGER PRIMARY KEY AUTOINCREMENT, {columns}, sampled_at)"
+    )
+
+    stats = '{"red": {"ssl": 16}, "blue": {"ssl": 10}}'
+    polls = [
+        ("in", "STATUS_IN_PROGRESS", "R3 0:01", 3, "0:01"),
+        ("in", "STATUS_IN_PROGRESS", "R3 0:01", 3, "0:01"),  # same poll again
+        ("in", "STATUS_END_OF_ROUND", "End R3", 3, "0:01"),  # the bell
+        ("in", "STATUS_END_OF_ROUND", "End R3", 3, "0:01"),  # break
+        ("in", "STATUS_END_OF_ROUND", "End R3", 3, "0:01"),  # break
+        ("post", "STATUS_FINAL", "Final", 3, "0:01"),
+        ("post", "STATUS_FINAL", "Final", 3, "0:01"),
+    ]
+    written = []
+    for state, status_name, detail, period, clock in polls:
+        db.execute("DELETE FROM live_fight_stats")
+        db.execute(
+            "INSERT INTO live_fight_stats VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (11, state, status_name, detail, period, clock, stats),
+        )
+        written.append(db.execute(lite_sql, params).rowcount)
+
+    assert written == [1, 0, 1, 0, 0, 1, 0]
+    kept = [r[0] for r in db.execute("SELECT status_name FROM live_fight_stat_samples ORDER BY id")]
+    assert kept == ["STATUS_IN_PROGRESS", "STATUS_END_OF_ROUND", "STATUS_FINAL"]
 
 
 def test_delete_live_fight_stat_samples_by_fight_id(fakedb):
