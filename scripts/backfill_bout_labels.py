@@ -24,10 +24,15 @@ and this is the one explicit, bounded way to do it, by hand:
     flags it would raise, asked with a SELECT [codex-c8].
 
 A page with no label, or a ufc.com bout that cannot be matched, stays NULL and
-is selected again next run (counted as sin_rotulo / sin_emparejar).
+is selected again next run (counted as sin_rotulo / sin_emparejar). Newest
+first, those stuck bouts would head every --limit batch and it would never move
+on, so --offset skips them: the report counts them (siguen_sin_rotulo) and
+prints the --offset of the next batch. A last run with no --limit/--offset
+retries them all.
 
     python -m scripts.backfill_bout_labels --dry-run --limit 20   # rehearsal
     python -m scripts.backfill_bout_labels --limit 300            # one batch
+    python -m scripts.backfill_bout_labels --limit 300 --offset 4 # the next one
     python -m scripts.backfill_bout_labels                        # the rest
 """
 
@@ -74,7 +79,7 @@ _WHERE = """
 """
 
 
-def candidates_sql(limit: int | None) -> tuple[str, list]:
+def candidates_sql(limit: int | None, offset: int = 0) -> tuple[str, list]:
     sql = f"""
         SELECT fi.id, fi.event_id, e.name, e.event_date, fi.source, fi.source_id,
                COALESCE(red.name, fi.fighter_red_name) AS red_name_c,
@@ -86,9 +91,14 @@ def candidates_sql(limit: int | None) -> tuple[str, list]:
         WHERE {_WHERE}
         ORDER BY e.event_date DESC, fi.id
     """
-    if limit is None:
-        return sql, []
-    return sql + " LIMIT %s", [limit]
+    params: list = []
+    if limit is not None:
+        sql += " LIMIT %s"
+        params.append(limit)
+    if offset:
+        sql += " OFFSET %s"
+        params.append(offset)
+    return sql, params
 
 
 def count_sql() -> tuple[str, list]:
@@ -172,14 +182,18 @@ def _safe_rollback(connection) -> None:
         LOGGER.warning("Rollback failed (%s)", exc)
 
 
-def run(connection, client, settings, dry_run: bool, limit: int | None) -> Counter:
+def run(
+    connection, client, settings, dry_run: bool, limit: int | None, offset: int = 0
+) -> Counter:
     counts: Counter = Counter()
     if not fights_have_bout_label(connection):
         counts["sin_columna"] = 1
         LOGGER.error("fights.bout_label does not exist: apply migration 036 first")
         return counts
     counts["candidatos_total"] = int(_select(connection, *count_sql())[0][0])
-    candidates = [Candidate(*row) for row in _select(connection, *candidates_sql(limit))]
+    candidates = [
+        Candidate(*row) for row in _select(connection, *candidates_sql(limit, offset))
+    ]
     counts["combates_en_tanda"] = len(candidates)
     connection.rollback()  # only reads so far: no transaction across the requests
     LOGGER.info(
@@ -207,7 +221,7 @@ def run(connection, client, settings, dry_run: bool, limit: int | None) -> Count
             LOGGER.exception("Fight %s failed: %s", cand.fight_id, exc)
 
     if not by_event:
-        return counts
+        return _tally_batch(counts, offset)
     # ufc.com-keyed bouts carry no ufcstats link: their event page is needed,
     # found on the completed index read ONCE down to the oldest one.
     index = cargar_indice_completo(http, settings, min(key[2] for key in by_event))
@@ -236,6 +250,17 @@ def run(connection, client, settings, dry_run: bool, limit: int | None) -> Count
             _safe_rollback(connection)
             counts["errores"] += 1
             LOGGER.exception("Event %r failed: %s", name, exc)
+    return _tally_batch(counts, offset)
+
+
+def _tally_batch(counts: Counter, offset: int) -> Counter:
+    """What this batch left NULL is still at the top of the selection, right
+    after the `offset` skipped before it: the next batch skips them too. Every
+    bout not stored counts (a dry-run stores none), so it never re-asks a page
+    that failed; at worst it skips one more, which a last run with no
+    --limit/--offset retries."""
+    counts["siguen_sin_rotulo"] = counts["combates_en_tanda"] - counts["rotulos_guardados"]
+    counts["siguiente_offset"] = offset + counts["siguen_sin_rotulo"]
     return counts
 
 
@@ -251,6 +276,7 @@ KEYS = [
     "rotulos_a_guardar", "titulos_a_subir",
     "rotulos_guardados", "titulos_subidos",
     "sin_rotulo", "sin_emparejar", "errores", "sin_columna",
+    "siguen_sin_rotulo", "siguiente_offset",
 ]
 
 
@@ -267,13 +293,17 @@ def main() -> None:
         "--limit", type=int, default=None,
         help="At most this many bouts this run (newest first). Re-runs resume.",
     )
+    parser.add_argument(
+        "--offset", type=int, default=0,
+        help="Skip this many bouts first: the ones earlier batches left without label.",
+    )
     args = parser.parse_args()
     settings = get_settings()
     connection = _open_connection(settings.database_url, readonly=args.dry_run)
     try:
         counts = run(
             connection, UfcStatsClient(settings), settings,
-            dry_run=args.dry_run, limit=args.limit,
+            dry_run=args.dry_run, limit=args.limit, offset=args.offset,
         )
     except UfcStatsChallengeError as exc:
         LOGGER.error("UFCStats blocked the run: %s", exc)
@@ -284,6 +314,12 @@ def main() -> None:
     print(json.dumps({k: counts.get(k, 0) for k in KEYS}, indent=2))
     if args.dry_run:
         print("Ensayo: no se ha escrito nada. Sin --dry-run guarda los rotulos.")
+    elif args.limit is not None and counts.get("siguen_sin_rotulo"):
+        print(
+            f"{counts['siguen_sin_rotulo']} combates de esta tanda siguen sin rotulo y "
+            "volverian a salir los primeros. Siguiente tanda: "
+            f"--limit {args.limit} --offset {counts['siguiente_offset']}"
+        )
     if counts.get("sin_columna"):
         sys.exit(1)
 
