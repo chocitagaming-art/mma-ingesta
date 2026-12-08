@@ -11,16 +11,23 @@ name: Refresh fight previews
 # misma pila que el servicio de Render: joblib, xgboost, pandas), no la de los
 # scrapers.
 #
-# Un evento ya empezado o con algun resultado no se recalcula, asi que el
-# sabado en directo no escribe nada nuevo. Sale en ROJO (y notify-on-failure
-# abre su Issue) si fallan TODOS los combates; un fallo suelto solo se apunta
-# en el log.
+# Un evento ya empezado o con algun resultado no se recalcula (la cartelera
+# del sabado SI se recalcula esa manana si aun no ha empezado: manda la
+# congelada). Sale en ROJO (y notify-on-failure abre su Issue) si fallan TODOS
+# los combates o demasiados (mas de uno y mas del 20 %); un fallo suelto solo
+# se apunta en el log.
 #
-# Cron diario 06:00 UTC (07:00 en Espana; 08:00 en verano). Necesita la
-# migracion 037 aplicada: sin la tabla, el script aborta en rojo sin escribir.
+# Va DETRAS de "Refresh upcoming events" (cron 06:00 UTC), no a la misma hora:
+# ese es el que cancela combates, cambia parejas y horas. A la vez, las previas
+# se calcularian con la cartelera de ayer. Corre aunque aquel salga en rojo
+# (types: completed). Cadena: refresh-upcoming -> este -> notify-on-failure,
+# tres niveles de workflow_run, el maximo que GitHub encadena.
+# Necesita la migracion 037 aplicada: sin la tabla, el script aborta en rojo
+# sin cargar el modelo ni escribir.
 on:
-  schedule:
-    - cron: "0 6 * * *"
+  workflow_run:
+    workflows: ["Refresh upcoming events"]
+    types: [completed]
   workflow_dispatch: {}
 
 concurrency:
@@ -42,4 +49,7 @@ jobs:
       - name: Recalcular las previas del modelo
         run: python -m scripts.calcular_previas --aplicar
         env:
+          # Lee con DATABASE_URL y escribe con DATABASE_URL_OWNER (el script
+          # nunca escribe con la de lectura). En CI el secreto tiene permisos.
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_OWNER: ${{ secrets.DATABASE_URL }}

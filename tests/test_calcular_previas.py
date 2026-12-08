@@ -8,13 +8,17 @@ congelada: esa vive en `fight_forecasts`, manda sobre esta y este script NUNCA
 la toca. Las redes que se prueban:
 
   1. solo entran los combates PROXIMOS: ni cancelados, ni con resultado, ni de
-     un evento ya empezado (o con algun resultado), ni fuera de la ventana;
+     un evento ya empezado (o con algun resultado), ni fuera de la ventana; las
+     horas de seccion viejas de una velada aplazada no cuentan;
   2. un fallo de un combate se apunta y se sigue; si fallan TODOS, sale != 0;
-  3. el UPSERT va por fight_id y actualiza esquinas, p, detalle y hora;
-  4. se borran las filas de los que ya no son proximos, y solo esas;
-  5. en seco (sin --aplicar) no se abre ninguna conexion de escritura;
+     si fallan demasiados, escribe lo bueno y sale 1;
+  3. el UPSERT va por fight_id, solo si la pareja sigue igual y proxima;
+  4. se borran las filas de los que ya no son proximos, y solo esas (una velada
+     en directo sin resultados NO se borra);
+  5. en seco (sin --aplicar) no se abre ninguna conexion de escritura; con
+     --aplicar se escribe con DATABASE_URL_OWNER;
   6. la migracion da SELECT a la web, lleva ON DELETE CASCADE y no da nada al
-     servicio de prediccion; el workflow corre a las 06:00 UTC con el secreto.
+     servicio de prediccion; el workflow va detras de refresh-upcoming.
 
 NI RED NI POSTGRES. La conexion se falsea con el `fakedb` de conftest y el
 predictor es una funcion de mentira: una bateria que abre un socket a Neon con
@@ -24,7 +28,7 @@ un .env delante escribe en PRODUCCION (ya paso).
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -77,8 +81,15 @@ def fila(
         main,
         prelims,
         early,
-        previa,
+        _previa(previa),
     )
+
+
+def _previa(previa):
+    """The preview's computed_at as CANDIDATES_SQL returns it (NULL = none)."""
+    if previa is True:
+        return AHORA - timedelta(days=1)
+    return previa or None
 
 
 # Saturday 12-dic: prelims 22:00Z, main card 01:00Z on Sunday.
@@ -175,16 +186,90 @@ def test_fuera_de_ventana_fuera():
 
 
 def test_solo_fecha_sin_horas_cuenta_desde_las_00_utc():
-    filas = [fila(1, 9, fecha=date(2026, 12, 12))]
+    filas = [fila(1, 9, fecha=date(2026, 12, 12), previa=True)]
     assert plan(filas, ahora=utc(2026, 12, 11, 23, 59))[0] != []
-    # The Saturday cron (06:00Z) does not touch an event with no times.
-    assert plan(filas, ahora=utc(2026, 12, 12, 6))[0] == []
+    # The Saturday cron (06:00Z) does not recompute an event with no times...
+    proximos, borrar = plan(filas, ahora=utc(2026, 12, 12, 6))
+    assert proximos == []
+    # ...and does NOT delete its preview either: the card is hours away.
+    assert borrar == []
+
+
+def test_evento_aplazado_con_horas_de_seccion_viejas():
+    # Postponed from 12-dic to 19-dic: event_date and start_time are new, but
+    # the section times were kept by COALESCE(new, old) in the scraper.
+    viejas = dict(prelims=utc(2026, 12, 12, 22), early=utc(2026, 12, 12, 20))
+    filas = [
+        fila(
+            1,
+            9,
+            fecha=date(2026, 12, 19),
+            main=utc(2026, 12, 20, 3),
+            previa=True,
+            **viejas,
+        )
+    ]
+    proximos, borrar = plan(filas, ahora=utc(2026, 12, 14, 6))
+    assert [c.fight_id for c in proximos] == [1]
+    assert borrar == []
+
+
+def test_evento_aplazado_sin_hora_principal_y_horas_viejas():
+    filas = [
+        fila(1, 9, fecha=date(2026, 12, 19), prelims=utc(2026, 12, 12, 22), previa=True)
+    ]
+    proximos, borrar = plan(filas, ahora=utc(2026, 12, 14, 6))
+    assert [c.fight_id for c in proximos] == [1]
+    assert borrar == []
+
+
+def test_horas_de_seccion_coherentes_siguen_mandando_sin_hora_principal():
+    filas = [fila(1, 9, fecha=date(2026, 12, 12), prelims=utc(2026, 12, 12, 22))]
+    assert plan(filas, ahora=utc(2026, 12, 12, 21, 59))[0] != []
+    assert plan(filas, ahora=utc(2026, 12, 12, 22))[0] == []
+
+
+def test_frontera_exacta_del_inicio_cuenta_como_empezado():
+    filas = [fila(1, 9, fecha=date(2026, 12, 12), main=utc(2026, 12, 13, 1))]
+    assert plan(filas, ahora=utc(2026, 12, 13, 1))[0] == []
+    assert plan(filas, ahora=utc(2026, 12, 13, 0, 59))[0] != []
+
+
+def test_frontera_exacta_de_la_ventana_entra():
+    filas = [fila(1, 9, fecha=date(2026, 12, 29), main=utc(2026, 12, 29, 6))]
+    # Start == now + 21 days: inside.
+    assert [c.fight_id for c in plan(filas)[0]] == [1]
+    filas = [fila(1, 9, fecha=date(2026, 12, 29), main=utc(2026, 12, 29, 6, 1))]
+    assert plan(filas)[0] == []
 
 
 def test_sin_esquinas_no_se_calcula():
     filas = [fila(1, 9, **SABADO)]
     filas[0] = filas[0][:2] + (None,) + filas[0][3:]
     assert plan(filas)[0] == []
+
+
+def test_rojo_igual_a_azul_no_se_calcula():
+    # It would hit CHECK (red_fighter_id <> blue_fighter_id) and, as everything
+    # goes in one transaction, no preview at all would be written that morning.
+    proximos, borrar = plan([fila(1, 9, 7, 7, previa=True, **SABADO)])
+    assert proximos == []
+    assert borrar == [1]
+
+
+def test_sin_pareja_con_previa_se_borra():
+    filas = [fila(1, 9, previa=True, **SABADO)]
+    filas[0] = filas[0][:3] + (None,) + filas[0][4:]
+    proximos, borrar = plan(filas)
+    assert proximos == [] and borrar == [1]
+
+
+def test_cancelado_con_ganador_no_bloquea_el_evento():
+    filas = [
+        fila(1, 9, status="cancelled", winner=11, **SABADO),
+        fila(2, 9, **SABADO),
+    ]
+    assert [c.fight_id for c in plan(filas)[0]] == [2]
 
 
 def test_hora_sin_zona_se_lee_como_utc():
@@ -195,9 +280,23 @@ def test_hora_sin_zona_se_lee_como_utc():
 # --- 4. Que filas se BORRAN ----------------------------------------------------
 def test_se_borran_solo_los_que_ya_no_son_proximos():
     _, borrar = plan()
-    # Cancelled, event started, event with a result. NOT 30030 (out of the
-    # window but still upcoming) and nothing without a preview.
-    assert borrar == [30002, 30010, 30021]
+    # Cancelled, event with a result. NOT 30010 (its event is live: started,
+    # no result yet), NOT 30030 (out of the window but still upcoming) and
+    # nothing without a preview.
+    assert borrar == [30002, 30021]
+
+
+def test_evento_en_directo_no_se_borra():
+    # Prelims started an hour ago, nothing finished: not recomputed, kept.
+    proximos, borrar = plan()
+    assert 30010 not in {c.fight_id for c in proximos}
+    assert 30010 not in borrar
+
+
+def test_evento_empezado_sin_resultados_se_borra_pasadas_48_h():
+    filas = [FILAS[3]]  # 30010: prelims 8-dic 05:00Z
+    assert plan(filas, ahora=utc(2026, 12, 10, 4, 59))[1] == []
+    assert plan(filas, ahora=utc(2026, 12, 10, 5))[1] == [30010]
 
 
 def test_sin_previa_no_hay_nada_que_borrar():
@@ -308,9 +407,14 @@ class Base:
         self.tabla = tabla
         self.conexiones: list[tuple[str, bool]] = []
         self.conns = []
+        # Fights whose pair changed (or got cancelled) between reading and
+        # writing: the guarded UPSERT inserts nothing for them.
+        self.cambiados: set[int] = set()
 
     def responder(self, sql, params):
         plano = " ".join(sql.split()).lower()
+        if plano.startswith("insert into fight_previews"):
+            return [] if params[0] in self.cambiados else [(params[0],)]
         if "to_regclass" in plano:
             return [("fight_previews" if self.tabla else None,)]
         if "from fights" in plano:
@@ -337,6 +441,7 @@ def entorno(monkeypatch, tmp_path):
 
     monkeypatch.setattr(cp, "RAIZ", str(tmp_path))
     monkeypatch.setenv("DATABASE_URL", "postgres://la-del-entorno")
+    monkeypatch.setenv("DATABASE_URL_OWNER", "postgres://la-del-dueno")
     pred = predictor_falso()
     monkeypatch.setattr(cprev, "_local_predictor", lambda: (pred, "2026-11-30"))
     monkeypatch.predictor = pred
@@ -359,12 +464,13 @@ def test_en_seco_no_escribe_nada(entorno, fakedb, capsys):
     assert "30001" in salida
 
 
-def test_aplicar_escribe_y_borra_con_database_url(entorno, fakedb, capsys):
+def test_aplicar_lee_con_database_url_y_escribe_con_la_del_dueno(entorno, fakedb, capsys):
     base = Base(fakedb)
     assert correr(base, entorno, "--aplicar") == 0
-    assert ("postgres://la-del-entorno", False) in base.conexiones
-    # Reading still goes through a read-only session.
+    # Reading goes through a read-only session with the read-only URL...
     assert base.conexiones[0] == ("postgres://la-del-entorno", True)
+    # ...and writing with DATABASE_URL_OWNER, like congelar_pronosticos.
+    assert base.conexiones[1:] == [("postgres://la-del-dueno", False)]
     escritas = [s.lower() for s in base.escrituras()]
     upserts = [s for s in escritas if s.startswith("insert into fight_previews")]
     borrados = [s for s in escritas if s.startswith("delete from fight_previews")]
@@ -374,7 +480,58 @@ def test_aplicar_escribe_y_borra_con_database_url(entorno, fakedb, capsys):
     assert escritora.commits == 1
     salida = capsys.readouterr().out
     assert "3 calculados" in salida and "3 escritos" in salida
-    assert "3 borrados" in salida and "0 fallos" in salida
+    assert "2 borrados" in salida and "0 fallos" in salida
+
+
+def test_aplicar_sin_la_del_dueno_aborta_antes_de_abrir_nada(entorno, fakedb):
+    # The local .env has DATABASE_URL = read-only role: writing must NOT fall
+    # back to it (it would compute for minutes and die on "permission denied").
+    entorno.delenv("DATABASE_URL_OWNER")
+
+    def no_me_llames():
+        raise AssertionError("no se carga el modelo sin poder escribir")
+
+    entorno.setattr(cprev, "_local_predictor", no_me_llames)
+    base = Base(fakedb)
+    entorno.setattr(cprev, "_connect", base.connect)
+    with pytest.raises(SystemExit) as exc:
+        cprev.main(["--aplicar"], now=AHORA)
+    assert "DATABASE_URL_OWNER" in str(exc.value)
+    assert base.conexiones == []
+
+
+def test_en_seco_no_necesita_la_del_dueno(entorno, fakedb):
+    entorno.delenv("DATABASE_URL_OWNER")
+    base = Base(fakedb)
+    assert correr(base, entorno) == 0
+
+
+def test_el_docstring_no_manda_meter_la_del_dueno_en_database_url():
+    doc = cprev.__doc__
+    assert "DATABASE_URL_OWNER" in doc
+    assert "DATABASE_URL=<" not in doc
+
+
+def test_upsert_solo_si_la_pareja_sigue_igual_y_proxima():
+    previa = cprev.Preview(30001, 101, 102, 0.6, {})
+    sql, params = cprev.build_upsert(previa)
+    plano = " ".join(sql.split()).lower()
+    assert "where exists" in plano
+    assert "f.id = %s" in plano
+    assert "f.fighter_red_id = %s and f.fighter_blue_id = %s" in plano
+    assert "f.status is distinct from 'cancelled'" in plano
+    assert "f.winner_id is null and f.method is null" in plano
+    assert "returning fight_id" in plano
+    assert params[-3:] == (30001, 101, 102)
+
+
+def test_lo_que_cambia_entre_leer_y_escribir_no_cuenta_como_escrito(entorno, fakedb, capsys):
+    base = Base(fakedb)
+    base.cambiados = {30003}
+    assert correr(base, entorno, "--aplicar") == 0
+    salida = capsys.readouterr().out
+    assert "3 calculados" in salida and "2 escritos" in salida
+    assert "30003" in salida
 
 
 def test_la_congelada_nunca_se_toca(entorno, fakedb):
@@ -392,6 +549,57 @@ def test_fallo_parcial_sigue_y_sale_0(entorno, fakedb, capsys):
     upserts = [s for s in base.escrituras() if s.lower().startswith("insert")]
     assert len(upserts) == 2
     assert "1 fallos" in capsys.readouterr().out
+
+
+def test_fallos_por_encima_del_umbral_escriben_lo_bueno_y_salen_1(entorno, fakedb, capsys):
+    # 2 of 3 fail (> 20 % and more than one): something is systematically
+    # broken. What did compute is written, and the run goes RED.
+    entorno.setattr(
+        cprev, "_local_predictor", lambda: (predictor_falso({30003, 30040}), None)
+    )
+    base = Base(fakedb)
+    assert correr(base, entorno, "--aplicar") == 1
+    upserts = [s for s in base.escrituras() if s.lower().startswith("insert")]
+    assert len(upserts) == 1
+    salida = capsys.readouterr().out
+    assert "2 fallos" in salida and "ABORTA" not in salida
+    assert "demasiados fallos" in salida.lower()
+
+
+@pytest.mark.parametrize(
+    "fallos, total, rojo",
+    [(0, 11, False), (1, 3, False), (1, 11, False), (2, 11, False), (3, 11, True), (2, 3, True), (2, 9, True)],
+)
+def test_umbral_de_fallos(fallos, total, rojo):
+    assert cprev.too_many_failures(fallos, total) is rojo
+
+
+def test_previa_vieja_de_un_combate_que_falla_se_borra(entorno, fakedb, capsys):
+    filas = list(FILAS)
+    # 30003 has a preview from 3 days ago and keeps failing: it is deleted.
+    filas[2] = fila(30003, 1110, 105, 106, previa=AHORA - timedelta(days=3), **SABADO)
+    entorno.setattr(
+        cprev, "_local_predictor", lambda: (predictor_falso({30003}), None)
+    )
+    base = Base(fakedb, filas=filas)
+    assert correr(base, entorno, "--aplicar") == 0
+    (borrado,) = [s for s in base.escrituras() if s.lower().startswith("delete")]
+    cur = [c for conn in base.conns for c in conn.cursors][-1]
+    params = [p for sql, p in cur.executed if sql.lower().startswith("delete")][0]
+    assert 30003 in params[0]
+
+
+def test_previa_reciente_de_un_combate_que_falla_se_queda(entorno, fakedb):
+    filas = list(FILAS)
+    filas[2] = fila(30003, 1110, 105, 106, previa=AHORA - timedelta(hours=20), **SABADO)
+    entorno.setattr(
+        cprev, "_local_predictor", lambda: (predictor_falso({30003}), None)
+    )
+    base = Base(fakedb, filas=filas)
+    assert correr(base, entorno, "--aplicar") == 0
+    cur = [c for conn in base.conns for c in conn.cursors][-1]
+    params = [p for sql, p in cur.executed if sql.lower().startswith("delete")][0]
+    assert 30003 not in params[0]
 
 
 def test_fallo_total_sale_distinto_de_0_y_no_escribe(entorno, fakedb, capsys):
@@ -423,6 +631,15 @@ def test_aplicar_sin_la_037_aborta(entorno, fakedb, capsys):
     assert correr(base, entorno, "--aplicar") == 1
     assert base.escrituras() == []
     assert "037" in capsys.readouterr().out
+
+
+def test_aplicar_sin_la_037_aborta_antes_de_cargar_el_modelo(entorno, fakedb):
+    def no_me_llames():
+        raise AssertionError("sin la 037 no se carga el modelo")
+
+    entorno.setattr(cprev, "_local_predictor", no_me_llames)
+    base = Base(fakedb, tabla=False)
+    assert correr(base, entorno, "--aplicar") == 1
 
 
 def test_en_seco_sin_la_037_ensena_lo_que_haria(entorno, fakedb, capsys):
@@ -502,14 +719,42 @@ def test_migracion_037_explica_que_la_congelada_manda():
     assert "calcular_previas" in cabecera
 
 
+def test_migracion_037_avisa_a_la_fusion_de_fichas():
+    # fusionar_fichas (rama t1/fusion) aborts on ANY foreign key to fighters it
+    # does not handle: the two new ones must be named, not denied.
+    cabecera = MIGRACION_037.read_text(encoding="utf-8").split("BEGIN;")[0]
+    assert "fusionar_fichas" in cabecera
+    assert "no tienen que repuntar" not in cabecera
+
+
+def test_ningun_texto_promete_que_el_sabado_no_se_escribe():
+    textos = {
+        "docstring": cprev.__doc__,
+        "workflow": WORKFLOW.read_text(encoding="utf-8"),
+        "037": MIGRACION_037.read_text(encoding="utf-8"),
+    }
+    for nombre, texto in textos.items():
+        plano = " ".join(texto.replace("#", " ").replace("--", " ").split()).lower()
+        assert "no escribe nada nuevo" not in plano, nombre
+        assert "no se escribe nada nuevo" not in plano, nombre
+        assert "no se recalcula nada" not in plano, nombre
+
+
 def _workflow():
     return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
 
 
-def test_workflow_cada_dia_a_las_0600_utc_y_a_mano():
+def test_workflow_va_detras_de_refresh_upcoming_y_a_mano():
+    # Chained AFTER the cards refresh (06:00 UTC), not at the same minute:
+    # otherwise it computes with yesterday's pairs and cancellations.
     wf = _workflow()
     disparos = wf.get("on", wf.get(True))  # PyYAML reads `on:` as True
-    assert [c["cron"] for c in disparos["schedule"]] == ["0 6 * * *"]
+    assert "schedule" not in disparos
+    upcoming = yaml.safe_load(
+        (WORKFLOW.parent / "refresh-upcoming.yml").read_text(encoding="utf-8")
+    )
+    assert disparos["workflow_run"]["workflows"] == [upcoming["name"]]
+    assert disparos["workflow_run"]["types"] == ["completed"]
     assert "workflow_dispatch" in disparos
     assert wf["concurrency"]["cancel-in-progress"] is False
 
@@ -521,6 +766,8 @@ def test_workflow_usa_el_secreto_y_aplica():
     assert len(corre) == 1, pasos
     assert "python -m scripts.calcular_previas --aplicar" in corre[0]["run"]
     assert corre[0]["env"]["DATABASE_URL"] == "${{ secrets.DATABASE_URL }}"
+    # The script writes with DATABASE_URL_OWNER; in CI the secret has the rights.
+    assert corre[0]["env"]["DATABASE_URL_OWNER"] == "${{ secrets.DATABASE_URL }}"
     # The model needs the service stack (joblib, xgboost), not the scrapers'.
     assert "requirements-service.txt" in texto
 

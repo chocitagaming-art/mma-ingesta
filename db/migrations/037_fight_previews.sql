@@ -13,12 +13,12 @@
 -- los datos nuevos. Si un combate tiene las dos, MANDA LA CONGELADA: quien lea
 -- usa fight_previews solo cuando no hay fila en fight_forecasts.
 --
--- LO ESCRIBE SOLO scripts/calcular_previas.py (cron diario
--- .github/workflows/refresh-previews.yml, 06:00 UTC, con --aplicar). Hace UPSERT
--- por fight_id de los combates próximos (no cancelados, sin resultado, de un
--- evento que aún no ha empezado y dentro de la ventana) y BORRA las filas de
--- los que ya no lo son. Un evento empezado o con algún resultado no se
--- recalcula: el sábado en directo no se escribe nada nuevo.
+-- LO ESCRIBE SOLO scripts/calcular_previas.py (cada mañana, detrás de
+-- refresh-upcoming: .github/workflows/refresh-previews.yml, con --aplicar).
+-- Hace UPSERT por fight_id de los combates próximos (no cancelados, sin
+-- resultado, de un evento que aún no ha empezado y dentro de la ventana) y
+-- BORRA las filas de los que ya no lo son. Un evento empezado no se recalcula
+-- (la cartelera del sábado sí, esa mañana, si aún no ha empezado).
 --
 -- LAS DOS ESQUINAS SE GUARDAN, igual que en la 035: quien lea compara
 -- (red_fighter_id, blue_fighter_id) con las esquinas de hoy de fights; si
@@ -28,9 +28,15 @@
 --   topFeatures, methodPrediction, lowConfidence, modelTrainedAt, context
 --
 -- ON DELETE CASCADE A PROPÓSITO, al revés que la 035. Esto es provisional y se
--- rehace cada mañana: si una fusión de fichas o una limpieza borra un combate o
--- un luchador, su previsión debe irse con él, no romper el script de limpieza
--- (los de la lista de la cabecera de la 035 no tienen que repuntar esta tabla).
+-- rehace cada mañana: si una limpieza borra un combate o un luchador, su
+-- previsión se va con él.
+-- 🪤 PERO scripts/fusionar_fichas.py (rama t1/fusion) lee de pg_constraint
+-- TODAS las claves ajenas a fighters y ABORTA si alguna no está en su
+-- HANDLED_COLUMNS: esta tabla le añade dos (fight_previews.red_fighter_id y
+-- fight_previews.blue_fighter_id), igual que la 035 le añadió las suyas.
+-- Antes de fusionar con la 037 aplicada, la fusión tiene que tratarlas: lo
+-- natural es BORRAR las previas del duplicado y del que se conserva (la
+-- mañana siguiente se recalculan con la ficha buena), no repuntarlas.
 --
 -- Aditiva e idempotente (IF NOT EXISTS), en una transacción y con lock_timeout,
 -- como la 035. La web vieja no la lee: aplicarla no cambia nada visible.

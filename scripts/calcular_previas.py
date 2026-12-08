@@ -5,7 +5,8 @@ POR QUE EXISTE. La ficha de un combate proximo tiene que ensenar lo que dice el
 modelo sin que nadie pulse nada ni llame a Render. Este script calcula, AQUI en
 local con predict() anclado al fight_id (lo mismo que `congelar_pronosticos
 modelo`), la probabilidad de cada combate proximo y la guarda en fight_previews.
-Lo lanza cada manana .github/workflows/refresh-previews.yml (06:00 UTC).
+Lo lanza cada manana .github/workflows/refresh-previews.yml, en cuanto acaba
+refresh-upcoming (que corre a las 06:00 UTC y pone las carteleras al dia).
 
 NO ES LA CONGELADA. La congelada (fight_forecasts, migracion 035) es lo que se
 dijo ANTES de la velada y la que se mide; MANDA sobre esta. Este script NUNCA
@@ -14,33 +15,47 @@ toca fight_forecasts: ni la lee ni la escribe.
 QUE COMBATES SON «PROXIMOS»
   * no cancelados (fights.status = 'cancelled' fuera) y sin resultado (ni
     winner_id ni method: un empate o un sin resultado tambien es resultado);
-  * de un evento que AUN NO HA EMPEZADO: su inicio es la primera hora conocida
-    (early_prelims_time, prelims_time, start_time) o, sin horas, su event_date
-    a las 00:00 UTC; y que no tenga NINGUN resultado escrito. Asi el sabado en
-    directo no se recalcula nada;
+  * de un evento que AUN NO HA EMPEZADO y sin NINGUN resultado escrito. Su
+    inicio es la primera hora conocida (early_prelims_time, prelims_time,
+    start_time) o, sin horas, su event_date a las 00:00 UTC. 🪤 El scraper
+    guarda las horas de seccion con COALESCE(nuevo, viejo): si se aplaza una
+    velada se pueden quedar las de la fecha vieja. Por eso una hora de seccion
+    solo cuenta si cae en las 8 h antes de start_time (sin start_time, a menos
+    de un dia de event_date). Una velada ya empezada no se recalcula; la del
+    sabado SI se recalcula esa manana si aun no ha empezado (no pasa nada:
+    manda la congelada);
   * que empiecen dentro de los proximos --dias (21 por defecto).
-  Un combate que falla se apunta y se sigue con los demas; si fallan TODOS, sale
-  con codigo 1 y no escribe nada (algo esta roto: el modelo, la base...).
+  Un combate que falla se apunta y se sigue con los demas. Si fallan TODOS, sale
+  con codigo 1 y no escribe nada (algo esta roto: el modelo, la base...). Si
+  fallan DEMASIADOS (mas de uno y mas del 20 %), escribe los buenos y sale con 1
+  para que notify-on-failure avise.
 
 QUE SE BORRA. Las filas de fight_previews de combates que YA NO son proximos:
-cancelados, con resultado o de un evento empezado (o con algun resultado). Los
-que estan fuera de la ventana pero siguen siendo proximos se quedan como estan.
-Si un combate o un luchador se borra, su fila se va sola (ON DELETE CASCADE).
+cancelados, con resultado (o de un evento con algun resultado), sin pareja
+usable, o de un evento que empezo hace mas de 48 h. NO se borra la de una velada
+empezada o en directo sin resultados: no se recalcula, pero se ensena hasta que
+llegue su resultado. Tambien se borra la previa de un combate cuyo calculo falla
+hoy y que tiene mas de 48 h: no se ensena una prevision vieja sin limite. Los que
+estan fuera de la ventana pero siguen siendo proximos se quedan como estan. Si
+un combate o un luchador se borra, su fila se va sola (ON DELETE CASCADE).
 
 ESQUINAS. Se calcula con las esquinas de HOY de fights y se guardan las dos.
 Quien lea hace lo mismo que con la 035: pareja al reves -> 1 - p_red; otra
 pareja -> descartar.
 
-EN SECO POR DEFECTO. Sin --aplicar solo lee (transaccion READ ONLY), calcula y
-ensena lo que haria. Con --aplicar escribe con DATABASE_URL:
-  * en GitHub Actions es el secreto DATABASE_URL, que tiene permisos de escritura;
-  * en local el .env lleva el rol de SOLO LECTURA, asi que a mano se pasa la
-    URL del dueno en el entorno, que manda sobre el .env:
-
-      DATABASE_URL=<la del dueno> python -m scripts.calcular_previas --aplicar
-
+EN SECO POR DEFECTO. Sin --aplicar solo lee (transaccion READ ONLY, con
+DATABASE_URL), calcula y ensena lo que haria. Con --aplicar escribe con
+DATABASE_URL_OWNER, como congelar_pronosticos y fijar_videos_evento:
+  * en local ya esta en el .env (DATABASE_URL es el rol de solo lectura);
+  * en GitHub Actions el workflow la pasa con el secreto DATABASE_URL.
+  Sin DATABASE_URL_OWNER aborta ANTES de conectar o cargar el modelo; nunca cae
+  a la de lectura. No metas la del dueno en DATABASE_URL: en PowerShell
+  `$env:DATABASE_URL` se queda en la consola y el siguiente pytest iria contra
+  PRODUCCION con permisos de escritura.
   Leer y escribir van en conexiones distintas: calcular tarda minutos y Neon
   mata una sesion que se queda mas de 5 min quieta dentro de una transaccion.
+  Cada UPSERT vuelve a mirar fights: solo escribe si la pareja sigue igual, no
+  cancelada y sin resultado (lo que cambie mientras se calcula no se pisa).
 
 USO
   python -m scripts.calcular_previas                 # en seco, ventana de 21 dias
@@ -68,6 +83,16 @@ _connect = cp._connect
 _local_predictor = cp._local_predictor
 
 DEFAULT_DAYS = 21
+# A section time counts only if it falls this long before start_time (or, with
+# no start_time, this close to event_date): older ones are from a postponement.
+SECTION_WINDOW = timedelta(hours=8)
+DATE_TOLERANCE = timedelta(days=1)
+# A started card with no result yet keeps its previews this long after its start.
+STARTED_GRACE = timedelta(hours=48)
+# A preview whose fight fails today is deleted once it is older than this.
+FAILED_PREVIEW_MAX_AGE = timedelta(hours=48)
+# Partial failure turns the run red above this share (and above one fight).
+FAILURE_SHARE = 0.2
 
 # Order of the UPSERT; the test checks every one exists in migration 037.
 UPSERT_COLUMNS = (
@@ -96,7 +121,11 @@ class Candidate:
     start_time: datetime | None
     prelims_time: datetime | None
     early_prelims_time: datetime | None
-    has_preview: bool
+    preview_computed_at: datetime | None
+
+    @property
+    def has_preview(self) -> bool:
+        return self.preview_computed_at is not None
 
     @property
     def cancelled(self) -> bool:
@@ -116,7 +145,7 @@ class Preview:
     detail: dict[str, Any]
 
 
-_HAS_PREVIEW = "EXISTS (SELECT 1 FROM fight_previews p WHERE p.fight_id = f.id)"
+_HAS_PREVIEW = "(SELECT p.computed_at FROM fight_previews p WHERE p.fight_id = f.id)"
 _EVENTS_WITH_PREVIEW = (
     " OR e.id IN (SELECT f2.event_id FROM fight_previews p2"
     " JOIN fights f2 ON f2.id = p2.fight_id)"
@@ -143,7 +172,7 @@ CANDIDATES_SQL = """
 def candidates_sql(table_exists: bool) -> str:
     """Without migration 037 the query must not name fight_previews."""
     return CANDIDATES_SQL.format(
-        has_preview=_HAS_PREVIEW if table_exists else "FALSE",
+        has_preview=_HAS_PREVIEW if table_exists else "NULL::timestamptz",
         with_preview=_EVENTS_WITH_PREVIEW if table_exists else "",
     )
 
@@ -171,7 +200,7 @@ def candidates_from_rows(rows: Iterable[tuple]) -> list[Candidate]:
             r[10],
             r[11],
             r[12],
-            bool(r[13]),
+            _aware(r[13]) if isinstance(r[13], datetime) else None,
         )
         for r in rows
     ]
@@ -182,19 +211,34 @@ def _aware(moment: datetime) -> datetime:
     return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
+def _date_start(c: Candidate) -> datetime | None:
+    if c.event_date is None:
+        return None
+    return datetime.combine(c.event_date, time(0), tzinfo=timezone.utc)
+
+
 def event_start(c: Candidate) -> datetime | None:
-    """The first known time of the card; with no times, its date at 00:00 UTC
-    (on the Saturday a card with no times counts as started: not touched)."""
-    times = [
-        _aware(t)
-        for t in (c.early_prelims_time, c.prelims_time, c.start_time)
-        if t is not None
-    ]
-    if times:
-        return min(times)
-    if c.event_date is not None:
-        return datetime.combine(c.event_date, time(0), tzinfo=timezone.utc)
-    return None
+    """The first CONSISTENT known time of the card; with no times, its date at
+    00:00 UTC (on the Saturday a card with no times is not recomputed).
+
+    🪤 The scraper keeps section times with COALESCE(new, old) while event_date
+    and start_time are overwritten: after a postponement the old section times
+    stay. A section time only counts if it falls within SECTION_WINDOW before
+    start_time or, with no start_time, within DATE_TOLERANCE of event_date."""
+    sections = [_aware(t) for t in (c.early_prelims_time, c.prelims_time) if t is not None]
+    if c.start_time is not None:
+        main = _aware(c.start_time)
+        return min([main] + [t for t in sections if main - SECTION_WINDOW <= t <= main])
+    day = _date_start(c)
+    if day is not None:
+        sections = [
+            t
+            for t in sections
+            if day - DATE_TOLERANCE <= t < day + timedelta(days=1) + DATE_TOLERANCE
+        ]
+    if sections:
+        return min(sections)
+    return day
 
 
 def plan_previews(
@@ -212,10 +256,14 @@ def plan_previews(
     stale: list[int] = []
     for event_fights in by_event.values():
         start = event_start(event_fights[0])
+        # Started: not recomputed. But its previews are NOT deleted for that
+        # alone (a live card, or a date-only card on its Saturday morning,
+        # still shows them): only once its result arrives or long after.
         started = start is not None and start <= now
+        long_started = start is not None and start + STARTED_GRACE <= now
         event_result = any(f.has_result and not f.cancelled for f in event_fights)
         for c in event_fights:
-            gone = c.cancelled or c.has_result or started or event_result
+            gone = c.cancelled or c.has_result or event_result or long_started
             if gone:
                 if c.has_preview:
                     stale.append(c.fight_id)
@@ -225,11 +273,32 @@ def plan_previews(
                 if c.has_preview:
                     stale.append(c.fight_id)
                 continue
-            if start is None or start > limit:
+            if started or start is None or start > limit:
                 continue
             upcoming.append((start, len(upcoming), c))
     upcoming.sort(key=lambda t: (t[0], t[1]))
     return [c for _s, _i, c in upcoming], sorted(stale)
+
+
+def too_many_failures(failed: int, total: int) -> bool:
+    """A partial failure turns the run RED when it is systematic: more than one
+    fight and more than FAILURE_SHARE of them."""
+    return failed > 1 and failed > FAILURE_SHARE * total
+
+
+def old_failed_previews(
+    upcoming: list[Candidate], previews: list["Preview"], now: datetime
+) -> list[int]:
+    """Fights that failed today and whose stored preview is too old to show."""
+    ok = {p.fight_id for p in previews}
+    limit = _aware(now) - FAILED_PREVIEW_MAX_AGE
+    return [
+        c.fight_id
+        for c in upcoming
+        if c.fight_id not in ok
+        and c.preview_computed_at is not None
+        and c.preview_computed_at <= limit
+    ]
 
 
 def _valid_probability(value: Any) -> float | None:
@@ -270,10 +339,19 @@ def compute_previews(
 
 # --------------------------------------------------------------------------- SQL
 def build_upsert(preview: Preview) -> tuple[str, tuple]:
+    """UPSERT by fight_id, but ONLY if fights still has the same pair, not
+    cancelled and with no result: computing takes minutes and refresh-upcoming
+    may have changed the card meanwhile. RETURNING tells what was written."""
     updated = [c for c in UPSERT_COLUMNS if c != "fight_id"]
     sql = (
-        "INSERT INTO fight_previews (%s) VALUES (%%s, %%s, %%s, %%s, %%s::jsonb, NOW())"
+        "INSERT INTO fight_previews (%s)"
+        " SELECT %%s, %%s, %%s, %%s, %%s::jsonb, NOW()"
+        " WHERE EXISTS (SELECT 1 FROM fights f WHERE f.id = %%s"
+        " AND f.fighter_red_id = %%s AND f.fighter_blue_id = %%s"
+        " AND f.status IS DISTINCT FROM 'cancelled'"
+        " AND f.winner_id IS NULL AND f.method IS NULL)"
         " ON CONFLICT (fight_id) DO UPDATE SET %s"
+        " RETURNING fight_id"
         % (
             ", ".join(UPSERT_COLUMNS),
             ", ".join("%s = EXCLUDED.%s" % (c, c) for c in updated),
@@ -287,6 +365,9 @@ def build_upsert(preview: Preview) -> tuple[str, tuple]:
         json.dumps(
             preview.detail, ensure_ascii=False, default=cp._json_default, sort_keys=True
         ),
+        preview.fight_id,
+        preview.red_fighter_id,
+        preview.blue_fighter_id,
     )
     return sql, params
 
@@ -317,7 +398,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--aplicar",
         action="store_true",
-        help="escribe de verdad con DATABASE_URL (en local, la del dueno en el entorno)",
+        help="escribe de verdad con DATABASE_URL_OWNER (entorno o .env)",
     )
     return parser
 
@@ -336,8 +417,10 @@ def main(argv=None, now: datetime | None = None) -> int:
     if args.dias < 0:
         raise SystemExit("--dias no puede ser negativo.")
     now = now or datetime.now(timezone.utc)
-    # The URL is checked BEFORE any connection is opened (or the model loaded).
+    # Both URLs are checked BEFORE any connection is opened (or the model
+    # loaded). Writing NEVER falls back to the read-only URL.
     dsn = _dsn(owner=False)
+    write_dsn = _dsn(owner=True) if args.aplicar else None
 
     conn = _connect(dsn, readonly=True)
     try:
@@ -356,6 +439,13 @@ def main(argv=None, now: datetime | None = None) -> int:
     )
     if not table:
         print("  (la tabla fight_previews aun no existe: migracion 037 sin aplicar)")
+        if args.aplicar:
+            # Before loading the model: nothing could be written anyway.
+            print()
+            print(
+                "ABORTA: falta la tabla fight_previews. Aplica antes db/migrations/037_fight_previews.sql."
+            )
+            return 1
 
     previews: list[Preview] = []
     failures: list[str] = []
@@ -372,6 +462,14 @@ def main(argv=None, now: datetime | None = None) -> int:
         )
     for f in failures:
         print("  FALLO %s" % f)
+    old_failed = old_failed_previews(upcoming, previews, now)
+    if old_failed:
+        print(
+            "  (previa de mas de %d h de un combate que falla: se borra) %s"
+            % (FAILED_PREVIEW_MAX_AGE // timedelta(hours=1), ", ".join(map(str, old_failed)))
+        )
+        stale = sorted(set(stale) | set(old_failed))
+    red = too_many_failures(len(failures), len(upcoming))
     if stale:
         print()
         print("YA NO SON PROXIMOS (se borra su previa): %s" % ", ".join(map(str, stale)))
@@ -389,24 +487,21 @@ def main(argv=None, now: datetime | None = None) -> int:
             "SIMULACION. Nada escrito (se escribirian %d y se borrarian %d). "
             "Repite con --aplicar." % (len(previews), len(stale))
         )
-        return 0
-    if not table:
-        print()
-        print(
-            "ABORTA: falta la tabla fight_previews. Aplica antes db/migrations/037_fight_previews.sql."
-        )
-        return 1
+        return _failure_exit(red, len(failures), len(upcoming))
     if not previews and not stale:
         print()
         print(_summary(0, 0, 0, len(failures)))
         print("Nada que escribir.")
         return 0
 
-    wconn = _connect(dsn, readonly=False)
+    written: list[int] = []
+    skipped: list[int] = []
+    wconn = _connect(write_dsn, readonly=False)
     try:
         wcur = wconn.cursor()
         for p in previews:
             wcur.execute(*build_upsert(p))
+            (written if wcur.fetchone() else skipped).append(p.fight_id)
         if stale:
             wcur.execute(*build_delete(stale))
         # 🪤 Explicit commit: psycopg2 does not autocommit (see fijar_videos_evento).
@@ -414,8 +509,23 @@ def main(argv=None, now: datetime | None = None) -> int:
     finally:
         wconn.close()
     print()
-    print(_summary(len(previews), len(previews), len(stale), len(failures)))
-    return 0
+    if skipped:
+        print(
+            "CAMBIARON mientras se calculaba (pareja, cancelado o resultado), no se escriben: %s"
+            % ", ".join(map(str, skipped))
+        )
+    print(_summary(len(previews), len(written), len(stale), len(failures)))
+    return _failure_exit(red, len(failures), len(upcoming))
+
+
+def _failure_exit(red: bool, failed: int, total: int) -> int:
+    if not red:
+        return 0
+    print(
+        "DEMASIADOS FALLOS: %d de %d combates. Lo bueno se ha calculado; sale en ROJO."
+        % (failed, total)
+    )
+    return 1
 
 
 if __name__ == "__main__":
