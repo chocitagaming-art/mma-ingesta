@@ -506,7 +506,15 @@ def winnerless_outcome_from_status(payload: dict[str, Any] | None) -> str | None
     None for these two tokens (a draw is never a winner's method), and the
     meaning here is different — it decides whether a winnerless bout is FINAL.
     """
-    result = (payload or {}).get("result") or {}
+    payload = payload or {}
+    # Codex review (8-dic): the scoreboard already said `completed`, but a
+    # draw/NC written with winner NULL is a strong claim, so the leaf must
+    # confirm it on its own (all five measured cases carry completed=True). A
+    # provisional token on a leaf still in progress writes nothing.
+    status_type = payload.get("type") or {}
+    if status_type.get("completed") is not True:
+        return None
+    result = payload.get("result") or {}
     name = str(result.get("name") or "").strip().lower()
     return _WINNERLESS_OUTCOME_BY_STATUS.get(name)
 

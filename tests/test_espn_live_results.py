@@ -1072,8 +1072,22 @@ def _updates(conn):
 def test_winnerless_outcome_maps_draw_and_no_contest():
     from src.scrapers.espn_live_results import winnerless_outcome_from_status
 
-    assert winnerless_outcome_from_status({"result": {"name": "draw"}}) == "draw"
-    assert winnerless_outcome_from_status({"result": {"name": "no-contest"}}) == "nc"
+    # Codex review: the leaf itself must say the bout is over. Without its own
+    # type.completed a draw/NC token is not trusted (nothing is written).
+    assert winnerless_outcome_from_status({"result": {"name": "draw"}}) is None
+    assert winnerless_outcome_from_status({"result": {"name": "no-contest"}}) is None
+    for in_progress in (
+        {"name": "STATUS_IN_PROGRESS", "state": "in", "completed": False},
+        {"name": "STATUS_END_OF_ROUND", "state": "in", "completed": False},
+        {"name": "STATUS_FINAL", "state": "post", "completed": False},
+        {"name": "STATUS_FINAL", "state": "post", "completed": "true"},
+    ):
+        assert winnerless_outcome_from_status(
+            {"type": in_progress, "result": {"name": "no-contest"}}
+        ) is None
+        assert winnerless_outcome_from_status(
+            {"type": in_progress, "result": {"name": "draw"}}
+        ) is None
     assert winnerless_outcome_from_status(DRAW_STATUS) == "draw"
     assert winnerless_outcome_from_status(NO_CONTEST_STATUS) == "nc"
     # Lista blanca EXACTA: nada de prefijos ni de adivinar.
