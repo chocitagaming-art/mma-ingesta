@@ -1,0 +1,45 @@
+name: Refresh fight previews
+
+# Recalcula cada manana la prevision PROVISIONAL del modelo para los combates
+# proximos y la guarda en fight_previews (migracion 037): es lo que la ficha de
+# un combate proximo ensena sin llamar a Render. NO es la congelada
+# (fight_forecasts, la 035), que manda sobre esta y que este workflow NUNCA toca.
+# Ver el docstring de scripts/calcular_previas.py.
+#
+# predict() corre AQUI, en local, con el modelo del repo
+# (src/prediction/model.joblib): por eso instala requirements-service.txt (la
+# misma pila que el servicio de Render: joblib, xgboost, pandas), no la de los
+# scrapers.
+#
+# Un evento ya empezado o con algun resultado no se recalcula, asi que el
+# sabado en directo no escribe nada nuevo. Sale en ROJO (y notify-on-failure
+# abre su Issue) si fallan TODOS los combates; un fallo suelto solo se apunta
+# en el log.
+#
+# Cron diario 06:00 UTC (07:00 en Espana; 08:00 en verano). Necesita la
+# migracion 037 aplicada: sin la tabla, el script aborta en rojo sin escribir.
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: refresh-previews
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-service.txt
+      - run: pip install -r requirements-service.txt
+      - name: Recalcular las previas del modelo
+        run: python -m scripts.calcular_previas --aplicar
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}

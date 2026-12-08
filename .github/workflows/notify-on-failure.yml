@@ -101,6 +101,9 @@ on:
       # El que lee el panel de estado y falla en rojo cuando algo esta roto. Sin
       # vigilarlo, el unico que avisa seria el unico del que nadie se entera.
       - "Guardian del estado"
+      # La prevision provisional del modelo de los combates proximos (prox-1).
+      # Sale en rojo si fallan TODOS los combates o si falta la migracion 037.
+      - "Refresh fight previews"
     types: [completed]
 
 permissions:
