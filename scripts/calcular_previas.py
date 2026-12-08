@@ -55,7 +55,13 @@ DATABASE_URL_OWNER, como congelar_pronosticos y fijar_videos_evento:
   Leer y escribir van en conexiones distintas: calcular tarda minutos y Neon
   mata una sesion que se queda mas de 5 min quieta dentro de una transaccion.
   Cada UPSERT vuelve a mirar fights: solo escribe si la pareja sigue igual, no
-  cancelada y sin resultado (lo que cambie mientras se calcula no se pisa).
+  cancelada, sin resultado y sin NINGUN resultado en su evento (lo que cambie
+  mientras se calcula no se pisa). El DELETE igual: solo borra la fila con el
+  computed_at leido y si el motivo sigue valiendo AHORA, comprobado en SQL; el
+  resumen cuenta lo que devuelve RETURNING y nombra lo que no se borro.
+  Con --aplicar, DATABASE_URL y DATABASE_URL_OWNER tienen que ser la MISMA base
+  (mismo host, con o sin -pooler, y mismo nombre); si no, sale con 1 antes de
+  abrir nada.
 
 USO
   python -m scripts.calcular_previas                 # en seco, ventana de 21 dias
@@ -338,10 +344,21 @@ def compute_previews(
 
 
 # --------------------------------------------------------------------------- SQL
+# «Its event already has a result»: the same definition as plan_previews (a
+# draw or a no contest counts: method set, winner NULL; a cancelled fight's
+# result does not). Alias r over fights, correlated with f.
+_EVENT_HAS_RESULT = (
+    "EXISTS (SELECT 1 FROM fights r WHERE r.event_id = f.event_id"
+    " AND r.status IS DISTINCT FROM 'cancelled'"
+    " AND (r.winner_id IS NOT NULL OR r.method IS NOT NULL))"
+)
+
+
 def build_upsert(preview: Preview) -> tuple[str, tuple]:
     """UPSERT by fight_id, but ONLY if fights still has the same pair, not
-    cancelled and with no result: computing takes minutes and refresh-upcoming
-    may have changed the card meanwhile. RETURNING tells what was written."""
+    cancelled, with no result and with no result in ITS EVENT either:
+    computing takes minutes and refresh-upcoming (or a live card) may have
+    changed things meanwhile. RETURNING tells what was written."""
     updated = [c for c in UPSERT_COLUMNS if c != "fight_id"]
     sql = (
         "INSERT INTO fight_previews (%s)"
@@ -349,11 +366,13 @@ def build_upsert(preview: Preview) -> tuple[str, tuple]:
         " WHERE EXISTS (SELECT 1 FROM fights f WHERE f.id = %%s"
         " AND f.fighter_red_id = %%s AND f.fighter_blue_id = %%s"
         " AND f.status IS DISTINCT FROM 'cancelled'"
-        " AND f.winner_id IS NULL AND f.method IS NULL)"
+        " AND f.winner_id IS NULL AND f.method IS NULL"
+        " AND NOT %s)"
         " ON CONFLICT (fight_id) DO UPDATE SET %s"
         " RETURNING fight_id"
         % (
             ", ".join(UPSERT_COLUMNS),
+            _EVENT_HAS_RESULT,
             ", ".join("%s = EXCLUDED.%s" % (c, c) for c in updated),
         )
     )
@@ -372,8 +391,119 @@ def build_upsert(preview: Preview) -> tuple[str, tuple]:
     return sql, params
 
 
-def build_delete(fight_ids: list[int]) -> tuple[str, tuple]:
-    return "DELETE FROM fight_previews WHERE fight_id = ANY(%s)", (list(fight_ids),)
+@dataclass(frozen=True)
+class StaleRow:
+    """A preview to delete: the computed_at READ (the DELETE only takes that
+    very row) and whether it is there because its fight failed today."""
+
+    fight_id: int
+    computed_at: datetime
+    old_failed: bool = False
+
+
+def _interval(delta: timedelta) -> str:
+    return "INTERVAL '%d hours'" % (delta // timedelta(hours=1))
+
+
+def _event_start_sql() -> str:
+    """event_start() in SQL: the first CONSISTENT known time of the card; with
+    no times, event_date at 00:00 UTC. LEAST ignores NULLs."""
+    main = "e.start_time"
+    day = "(e.event_date::timestamp AT TIME ZONE 'UTC')"
+
+    def near_main(col: str) -> str:
+        return "CASE WHEN %s BETWEEN %s - %s AND %s THEN %s END" % (
+            col,
+            main,
+            _interval(SECTION_WINDOW),
+            main,
+            col,
+        )
+
+    def near_day(col: str) -> str:
+        # Without event_date Python keeps every section time.
+        return "CASE WHEN %s IS NULL OR (%s >= %s - %s AND %s < %s + %s) THEN %s END" % (
+            day,
+            col,
+            day,
+            _interval(DATE_TOLERANCE),
+            col,
+            day,
+            _interval(timedelta(days=1) + DATE_TOLERANCE),
+            col,
+        )
+
+    sections = ("e.early_prelims_time", "e.prelims_time")
+    return (
+        "(CASE WHEN %s IS NOT NULL THEN LEAST(%s, %s)"
+        " ELSE COALESCE(LEAST(%s), %s) END)"
+        % (
+            main,
+            main,
+            ", ".join(near_main(c) for c in sections),
+            ", ".join(near_day(c) for c in sections),
+            day,
+        )
+    )
+
+
+def build_delete(stale: list[StaleRow], now: datetime) -> tuple[str, tuple]:
+    """DELETE the previews decided at reading, but ONLY if (a) the row is
+    still the one read (same computed_at: a newer preview survives) and (b)
+    the reason still holds NOW, rechecked in SQL with the rules of
+    plan_previews (a fight re-activated meanwhile keeps its preview).
+    RETURNING tells what was really deleted."""
+    now = _aware(now)
+    sql = (
+        "DELETE FROM fight_previews p"
+        " USING unnest(%%s::bigint[], %%s::timestamptz[], %%s::boolean[])"
+        " AS v(fight_id, computed_at, old_failed),"
+        " fights f JOIN events e ON e.id = f.event_id"
+        " WHERE f.id = p.fight_id"
+        " AND p.fight_id = v.fight_id AND p.computed_at = v.computed_at AND ("
+        "(v.old_failed AND p.computed_at <= %%s)"
+        " OR f.status = 'cancelled'"
+        " OR f.winner_id IS NOT NULL OR f.method IS NOT NULL"
+        " OR %s"
+        " OR f.fighter_red_id IS NULL OR f.fighter_blue_id IS NULL"
+        " OR f.fighter_red_id = f.fighter_blue_id"
+        " OR %s <= %%s)"
+        " RETURNING p.fight_id" % (_EVENT_HAS_RESULT, _event_start_sql())
+    )
+    params = (
+        [s.fight_id for s in stale],
+        [s.computed_at for s in stale],
+        [s.old_failed for s in stale],
+        now - FAILED_PREVIEW_MAX_AGE,
+        now - STARTED_GRACE,
+    )
+    return sql, params
+
+
+def _host_key(host: str | None) -> str | None:
+    """Neon's pooled host is the direct one with «-pooler» in its first label."""
+    if not host:
+        return host
+    first, dot, rest = host.lower().partition(".")
+    if first.endswith("-pooler"):
+        first = first[: -len("-pooler")]
+    return first + dot + rest
+
+
+def same_database(read_dsn: str, write_dsn: str) -> str | None:
+    """None if both URLs point at the same host (pooled or not) and dbname;
+    otherwise why not (with no user or password in it)."""
+    from psycopg2.extensions import parse_dsn  # inside: no DB driver at import
+
+    try:
+        read, write = parse_dsn(read_dsn), parse_dsn(write_dsn)
+    except Exception:  # noqa: BLE001 - the DSN text may hold a password
+        return "no se puede leer una de las dos URLs"
+    if _host_key(read.get("host")) != _host_key(write.get("host")):
+        return "host distinto: %s / %s" % (read.get("host"), write.get("host"))
+    if read.get("dbname") != write.get("dbname"):
+        return "base distinta: %s / %s" % (read.get("dbname"), write.get("dbname"))
+    return None
 
 
 def _table_exists(cur) -> bool:
@@ -421,6 +551,16 @@ def main(argv=None, now: datetime | None = None) -> int:
     # loaded). Writing NEVER falls back to the read-only URL.
     dsn = _dsn(owner=False)
     write_dsn = _dsn(owner=True) if args.aplicar else None
+    if write_dsn is not None:
+        # Read in one base and write in another would delete/write by ids
+        # taken from the wrong database. Checked before anything is opened.
+        why = same_database(dsn, write_dsn)
+        if why:
+            print(
+                "ABORTA: DATABASE_URL (lectura) y DATABASE_URL_OWNER (escritura) no "
+                "apuntan a la misma base (%s). No se ha abierto nada ni escrito nada." % why
+            )
+            return 1
 
     conn = _connect(dsn, readonly=True)
     try:
@@ -462,19 +602,40 @@ def main(argv=None, now: datetime | None = None) -> int:
         )
     for f in failures:
         print("  FALLO %s" % f)
+    all_failed = bool(upcoming) and not previews
     old_failed = old_failed_previews(upcoming, previews, now)
-    if old_failed:
+    hours = FAILED_PREVIEW_MAX_AGE // timedelta(hours=1)
+    if old_failed and all_failed:
+        # Nothing is written when everything fails, deletions included.
+        print(
+            "  (previa de mas de %d h de un combate que falla: se queda, porque se aborta "
+            "sin escribir; la web ya ignora las de mas de 36 h) %s"
+            % (hours, ", ".join(map(str, old_failed)))
+        )
+    elif old_failed:
         print(
             "  (previa de mas de %d h de un combate que falla: se borra) %s"
-            % (FAILED_PREVIEW_MAX_AGE // timedelta(hours=1), ", ".join(map(str, old_failed)))
+            % (hours, ", ".join(map(str, old_failed)))
         )
-        stale = sorted(set(stale) | set(old_failed))
     red = too_many_failures(len(failures), len(upcoming))
     if stale:
         print()
-        print("YA NO SON PROXIMOS (se borra su previa): %s" % ", ".join(map(str, stale)))
+        print(
+            "YA NO SON PROXIMOS (%s): %s"
+            % (
+                "su previa se queda: se aborta sin escribir" if all_failed else "se borra su previa",
+                ", ".join(map(str, stale)),
+            )
+        )
+    preview_at = {c.fight_id: c.preview_computed_at for c in candidates}
+    failed_ids = set(old_failed)
+    targets = [
+        StaleRow(i, preview_at[i], i in failed_ids)
+        for i in sorted(set(stale) | failed_ids)
+        if preview_at.get(i) is not None
+    ]
 
-    if upcoming and not previews:
+    if all_failed:
         print()
         print(_summary(0, 0, 0, len(failures)))
         print("ABORTA: han fallado TODOS los combates. No se ha escrito nada.")
@@ -485,10 +646,10 @@ def main(argv=None, now: datetime | None = None) -> int:
         print(_summary(len(previews), 0, 0, len(failures)))
         print(
             "SIMULACION. Nada escrito (se escribirian %d y se borrarian %d). "
-            "Repite con --aplicar." % (len(previews), len(stale))
+            "Repite con --aplicar." % (len(previews), len(targets))
         )
         return _failure_exit(red, len(failures), len(upcoming))
-    if not previews and not stale:
+    if not previews and not targets:
         print()
         print(_summary(0, 0, 0, len(failures)))
         print("Nada que escribir.")
@@ -496,25 +657,33 @@ def main(argv=None, now: datetime | None = None) -> int:
 
     written: list[int] = []
     skipped: list[int] = []
+    deleted: set[int] = set()
     wconn = _connect(write_dsn, readonly=False)
     try:
         wcur = wconn.cursor()
         for p in previews:
             wcur.execute(*build_upsert(p))
             (written if wcur.fetchone() else skipped).append(p.fight_id)
-        if stale:
-            wcur.execute(*build_delete(stale))
+        if targets:
+            wcur.execute(*build_delete(targets, now))
+            deleted = {int(r[0]) for r in wcur.fetchall()}
         # 🪤 Explicit commit: psycopg2 does not autocommit (see fijar_videos_evento).
         wconn.commit()
     finally:
         wconn.close()
+    kept = [t.fight_id for t in targets if t.fight_id not in deleted]
     print()
     if skipped:
         print(
             "CAMBIARON mientras se calculaba (pareja, cancelado o resultado), no se escriben: %s"
             % ", ".join(map(str, skipped))
         )
-    print(_summary(len(previews), len(written), len(stale), len(failures)))
+    if kept:
+        print(
+            "CAMBIARON antes de borrar (el motivo ya no vale o hay una previa nueva), "
+            "no se borran: %s" % ", ".join(map(str, kept))
+        )
+    print(_summary(len(previews), len(written), len(deleted), len(failures)))
     return _failure_exit(red, len(failures), len(upcoming))
 
 

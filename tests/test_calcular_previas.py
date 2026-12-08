@@ -384,11 +384,75 @@ def test_upsert_por_fight_id():
     assert json.loads(params[4]) == {"lowConfidence": False}
 
 
+LEIDA = AHORA - timedelta(days=1)
+VIEJA = AHORA - timedelta(days=3)
+
+
+def _borrado(objetivos=((30002, LEIDA, False), (30003, VIEJA, True))):
+    sql, params = cprev.build_delete([cprev.StaleRow(*o) for o in objetivos], AHORA)
+    return " ".join(sql.split()).lower(), params
+
+
 def test_el_borrado_va_por_ids_y_solo_en_fight_previews():
-    sql, params = cprev.build_delete([30002, 30010])
+    plano, params = _borrado()
+    assert plano.startswith("delete from fight_previews p using")
+    assert "fight_forecasts" not in plano
+    assert params[0] == [30002, 30003]
+
+
+def test_el_borrado_exige_que_la_previa_sea_la_leida():
+    # Another run (or this morning's UPSERT race) wrote a NEW preview after we
+    # read: its computed_at differs, so it must survive.
+    plano, params = _borrado()
+    assert "p.fight_id = v.fight_id and p.computed_at = v.computed_at" in plano
+    assert params[1] == [LEIDA, VIEJA]
+
+
+def test_el_borrado_revalida_el_motivo_en_sql():
+    # The decision was taken minutes ago: a fight re-activated meanwhile must
+    # NOT lose its preview. Every reason of plan_previews, rechecked in SQL.
+    plano, params = _borrado()
+    assert "f.id = p.fight_id" in plano and "e.id = f.event_id" in plano
+    assert "f.status = 'cancelled'" in plano
+    assert "f.winner_id is not null or f.method is not null" in plano
+    # Any result in the event (a cancelled fight's does not count).
+    assert "exists (select 1 from fights r where r.event_id = f.event_id" in plano
+    assert "r.status is distinct from 'cancelled'" in plano
+    assert "r.winner_id is not null or r.method is not null" in plano
+    # No usable pair.
+    assert "f.fighter_red_id is null or f.fighter_blue_id is null" in plano
+    assert "f.fighter_red_id = f.fighter_blue_id" in plano
+    # Started more than 48 h ago, with the same «first consistent time» rule.
+    assert "least(" in plano and "interval '8 hours'" in plano
+    assert "e.event_date" in plano and "at time zone 'utc'" in plano
+    assert AHORA - cprev.STARTED_GRACE in params
+    # A failing fight's preview older than 48 h: only for those flagged.
+    assert "v.old_failed and p.computed_at <= %s" in plano
+    assert AHORA - cprev.FAILED_PREVIEW_MAX_AGE in params
+    assert params[2] == [False, True]
+
+
+def test_el_borrado_cuenta_con_returning():
+    plano, _ = _borrado()
+    assert plano.endswith("returning p.fight_id")
+
+
+def test_el_motivo_es_obligatorio_no_basta_el_computed_at():
+    # Without the OR of reasons the computed_at alone would delete a fight
+    # re-activated meanwhile: the reasons must be ANDed with the pair.
+    plano, _ = _borrado()
+    assert "p.computed_at = v.computed_at and (" in plano
+
+
+def test_upsert_exige_que_ningun_combate_del_evento_tenga_resultado():
+    previa = cprev.Preview(30001, 101, 102, 0.6, {})
+    sql, _ = cprev.build_upsert(previa)
     plano = " ".join(sql.split()).lower()
-    assert plano == "delete from fight_previews where fight_id = any(%s)"
-    assert params == ([30002, 30010],)
+    assert (
+        "and not exists (select 1 from fights r where r.event_id = f.event_id"
+        " and r.status is distinct from 'cancelled'"
+        " and (r.winner_id is not null or r.method is not null))"
+    ) in plano
 
 
 def test_las_columnas_del_script_existen_en_la_037():
@@ -410,11 +474,16 @@ class Base:
         # Fights whose pair changed (or got cancelled) between reading and
         # writing: the guarded UPSERT inserts nothing for them.
         self.cambiados: set[int] = set()
+        # Previews that changed (re-activated fight, newer preview) between
+        # reading and deleting: the guarded DELETE returns nothing for them.
+        self.no_borrables: set[int] = set()
 
     def responder(self, sql, params):
         plano = " ".join(sql.split()).lower()
         if plano.startswith("insert into fight_previews"):
             return [] if params[0] in self.cambiados else [(params[0],)]
+        if plano.startswith("delete from fight_previews"):
+            return [(i,) for i in params[0] if i not in self.no_borrables]
         if "to_regclass" in plano:
             return [("fight_previews" if self.tabla else None,)]
         if "from fights" in plano:
@@ -440,8 +509,8 @@ def entorno(monkeypatch, tmp_path):
     from scripts import congelar_pronosticos as cp
 
     monkeypatch.setattr(cp, "RAIZ", str(tmp_path))
-    monkeypatch.setenv("DATABASE_URL", "postgres://la-del-entorno")
-    monkeypatch.setenv("DATABASE_URL_OWNER", "postgres://la-del-dueno")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://lector@ep-base-pooler.eu.aws.neon.tech/neondb")
+    monkeypatch.setenv("DATABASE_URL_OWNER", "postgresql://dueno@ep-base.eu.aws.neon.tech/neondb")
     pred = predictor_falso()
     monkeypatch.setattr(cprev, "_local_predictor", lambda: (pred, "2026-11-30"))
     monkeypatch.predictor = pred
@@ -468,9 +537,9 @@ def test_aplicar_lee_con_database_url_y_escribe_con_la_del_dueno(entorno, fakedb
     base = Base(fakedb)
     assert correr(base, entorno, "--aplicar") == 0
     # Reading goes through a read-only session with the read-only URL...
-    assert base.conexiones[0] == ("postgres://la-del-entorno", True)
+    assert base.conexiones[0] == ("postgresql://lector@ep-base-pooler.eu.aws.neon.tech/neondb", True)
     # ...and writing with DATABASE_URL_OWNER, like congelar_pronosticos.
-    assert base.conexiones[1:] == [("postgres://la-del-dueno", False)]
+    assert base.conexiones[1:] == [("postgresql://dueno@ep-base.eu.aws.neon.tech/neondb", False)]
     escritas = [s.lower() for s in base.escrituras()]
     upserts = [s for s in escritas if s.startswith("insert into fight_previews")]
     borrados = [s for s in escritas if s.startswith("delete from fight_previews")]
@@ -532,6 +601,100 @@ def test_lo_que_cambia_entre_leer_y_escribir_no_cuenta_como_escrito(entorno, fak
     salida = capsys.readouterr().out
     assert "3 calculados" in salida and "2 escritos" in salida
     assert "30003" in salida
+
+
+def test_lo_que_cambia_antes_de_borrar_no_cuenta_como_borrado(entorno, fakedb, capsys):
+    # 30002 was cancelled at reading; meanwhile it was re-activated. The DELETE
+    # rechecks and returns only 30021: the summary counts what RETURNING says.
+    base = Base(fakedb)
+    base.no_borrables = {30002}
+    assert correr(base, entorno, "--aplicar") == 0
+    salida = capsys.readouterr().out
+    assert "1 borrados" in salida, salida
+    assert "no se borran: 30002" in salida.lower(), salida
+
+
+def test_las_previas_se_pasan_con_su_computed_at(entorno, fakedb):
+    base = Base(fakedb)
+    assert correr(base, entorno, "--aplicar") == 0
+    cur = [c for conn in base.conns for c in conn.cursors][-1]
+    params = [p for sql, p in cur.executed if sql.lower().startswith("delete")][0]
+    assert params[0] == [30002, 30021]
+    assert params[1] == [AHORA - timedelta(days=1)] * 2
+
+
+# --- Guarda de misma base: leer y escribir en la MISMA ------------------------
+LECTURA = "postgresql://lector:x@ep-base-pooler.eu.aws.neon.tech/neondb?sslmode=require"
+
+
+@pytest.mark.parametrize(
+    "escritura",
+    [
+        "postgresql://dueno:y@ep-base.eu.aws.neon.tech/neondb?sslmode=require",
+        "postgresql://dueno:y@ep-base-pooler.eu.aws.neon.tech/neondb",
+        "postgresql://dueno:y@EP-BASE.eu.aws.neon.tech:5432/neondb",
+    ],
+)
+def test_misma_base_con_y_sin_pooler(escritura):
+    assert cprev.same_database(LECTURA, escritura) is None
+
+
+@pytest.mark.parametrize(
+    "escritura, que",
+    [
+        ("postgresql://dueno:y@ep-otra.eu.aws.neon.tech/neondb", "host"),
+        ("postgresql://dueno:y@ep-base.eu.aws.neon.tech/otra", "base"),
+    ],
+)
+def test_otra_base_se_detecta(escritura, que):
+    motivo = cprev.same_database(LECTURA, escritura)
+    assert motivo and que in motivo.lower()
+    # The message must not leak the passwords.
+    assert ":x@" not in motivo and ":y@" not in motivo
+
+
+@pytest.mark.parametrize(
+    "escritura",
+    [
+        "postgresql://dueno@ep-otra.eu.aws.neon.tech/neondb",
+        "postgresql://dueno@ep-base.eu.aws.neon.tech/otra",
+    ],
+)
+def test_aplicar_contra_otra_base_aborta_sin_modelo_ni_escritura(
+    entorno, fakedb, capsys, escritura
+):
+    entorno.setenv("DATABASE_URL_OWNER", escritura)
+
+    def no_me_llames():
+        raise AssertionError("no se carga el modelo contra dos bases distintas")
+
+    entorno.setattr(cprev, "_local_predictor", no_me_llames)
+    base = Base(fakedb)
+    assert correr(base, entorno, "--aplicar") == 1
+    assert not [ro for _d, ro in base.conexiones if not ro], base.conexiones
+    assert base.escrituras() == []
+    assert "misma base" in capsys.readouterr().out.lower()
+
+
+def test_en_seco_no_compara_bases(entorno, fakedb):
+    entorno.setenv("DATABASE_URL_OWNER", "postgresql://dueno@ep-otra.eu.aws.neon.tech/x")
+    assert correr(Base(fakedb), entorno) == 0
+
+
+def test_fallo_total_con_previa_vieja_no_dice_que_la_borra(entorno, fakedb, capsys):
+    filas = list(FILAS)
+    filas[2] = fila(30003, 1110, 105, 106, previa=AHORA - timedelta(days=3), **SABADO)
+    entorno.setattr(
+        cprev,
+        "_local_predictor",
+        lambda: (predictor_falso({30001, 30003, 30040}), None),
+    )
+    base = Base(fakedb, filas=filas)
+    assert correr(base, entorno, "--aplicar") == 1
+    salida = capsys.readouterr().out
+    assert "se borra" not in salida.lower(), salida
+    assert "36 h" in salida
+    assert base.escrituras() == []
 
 
 def test_la_congelada_nunca_se_toca(entorno, fakedb):
