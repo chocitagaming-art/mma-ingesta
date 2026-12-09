@@ -58,6 +58,9 @@ NAME_ALIASES: dict[str, str] = {
     "ian garry": "Ian Machado Garry",
     "marco tulio silva": "Marco Tulio",
     "enrique hecher sosa": "Hecher Sosa",
+    # UFC 335 (12-dec-2026), fight 21458: the API's full given name scores
+    # 0.786 against the "Chris" we store, so the bout went unpriced.
+    "christopher ewert": "Chris Ewert",
 }
 
 
