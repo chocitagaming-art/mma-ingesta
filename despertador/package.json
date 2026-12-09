@@ -1,0 +1,9 @@
+{
+  "name": "mma-despertador",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Worker that wakes up the live sentinel, face-offs and weigh-ins workflows on time",
+  "scripts": {
+    "test": "node --test"
+  }
+}

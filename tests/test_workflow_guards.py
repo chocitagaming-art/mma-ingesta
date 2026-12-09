@@ -663,3 +663,81 @@ def test_nadie_cita_notify_on_failure_por_numero_de_linea():
         + "\nCitalo por nombre: el job `notify`, el job `cerrar`, el paso "
         "`Abrir o comentar Issue de fallo`, su `on: workflow_run: workflows:`..."
     )
+
+
+# ------------------------------- 8. lo que el despertador de Cloudflare dispara
+#
+# `despertador/worker.js` (x-i11) lanza workflows de este repo por
+# workflow_dispatch desde FUERA de GitHub, con su propio cron. Si alguien
+# renombra un workflow, o le pone un input obligatorio, el Worker empieza a
+# recibir 404 o 422 y nadie se entera hasta que falta un centinela un sabado.
+# Y nunca puede nombrar al bucle ni a la captura: eso solo lo decide el
+# centinela, despues de mirar si ya hay uno vivo.
+
+WORKER = RAIZ / "despertador" / "worker.js"
+NUNCA_DESDE_FUERA = {"live-event-loop.yml", "capture-live-samples.yml"}
+LO_QUE_DESPIERTA = {
+    "live-sentinel.yml",
+    "refresh-upcoming.yml",
+    "refresh-faceoffs.yml",
+    "refresh-weighins.yml",
+}
+
+
+def _workflows_que_nombra_el_worker() -> set[str]:
+    codigo = "\n".join(
+        linea
+        for linea in WORKER.read_text(encoding="utf-8").splitlines()
+        if not linea.lstrip().startswith(("//", "*", "/*"))
+    )
+    return set(re.findall(r"""["']([\w.-]+\.yml)["']""", codigo))
+
+
+def test_el_despertador_nombra_justo_sus_cuatro_workflows():
+    assert _workflows_que_nombra_el_worker() == LO_QUE_DESPIERTA
+
+
+def test_el_despertador_nunca_nombra_al_bucle_ni_a_la_captura():
+    prohibidos = _workflows_que_nombra_el_worker() & NUNCA_DESDE_FUERA
+    assert not prohibidos, (
+        f"despertador/worker.js nombra {sorted(prohibidos)}. El bucle y la "
+        "captura solo los lanza el centinela, tras contar los vivos: un "
+        "dispatch de fuera EXPULSA al relevo en cola (11-jul-2026)."
+    )
+
+
+@pytest.mark.parametrize("workflow", sorted(LO_QUE_DESPIERTA))
+def test_lo_que_despierta_el_worker_acepta_un_dispatch_sin_inputs(workflow):
+    """El Worker manda `{"ref": "main"}` y nada mas."""
+    assert workflow in _workflows_que_nombra_el_worker()
+    fichero = WORKFLOWS / workflow
+    assert fichero.is_file(), (
+        f"el despertador lanza {workflow} y ese fichero ya no existe: "
+        "renombralo tambien en despertador/worker.js y vuelve a desplegarlo."
+    )
+    datos = _yaml(fichero)
+    disparadores = datos.get("on", datos.get(True))
+    assert "workflow_dispatch" in disparadores, (
+        f"{workflow} ya no acepta workflow_dispatch: el despertador recibiria un 422."
+    )
+    entradas = (disparadores["workflow_dispatch"] or {}).get("inputs") or {}
+    obligatorias = [n for n, e in entradas.items() if (e or {}).get("required") is True]
+    assert not obligatorias, (
+        f"{workflow} tiene inputs obligatorios {obligatorias} y el despertador "
+        "no manda ninguno."
+    )
+    # Un dispatch extra encima de su cron no puede matar a la pasada en curso.
+    concurrencia = datos.get("concurrency") or {}
+    assert concurrencia.get("cancel-in-progress") is not True, (
+        f"{workflow} cancela la pasada en curso: un despertar a la vez que su cron la mataria."
+    )
+
+
+def test_las_previas_siguen_a_la_cartelera_sin_despertador():
+    """refresh-previews va detras de refresh-upcoming por workflow_run: el
+    despertador lanza la cartelera y las previas vienen solas."""
+    datos = _yaml(WORKFLOWS / "refresh-previews.yml")
+    disparadores = datos.get("on", datos.get(True))
+    assert "Refresh upcoming events" in disparadores["workflow_run"]["workflows"]
+    assert _yaml(WORKFLOWS / "refresh-upcoming.yml")["name"] == "Refresh upcoming events"
+

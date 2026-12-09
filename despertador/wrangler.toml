@@ -1,0 +1,41 @@
+# Despertador del centinela, la cartelera diaria, el careo y el pesaje (x-i11). Ver worker.js.
+#
+# SIN SECRETOS AQUI: este repo es publico. El token va con `wrangler secret put`.
+#
+# DESPLIEGUE (una vez, desde el PC, con el dueno delante):
+#   1. GitHub (cuenta chocitagaming-art) > Settings > Developer settings >
+#      Fine-grained tokens > Generate new token:
+#        - Repository access: Only select repositories > mma-ingesta
+#        - Permissions > Repository > Actions: Read and write (y NADA mas)
+#        - Expiration: 90 dias (apuntar la fecha de caducidad)
+#   2. cd despertador
+#      npx wrangler login                      (cuenta de Cloudflare del dueno)
+#      npx wrangler secret put GITHUB_DISPATCH_TOKEN   (pegar el token)
+#      npx wrangler deploy
+#   3. Antes de desplegar, mirar en el panel de Cloudflare los limites del plan
+#      gratuito para Cron Triggers (SIN CONFIRMAR; esto son 72 disparos al dia).
+#
+# VERIFICAR EJECUTANDO, NO MIRANDO (despues del deploy):
+#   - `npx wrangler tail` en un :00 y ver "despertador: live-sentinel.yml lanzado".
+#   - `gh run list -R chocitagaming-art/mma-ingesta -w live-sentinel.yml --limit 10`
+#     con runs de event=workflow_dispatch cada hora.
+#   - Al dia siguiente, `-w refresh-upcoming.yml` con un workflow_dispatch hacia
+#     las 06:00Z y, detras, refresh-previews.yml por workflow_run.
+#   - Primera noche de velada: mirar el despacho. Cada hora habra un centinela
+#     que llega a "Ya hay un bucle corriendo?" (previsto y blindado).
+#
+# Pruebas: `node --test` en esta carpeta (sin red).
+
+name = "mma-despertador"
+main = "worker.js"
+compatibility_date = "2025-09-01"
+
+# Sin URL publica: el Worker solo se despierta por el cron.
+workers_dev = false
+
+[triggers]
+# Cada 20 min; planDeDisparos() decide que toca en cada disparo.
+crons = ["*/20 * * * *"]
+
+[observability]
+enabled = true

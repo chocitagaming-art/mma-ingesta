@@ -1,0 +1,4 @@
+# Wrangler's local state and local secrets: never in this public repo.
+.wrangler/
+.dev.vars*
+node_modules/
