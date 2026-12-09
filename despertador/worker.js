@@ -14,7 +14,12 @@
 //   - refresh-weighins.yml  every hour in that same window.
 // All three accept a dispatch without inputs and then behave like their cron.
 // All three have `concurrency` with cancel-in-progress: false, so a late GitHub
-// cron on top of a dispatch is one more idempotent pass.
+// cron on top of a dispatch is one more idempotent pass. ACCEPTED (Codex,
+// 9-dic): GitHub keeps ONE pending run per group, so a manual refresh-upcoming
+// with `forzar_evento` that is still PENDING behind a running pass can be
+// replaced by a later automatic one. That run shows as "cancelled" in
+// `gh run list -w refresh-upcoming.yml`: if so, launch the manual one again
+// once the group is idle. Never launch a forced one around 06:00Z.
 //
 // NOT THE SENTINEL (yet): waking live-sentinel.yml every hour was the first
 // design (a0e8711). Codex (9-dic-2026) pointed at a race that already exists

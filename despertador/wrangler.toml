@@ -1,4 +1,5 @@
-# Despertador del centinela, la cartelera diaria, el careo y el pesaje (x-i11). Ver worker.js.
+# Despertador de la cartelera diaria, el careo y el pesaje (x-i11). Ver worker.js.
+# (El centinela NO, de momento: ver el comentario de worker.js.)
 #
 # SIN SECRETOS AQUI: este repo es publico. El token va con `wrangler secret put`.
 #
@@ -12,17 +13,18 @@
 #      npx wrangler login                      (cuenta de Cloudflare del dueno)
 #      npx wrangler secret put GITHUB_DISPATCH_TOKEN   (pegar el token)
 #      npx wrangler deploy
-#   3. Antes de desplegar, mirar en el panel de Cloudflare los limites del plan
-#      gratuito para Cron Triggers (SIN CONFIRMAR; esto son 72 disparos al dia).
+#   3. Un solo Cron Trigger (72 disparos al dia, casi todos sin nada que lanzar).
+#   Desplegado el 9-dic-2026 (version e5437eba), token mma-despertador de
+#   chocitagaming-art: caduca el 9-mar-2027. Antes, otro token y `secret put`.
 #
 # VERIFICAR EJECUTANDO, NO MIRANDO (despues del deploy):
-#   - `npx wrangler tail` en un :00 y ver "despertador: live-sentinel.yml lanzado".
-#   - `gh run list -R chocitagaming-art/mma-ingesta -w live-sentinel.yml --limit 10`
-#     con runs de event=workflow_dispatch cada hora.
-#   - Al dia siguiente, `-w refresh-upcoming.yml` con un workflow_dispatch hacia
-#     las 06:00Z y, detras, refresh-previews.yml por workflow_run.
-#   - Primera noche de velada: mirar el despacho. Cada hora habra un centinela
-#     que llega a "Ya hay un bucle corriendo?" (previsto y blindado).
+#   - Cada dia: `gh run list -R chocitagaming-art/mma-ingesta -w refresh-upcoming.yml`
+#     con un run event=workflow_dispatch hacia las 06:00Z y, detras,
+#     `-w refresh-previews.yml` con event=workflow_run.
+#   - Viernes de velada desde las 16:00Z: refresh-faceoffs.yml cada 20 min y
+#     refresh-weighins.yml cada hora, event=workflow_dispatch.
+#   - Un fallo de dispatch sale como ejecucion fallida del cron en el panel del
+#     Worker (Logs), con el workflow y el HTTP, nunca el token.
 #
 # Pruebas: `node --test` en esta carpeta (sin red).
 

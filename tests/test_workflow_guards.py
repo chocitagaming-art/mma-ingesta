@@ -682,10 +682,12 @@ NUNCA_DESDE_FUERA = {
     "capture-live-samples.yml",
     "live-sentinel.yml",
 }
+# Con su grupo de concurrencia FIJO: un grupo que dependa del evento (p. ej.
+# github.event_name) separaria el despertar de su cron y correrian a la vez.
 LO_QUE_DESPIERTA = {
-    "refresh-upcoming.yml",
-    "refresh-faceoffs.yml",
-    "refresh-weighins.yml",
+    "refresh-upcoming.yml": "refresh-upcoming",
+    "refresh-faceoffs.yml": "match-faceoffs",
+    "refresh-weighins.yml": "refresh-weighins",
 }
 
 
@@ -699,7 +701,7 @@ def _workflows_que_nombra_el_worker() -> set[str]:
 
 
 def test_el_despertador_nombra_justo_sus_tres_workflows():
-    assert _workflows_que_nombra_el_worker() == LO_QUE_DESPIERTA
+    assert _workflows_que_nombra_el_worker() == set(LO_QUE_DESPIERTA)
 
 
 def test_el_despertador_nunca_nombra_al_bucle_la_captura_ni_el_centinela():
@@ -737,9 +739,10 @@ def test_lo_que_despierta_el_worker_acepta_un_dispatch_sin_inputs(workflow):
     # grupo propio y cancel-in-progress: false ESCRITO (ni ausente ni una
     # expresion que pueda valer true).
     concurrencia = datos.get("concurrency")
-    assert isinstance(concurrencia, dict) and concurrencia.get("group"), (
-        f"{workflow} no tiene grupo de concurrencia: un despertar y su cron "
-        "correrian a la vez."
+    assert isinstance(concurrencia, dict), f"{workflow} sin concurrency"
+    assert concurrencia.get("group") == LO_QUE_DESPIERTA[workflow], (
+        f"{workflow} no tiene su grupo de concurrencia fijo: un despertar y su "
+        "cron podrian correr a la vez."
     )
     assert concurrencia.get("cancel-in-progress") is False, (
         f"{workflow} no fija cancel-in-progress: false; un despertar a la vez "
@@ -756,9 +759,10 @@ def test_las_previas_siguen_a_la_cartelera_sin_despertador():
     tras = disparadores["workflow_run"]
     assert "Refresh upcoming events" in tras["workflows"]
     assert tras.get("types") == ["completed"]
-    ramas = tras.get("branches")
-    assert ramas is None or "main" in ramas
-    assert "branches-ignore" not in tras or "main" not in tras["branches-ignore"]
+    # Sin filtros de rama, o solo main: un patron (p. ej. '!m*' o
+    # branches-ignore: ['*']) podria dejar fuera a main sin que se note.
+    assert "branches-ignore" not in tras
+    assert tras.get("branches") in (None, ["main"])
     cartelera = _yaml(WORKFLOWS / "refresh-upcoming.yml")
     assert cartelera["name"] == "Refresh upcoming events"
 
