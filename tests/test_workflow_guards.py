@@ -670,14 +670,19 @@ def test_nadie_cita_notify_on_failure_por_numero_de_linea():
 # `despertador/worker.js` (x-i11) lanza workflows de este repo por
 # workflow_dispatch desde FUERA de GitHub, con su propio cron. Si alguien
 # renombra un workflow, o le pone un input obligatorio, el Worker empieza a
-# recibir 404 o 422 y nadie se entera hasta que falta un centinela un sabado.
+# recibir 404 o 422 y nadie se entera hasta que falta una cartelera o un careo.
 # Y nunca puede nombrar al bucle ni a la captura: eso solo lo decide el
-# centinela, despues de mirar si ya hay uno vivo.
+# centinela, despues de mirar si ya hay uno vivo. El centinela tampoco, de
+# momento: su cuenta de vivos y su dispatch van en dos pasos (Codex, 9-dic) y
+# despertarlo cada hora multiplicaria esa carrera.
 
 WORKER = RAIZ / "despertador" / "worker.js"
-NUNCA_DESDE_FUERA = {"live-event-loop.yml", "capture-live-samples.yml"}
-LO_QUE_DESPIERTA = {
+NUNCA_DESDE_FUERA = {
+    "live-event-loop.yml",
+    "capture-live-samples.yml",
     "live-sentinel.yml",
+}
+LO_QUE_DESPIERTA = {
     "refresh-upcoming.yml",
     "refresh-faceoffs.yml",
     "refresh-weighins.yml",
@@ -693,16 +698,18 @@ def _workflows_que_nombra_el_worker() -> set[str]:
     return set(re.findall(r"""["']([\w.-]+\.yml)["']""", codigo))
 
 
-def test_el_despertador_nombra_justo_sus_cuatro_workflows():
+def test_el_despertador_nombra_justo_sus_tres_workflows():
     assert _workflows_que_nombra_el_worker() == LO_QUE_DESPIERTA
 
 
-def test_el_despertador_nunca_nombra_al_bucle_ni_a_la_captura():
+def test_el_despertador_nunca_nombra_al_bucle_la_captura_ni_el_centinela():
     prohibidos = _workflows_que_nombra_el_worker() & NUNCA_DESDE_FUERA
     assert not prohibidos, (
         f"despertador/worker.js nombra {sorted(prohibidos)}. El bucle y la "
         "captura solo los lanza el centinela, tras contar los vivos: un "
-        "dispatch de fuera EXPULSA al relevo en cola (11-jul-2026)."
+        "dispatch de fuera EXPULSA al relevo en cola (11-jul-2026). Y el "
+        "centinela cuenta y lanza en dos pasos: no se despierta desde fuera "
+        "hasta cerrar esa carrera."
     )
 
 
@@ -726,18 +733,32 @@ def test_lo_que_despierta_el_worker_acepta_un_dispatch_sin_inputs(workflow):
         f"{workflow} tiene inputs obligatorios {obligatorias} y el despertador "
         "no manda ninguno."
     )
-    # Un dispatch extra encima de su cron no puede matar a la pasada en curso.
-    concurrencia = datos.get("concurrency") or {}
-    assert concurrencia.get("cancel-in-progress") is not True, (
-        f"{workflow} cancela la pasada en curso: un despertar a la vez que su cron la mataria."
+    # Un dispatch extra encima de su cron no puede matar a la pasada en curso:
+    # grupo propio y cancel-in-progress: false ESCRITO (ni ausente ni una
+    # expresion que pueda valer true).
+    concurrencia = datos.get("concurrency")
+    assert isinstance(concurrencia, dict) and concurrencia.get("group"), (
+        f"{workflow} no tiene grupo de concurrencia: un despertar y su cron "
+        "correrian a la vez."
+    )
+    assert concurrencia.get("cancel-in-progress") is False, (
+        f"{workflow} no fija cancel-in-progress: false; un despertar a la vez "
+        "que su cron podria matar la pasada en curso."
     )
 
 
 def test_las_previas_siguen_a_la_cartelera_sin_despertador():
     """refresh-previews va detras de refresh-upcoming por workflow_run: el
-    despertador lanza la cartelera y las previas vienen solas."""
+    despertador lanza la cartelera y las previas vienen solas, y solo cuando
+    la cartelera TERMINA (con requested se calcularian con la de ayer)."""
     datos = _yaml(WORKFLOWS / "refresh-previews.yml")
     disparadores = datos.get("on", datos.get(True))
-    assert "Refresh upcoming events" in disparadores["workflow_run"]["workflows"]
-    assert _yaml(WORKFLOWS / "refresh-upcoming.yml")["name"] == "Refresh upcoming events"
+    tras = disparadores["workflow_run"]
+    assert "Refresh upcoming events" in tras["workflows"]
+    assert tras.get("types") == ["completed"]
+    ramas = tras.get("branches")
+    assert ramas is None or "main" in ramas
+    assert "branches-ignore" not in tras or "main" not in tras["branches-ignore"]
+    cartelera = _yaml(WORKFLOWS / "refresh-upcoming.yml")
+    assert cartelera["name"] == "Refresh upcoming events"
 

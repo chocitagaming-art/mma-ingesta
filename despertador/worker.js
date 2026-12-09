@@ -1,32 +1,35 @@
 // Despertador: a Cloudflare Worker with a Cron Trigger that wakes up three
 // GitHub Actions workflows of this repo on time, via workflow_dispatch.
 //
-// WHY: GitHub's scheduler serves the hourly cron of live-sentinel.yml when it
-// wants. Measured with `gh run list` from 22-nov to 1-dic-2026: 1 to 4 runs a
-// day out of 24 requested, with gaps of 6 to 14 h. The sentinel only looks 5 h
-// ahead (it cannot look further: SUENO_MAXIMO_MINUTOS = 300), so on a fight
-// night it is likely that no sentinel lands in its window. A workflow_dispatch,
-// on the other hand, starts within seconds (verified 26-jul, run 30203474005).
+// WHY: GitHub's scheduler serves our crons when it wants. refresh-upcoming.yml
+// (cron 06:00Z) has arrived 7 to 13 h late every day since November, and some
+// days not at all (1-dic; 9-dic-2026, still missing at 19:30Z). The face-off
+// and weigh-in crons of a fight week suffer the same. A workflow_dispatch, on
+// the other hand, starts within seconds (verified 26-jul, run 30203474005).
 //
 // WHAT IT FIRES (and nothing else, see PERMITIDOS):
-//   - live-sentinel.yml     once an hour, every day.
-//   - refresh-upcoming.yml  once a day, in the 06:00Z slot (its own GitHub cron
-//                           has arrived 7 to 13 h late since November and some
-//                           days not at all: 9-dic-2026). refresh-previews.yml
+//   - refresh-upcoming.yml  once a day, in the 06:00Z slot. refresh-previews.yml
 //                           follows it by workflow_run, so it needs no dispatch.
 //   - refresh-faceoffs.yml  every 20 min from Friday 16:00Z to Saturday 04:00Z.
 //   - refresh-weighins.yml  every hour in that same window.
-// All four accept a dispatch without inputs and then behave like their cron.
-// All four have `concurrency` with cancel-in-progress: false (a late GitHub
-// cron on top of the dispatch is one more idempotent pass), and the sentinel
-// checks for a live loop or capture AFTER sleeping, so an extra wake-up never
-// launches the live loop twice. The Worker NEVER dispatches live-event-loop.yml
-// or capture-live-samples.yml: only the sentinel decides that.
+// All three accept a dispatch without inputs and then behave like their cron.
+// All three have `concurrency` with cancel-in-progress: false, so a late GitHub
+// cron on top of a dispatch is one more idempotent pass.
+//
+// NOT THE SENTINEL (yet): waking live-sentinel.yml every hour was the first
+// design (a0e8711). Codex (9-dic-2026) pointed at a race that already exists
+// with GitHub's own cron: the sentinel counts the live runs and dispatches the
+// loop in two separate steps, so a relay queued in between can be displaced
+// (the 11-jul-2026 trap). Waking it 24 times a day multiplies that window, so
+// it stays out until that race is closed (B90 territory). Until then, on fight
+// night the sentinel is launched by hand if none is running (OPERACIONES §5).
+// The Worker NEVER dispatches live-event-loop.yml or capture-live-samples.yml.
 //
 // SECRET: GITHUB_DISPATCH_TOKEN, a fine-grained token limited to the
 // mma-ingesta repo with "Actions: read and write" and nothing else, stored with
 // `wrangler secret put GITHUB_DISPATCH_TOKEN`. Never in this file or in
-// wrangler.toml (this repo is public).
+// wrangler.toml (this repo is public). Logs never carry GitHub's error body or
+// an exception message: only the workflow, the HTTP status and a fixed category.
 //
 // Deploy and verification steps are at the top of wrangler.toml.
 
@@ -35,13 +38,12 @@ export const REF = "main";
 // The only identity this project uses with third parties. Never an email.
 export const USER_AGENT = "MMAStatusBot/1.0 (+https://mmastatus.app)";
 
-const CENTINELA = "live-sentinel.yml";
 const CARTELERA = "refresh-upcoming.yml";
 const CAREOS = "refresh-faceoffs.yml";
 const PESAJES = "refresh-weighins.yml";
 
 // Whitelist: dispararWorkflow refuses anything that is not here.
-export const PERMITIDOS = Object.freeze([CENTINELA, CARTELERA, CAREOS, PESAJES]);
+export const PERMITIDOS = Object.freeze([CARTELERA, CAREOS, PESAJES]);
 
 const VIERNES = 5;
 const SABADO = 6;
@@ -71,7 +73,6 @@ function enVentanaDeVelada(fecha) {
 export function planDeDisparos(fecha) {
   const primeraDeLaHora = fecha.getUTCMinutes() < 20;
   const plan = [];
-  if (primeraDeLaHora) plan.push(CENTINELA);
   if (primeraDeLaHora && fecha.getUTCHours() === HORA_CARTELERA) plan.push(CARTELERA);
   if (enVentanaDeVelada(fecha)) {
     plan.push(CAREOS);
@@ -82,11 +83,13 @@ export function planDeDisparos(fecha) {
 
 /**
  * POST one workflow_dispatch. Never throws: returns {workflow, ok, status?, error?}.
- * GitHub answers 204 No Content when it accepts the dispatch.
+ * GitHub answers 204 No Content when it accepts the dispatch. `error` is always
+ * a fixed category (plus the status): never a response body or an exception
+ * message, which could carry a credential into the logs.
  */
 export async function dispararWorkflow(workflow, token, fetchFn) {
   if (!PERMITIDOS.includes(workflow)) {
-    return { workflow, ok: false, error: `${workflow} no esta en la lista blanca` };
+    return { workflow, ok: false, error: "fuera de la lista blanca" };
   }
   const url = `https://api.github.com/repos/${REPO}/actions/workflows/${workflow}/dispatches`;
   try {
@@ -103,11 +106,10 @@ export async function dispararWorkflow(workflow, token, fetchFn) {
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     if (respuesta.status === 204) return { workflow, ok: true, status: 204 };
-    // GitHub's error body is a short JSON message; it never echoes the token.
-    const detalle = (await respuesta.text().catch(() => "")).slice(0, 300);
-    return { workflow, ok: false, status: respuesta.status, error: `HTTP ${respuesta.status} ${detalle}`.trim() };
+    return { workflow, ok: false, status: respuesta.status, error: `rechazado por GitHub (HTTP ${respuesta.status})` };
   } catch (e) {
-    return { workflow, ok: false, error: String(e && e.message ? e.message : e) };
+    const tiempo = e && (e.name === "TimeoutError" || e.name === "AbortError");
+    return { workflow, ok: false, error: tiempo ? "sin respuesta a tiempo" : "fallo de red" };
   }
 }
 
@@ -135,10 +137,25 @@ export async function despertar(fecha, env, fetchFn, log = console) {
   return resultados;
 }
 
+/**
+ * Wake up and, if any dispatch failed, reject AFTER trying them all, so
+ * Cloudflare marks the cron run as failed instead of green. The message only
+ * names workflows and fixed categories.
+ */
+export async function despertarOFallar(fecha, env, fetchFn, log = console) {
+  const resultados = await despertar(fecha, env, fetchFn, log);
+  const fallos = resultados.filter((r) => !r.ok);
+  if (fallos.length > 0) {
+    throw new Error(`despertador: ${fallos.length} de ${resultados.length} sin lanzar: ` +
+      fallos.map((r) => `${r.workflow} (${r.error})`).join(", "));
+  }
+  return resultados;
+}
+
 export default {
   async scheduled(controller, env, ctx) {
     // Workers can throw "Illegal invocation" on a detached `fetch`: wrap it.
     const fetchFn = (url, init) => fetch(url, init);
-    ctx.waitUntil(despertar(new Date(controller.scheduledTime), env, fetchFn));
+    ctx.waitUntil(despertarOFallar(new Date(controller.scheduledTime), env, fetchFn));
   },
 };

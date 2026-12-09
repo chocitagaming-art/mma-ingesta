@@ -8,6 +8,7 @@ import worker, {
   REPO,
   USER_AGENT,
   despertar,
+  despertarOFallar,
   dispararWorkflow,
   planDeDisparos,
 } from "./worker.js";
@@ -19,6 +20,7 @@ const PESAJES = "refresh-weighins.yml";
 
 // 1-dic-2026 is a Tuesday; the fight week is Friday 4 and Saturday 5.
 const utc = (iso) => new Date(`${iso}Z`);
+const SECRETO = "secreto-de-prueba";
 
 function fetchFalso(respuestas = {}) {
   const llamadas = [];
@@ -26,8 +28,14 @@ function fetchFalso(respuestas = {}) {
     llamadas.push({ url, init });
     const workflow = url.split("/workflows/")[1]?.split("/")[0];
     const estado = respuestas[workflow] ?? 204;
-    if (estado === "red") throw new TypeError("network down");
-    return new Response(estado === 204 ? null : "boom", { status: estado });
+    if (estado === "red") throw new TypeError(`network down, token ${SECRETO}`);
+    if (estado === "tiempo") {
+      const e = new Error(`timed out with ${SECRETO}`);
+      e.name = "TimeoutError";
+      throw e;
+    }
+    // A hostile body that echoes the credential: it must never reach a log.
+    return new Response(estado === 204 ? null : `{"message":"bad ${SECRETO}"}`, { status: estado });
   };
   return { fn, llamadas };
 }
@@ -41,101 +49,81 @@ function logFalso() {
   };
 }
 
-const ENV = { GITHUB_DISPATCH_TOKEN: "secreto-de-prueba" };
+const ENV = { GITHUB_DISPATCH_TOKEN: SECRETO };
+
+function semana() {
+  // The 504 twenty-minute slots of a whole week, Monday 30-nov 00:00Z onwards.
+  const inicio = utc("2026-11-30T00:00:00").getTime();
+  return Array.from({ length: 7 * 24 * 3 }, (_, i) => new Date(inicio + i * 20 * 60 * 1000));
+}
 
 // ---------------------------------------------------------------- the plan
 
-test("plan_martes_10h_solo_centinela", () => {
-  assert.deepEqual(planDeDisparos(utc("2026-12-01T10:05:00")), [CENTINELA]);
+test("plan_martes_fuera_de_las_06Z_no_lanza_nada", () => {
+  assert.deepEqual(planDeDisparos(utc("2026-12-01T10:05:00")), []);
   assert.deepEqual(planDeDisparos(utc("2026-12-01T10:25:00")), []);
-  assert.deepEqual(planDeDisparos(utc("2026-12-01T10:45:00")), []);
-});
-
-test("plan_viernes_ventana", () => {
-  assert.deepEqual(planDeDisparos(utc("2026-12-04T15:40:00")), []);
-  assert.deepEqual(planDeDisparos(utc("2026-12-04T16:00:00")), [CENTINELA, CAREOS, PESAJES]);
-  assert.deepEqual(planDeDisparos(utc("2026-12-04T16:20:00")), [CAREOS]);
-  assert.deepEqual(planDeDisparos(utc("2026-12-04T16:40:00")), [CAREOS]);
-  assert.deepEqual(planDeDisparos(utc("2026-12-04T17:00:00")), [CENTINELA, CAREOS, PESAJES]);
-  // The window crosses midnight into Saturday.
-  assert.deepEqual(planDeDisparos(utc("2026-12-05T00:00:00")), [CENTINELA, CAREOS, PESAJES]);
-  assert.deepEqual(planDeDisparos(utc("2026-12-05T03:40:00")), [CAREOS]);
-});
-
-test("plan_sabado_0400Z_cierra_la_ventana", () => {
-  assert.deepEqual(planDeDisparos(utc("2026-12-05T04:00:00")), [CENTINELA]);
-  assert.deepEqual(planDeDisparos(utc("2026-12-05T04:20:00")), []);
-  // Saturday evening (the fights themselves): only the sentinel, hourly.
-  assert.deepEqual(planDeDisparos(utc("2026-12-05T22:00:00")), [CENTINELA]);
-});
-
-test("plan_tolera_que_el_cron_llegue_unos_segundos_tarde", () => {
-  assert.deepEqual(planDeDisparos(utc("2026-12-01T10:00:37")), [CENTINELA]);
-  assert.deepEqual(planDeDisparos(utc("2026-12-01T10:19:59")), [CENTINELA]);
-});
-
-test("nunca_lanza_bucle_ni_captura", () => {
-  // The 504 twenty-minute slots of a whole week, Monday 00:00Z onwards.
-  const inicio = utc("2026-11-30T00:00:00").getTime();
-  const vistos = new Set();
-  for (let i = 0; i < 7 * 24 * 3; i++) {
-    for (const wf of planDeDisparos(new Date(inicio + i * 20 * 60 * 1000))) {
-      vistos.add(wf);
-    }
-  }
-  assert.ok(!vistos.has("live-event-loop.yml"));
-  assert.ok(!vistos.has("capture-live-samples.yml"));
-  assert.deepEqual([...vistos].sort(), [...PERMITIDOS].sort());
-  assert.ok(!PERMITIDOS.includes("live-event-loop.yml"));
-  assert.ok(!PERMITIDOS.includes("capture-live-samples.yml"));
-  assert.ok(Object.isFrozen(PERMITIDOS));
-});
-
-test("el_centinela_suena_cada_hora_de_la_semana", () => {
-  const inicio = utc("2026-11-30T00:00:00").getTime();
-  let veces = 0;
-  for (let i = 0; i < 7 * 24 * 3; i++) {
-    if (planDeDisparos(new Date(inicio + i * 20 * 60 * 1000)).includes(CENTINELA)) veces++;
-  }
-  assert.equal(veces, 7 * 24);
+  assert.deepEqual(planDeDisparos(utc("2026-12-01T05:40:00")), []);
 });
 
 test("plan_cartelera_una_vez_al_dia_a_las_06Z", () => {
   // Wednesday 9-dic-2026: GitHub's own 06:00Z cron had not run by 19:30Z.
-  assert.deepEqual(planDeDisparos(utc("2026-12-09T06:00:00")), [CENTINELA, CARTELERA]);
-  assert.deepEqual(planDeDisparos(utc("2026-12-09T06:19:59")), [CENTINELA, CARTELERA]);
+  assert.deepEqual(planDeDisparos(utc("2026-12-09T06:00:00")), [CARTELERA]);
+  assert.deepEqual(planDeDisparos(utc("2026-12-09T06:00:37")), [CARTELERA]);
+  assert.deepEqual(planDeDisparos(utc("2026-12-09T06:19:59")), [CARTELERA]);
   assert.deepEqual(planDeDisparos(utc("2026-12-09T06:20:00")), []);
-  assert.deepEqual(planDeDisparos(utc("2026-12-09T05:40:00")), []);
-  assert.deepEqual(planDeDisparos(utc("2026-12-09T07:00:00")), [CENTINELA]);
-  // Saturday 06:00Z is outside the fight-week window: sentinel and card only.
-  assert.deepEqual(planDeDisparos(utc("2026-12-12T06:00:00")), [CENTINELA, CARTELERA]);
+  assert.deepEqual(planDeDisparos(utc("2026-12-09T07:00:00")), []);
+  // Saturday 06:00Z is outside the fight-week window: only the card.
+  assert.deepEqual(planDeDisparos(utc("2026-12-12T06:00:00")), [CARTELERA]);
 });
 
-test("la_cartelera_suena_una_vez_cada_dia_de_la_semana", () => {
-  const inicio = utc("2026-11-30T00:00:00").getTime();
-  const dias = [];
-  for (let i = 0; i < 7 * 24 * 3; i++) {
-    const fecha = new Date(inicio + i * 20 * 60 * 1000);
-    if (planDeDisparos(fecha).includes(CARTELERA)) dias.push(fecha.toISOString());
+test("plan_viernes_ventana", () => {
+  assert.deepEqual(planDeDisparos(utc("2026-12-04T15:40:00")), []);
+  assert.deepEqual(planDeDisparos(utc("2026-12-04T16:00:00")), [CAREOS, PESAJES]);
+  assert.deepEqual(planDeDisparos(utc("2026-12-04T16:20:00")), [CAREOS]);
+  assert.deepEqual(planDeDisparos(utc("2026-12-04T16:40:00")), [CAREOS]);
+  assert.deepEqual(planDeDisparos(utc("2026-12-04T17:00:00")), [CAREOS, PESAJES]);
+  // The window crosses midnight into Saturday.
+  assert.deepEqual(planDeDisparos(utc("2026-12-05T00:00:00")), [CAREOS, PESAJES]);
+  assert.deepEqual(planDeDisparos(utc("2026-12-05T03:40:00")), [CAREOS]);
+});
+
+test("plan_sabado_0400Z_cierra_la_ventana", () => {
+  assert.deepEqual(planDeDisparos(utc("2026-12-05T04:00:00")), []);
+  assert.deepEqual(planDeDisparos(utc("2026-12-05T04:20:00")), []);
+  // Saturday evening (the fights themselves): nothing at all from outside.
+  assert.deepEqual(planDeDisparos(utc("2026-12-05T22:00:00")), []);
+});
+
+test("nunca_lanza_centinela_bucle_ni_captura", () => {
+  const vistos = new Set();
+  for (const fecha of semana()) for (const wf of planDeDisparos(fecha)) vistos.add(wf);
+  for (const prohibido of [CENTINELA, "live-event-loop.yml", "capture-live-samples.yml"]) {
+    assert.ok(!vistos.has(prohibido), prohibido);
+    assert.ok(!PERMITIDOS.includes(prohibido), prohibido);
   }
-  assert.equal(dias.length, 7);
-  for (const d of dias) assert.match(d, /T06:00:00\.000Z$/);
+  assert.deepEqual([...vistos].sort(), [...PERMITIDOS].sort());
+  assert.ok(Object.isFrozen(PERMITIDOS));
 });
 
-test("dispatch_de_la_cartelera_va_sin_inputs", async () => {
-  const { fn, llamadas } = fetchFalso();
-  const resultado = await dispararWorkflow(CARTELERA, "secreto-de-prueba", fn);
-  assert.equal(resultado.ok, true);
-  assert.match(llamadas[0].url, /refresh-upcoming\.yml\/dispatches$/);
-  // Never forzar_evento: that input is only for a human who saw a real drop.
-  assert.deepEqual(JSON.parse(llamadas[0].init.body), { ref: "main" });
+test("recuento_de_una_semana", () => {
+  const cuenta = { [CARTELERA]: 0, [CAREOS]: 0, [PESAJES]: 0 };
+  const horasCartelera = [];
+  for (const fecha of semana()) {
+    for (const wf of planDeDisparos(fecha)) {
+      cuenta[wf]++;
+      if (wf === CARTELERA) horasCartelera.push(fecha.toISOString());
+    }
+  }
+  // 7 cards; Friday 16Z-24Z + Saturday 0Z-4Z = 12 hours: 36 face-offs, 12 weigh-ins.
+  assert.deepEqual(cuenta, { [CARTELERA]: 7, [CAREOS]: 36, [PESAJES]: 12 });
+  for (const h of horasCartelera) assert.match(h, /T06:00:00\.000Z$/);
 });
 
 // ------------------------------------------------------------ the dispatch
 
 test("dispatch_usa_la_identidad_y_el_repo", async () => {
   const { fn, llamadas } = fetchFalso();
-  const resultado = await dispararWorkflow(CENTINELA, "secreto-de-prueba", fn);
+  const resultado = await dispararWorkflow(CARTELERA, SECRETO, fn);
 
   assert.equal(resultado.ok, true);
   assert.equal(llamadas.length, 1);
@@ -143,13 +131,14 @@ test("dispatch_usa_la_identidad_y_el_repo", async () => {
   assert.equal(REPO, "chocitagaming-art/mma-ingesta");
   assert.equal(
     url,
-    "https://api.github.com/repos/chocitagaming-art/mma-ingesta/actions/workflows/live-sentinel.yml/dispatches",
+    "https://api.github.com/repos/chocitagaming-art/mma-ingesta/actions/workflows/refresh-upcoming.yml/dispatches",
   );
   assert.equal(init.method, "POST");
+  // Never forzar_evento: that input is only for a human who saw a real drop.
   assert.deepEqual(JSON.parse(init.body), { ref: "main" });
   assert.equal(USER_AGENT, "MMAStatusBot/1.0 (+https://mmastatus.app)");
   assert.equal(init.headers["User-Agent"], USER_AGENT);
-  assert.equal(init.headers.Authorization, "Bearer secreto-de-prueba");
+  assert.equal(init.headers.Authorization, `Bearer ${SECRETO}`);
   for (const [nombre, valor] of Object.entries(init.headers)) {
     assert.ok(!String(valor).includes("@"), `no email in headers: ${nombre}`);
   }
@@ -157,8 +146,8 @@ test("dispatch_usa_la_identidad_y_el_repo", async () => {
 
 test("lista_blanca_impide_disparar_otro_workflow", async () => {
   const { fn, llamadas } = fetchFalso();
-  for (const wf of ["live-event-loop.yml", "capture-live-samples.yml", "../x.yml"]) {
-    const resultado = await dispararWorkflow(wf, "secreto-de-prueba", fn);
+  for (const wf of [CENTINELA, "live-event-loop.yml", "capture-live-samples.yml", "../x.yml"]) {
+    const resultado = await dispararWorkflow(wf, SECRETO, fn);
     assert.equal(resultado.ok, false);
     assert.match(resultado.error, /lista blanca/);
   }
@@ -173,33 +162,32 @@ test("un_fallo_de_github_no_corta_los_demas", async () => {
 
   assert.deepEqual(
     llamadas.map((l) => l.url.split("/workflows/")[1].split("/")[0]),
-    [CENTINELA, CAREOS, PESAJES],
+    [CAREOS, PESAJES],
   );
   assert.deepEqual(
     resultados.map((r) => [r.workflow, r.ok]),
-    [[CENTINELA, true], [CAREOS, false], [PESAJES, true]],
+    [[CAREOS, false], [PESAJES, true]],
   );
   assert.equal(lineas.error.length, 1);
-  assert.match(lineas.error[0], /refresh-faceoffs\.yml.*502/);
+  assert.match(lineas.error[0], /refresh-faceoffs\.yml.*HTTP 502/);
 });
 
 test("un_corte_de_red_tampoco_lanza_excepcion", async () => {
-  const { fn } = fetchFalso({ [CENTINELA]: "red" });
+  const { fn } = fetchFalso({ [CAREOS]: "red", [PESAJES]: "tiempo" });
   const { log, error, lineas } = logFalso();
 
   const resultados = await despertar(utc("2026-12-04T16:00:00"), ENV, fn, { log, error });
 
-  assert.equal(resultados.length, 3);
-  assert.equal(resultados[0].ok, false);
-  assert.equal(resultados[1].ok, true);
-  assert.match(lineas.error[0], /network down/);
+  assert.equal(resultados.length, 2);
+  assert.deepEqual(resultados.map((r) => r.error), ["fallo de red", "sin respuesta a tiempo"]);
+  assert.equal(lineas.error.length, 2);
 });
 
 test("sin_token_no_llama_a_github_y_lo_dice", async () => {
   const { fn, llamadas } = fetchFalso();
   const { log, error, lineas } = logFalso();
 
-  const resultados = await despertar(utc("2026-12-01T10:00:00"), {}, fn, { log, error });
+  const resultados = await despertar(utc("2026-12-01T06:00:00"), {}, fn, { log, error });
 
   assert.equal(llamadas.length, 0);
   assert.deepEqual(resultados.map((r) => r.ok), [false]);
@@ -213,32 +201,78 @@ test("hueco_sin_nada_que_lanzar_no_llama_a_github", async () => {
   assert.deepEqual(resultados, []);
 });
 
-test("el_token_nunca_sale_en_los_logs", async () => {
-  const { fn } = fetchFalso({ [CAREOS]: 401 });
-  const { log, error, lineas } = logFalso();
-  await despertar(utc("2026-12-04T16:00:00"), ENV, fn, { log, error });
-  for (const linea of [...lineas.info, ...lineas.error]) {
-    assert.ok(!linea.includes("secreto-de-prueba"), linea);
+test("el_token_nunca_sale_en_los_logs_ni_en_el_error", async () => {
+  // Every failure path, each one with the credential inside the body or the
+  // exception message (Codex, 9-dic): none may copy it anywhere.
+  for (const respuesta of [401, 422, "red", "tiempo"]) {
+    const { fn } = fetchFalso({ [CAREOS]: respuesta, [PESAJES]: respuesta });
+    const { log, error, lineas } = logFalso();
+    const resultados = await despertar(utc("2026-12-04T16:00:00"), ENV, fn, { log, error });
+    for (const linea of [...lineas.info, ...lineas.error, ...resultados.map((r) => JSON.stringify(r))]) {
+      assert.ok(!linea.includes(SECRETO), `${respuesta}: ${linea}`);
+    }
+    await assert.rejects(
+      despertarOFallar(utc("2026-12-04T16:00:00"), ENV, fn, logFalso()),
+      (e) => !e.message.includes(SECRETO),
+    );
   }
 });
 
-test("scheduled_usa_la_hora_del_cron_y_espera_al_trabajo", async () => {
+test("despertarOFallar_prueba_todos_y_despues_falla", async () => {
+  const { fn, llamadas } = fetchFalso({ [CAREOS]: 401 });
+  await assert.rejects(
+    despertarOFallar(utc("2026-12-04T16:00:00"), ENV, fn, logFalso()),
+    /1 de 2 sin lanzar: refresh-faceoffs\.yml \(rechazado por GitHub \(HTTP 401\)\)/,
+  );
+  // The failure did not stop the weigh-ins.
+  assert.equal(llamadas.length, 2);
+});
+
+test("despertarOFallar_en_verde_si_todo_entra", async () => {
+  const { fn } = fetchFalso();
+  const resultados = await despertarOFallar(utc("2026-12-09T06:00:00"), ENV, fn, logFalso());
+  assert.deepEqual(resultados.map((r) => [r.workflow, r.ok]), [[CARTELERA, true]]);
+});
+
+async function conFetchGlobal(estado, cuerpo) {
   const llamadas = [];
   const original = globalThis.fetch;
-  globalThis.fetch = async (url, init) => {
+  globalThis.fetch = async (url) => {
     llamadas.push(url);
-    return new Response(null, { status: 204 });
+    return new Response(null, { status: estado });
   };
   try {
-    const pendientes = [];
-    const ctx = { waitUntil: (p) => pendientes.push(p) };
-    const controller = { scheduledTime: utc("2026-12-01T10:00:00").getTime(), cron: "*/20 * * * *" };
-    await worker.scheduled(controller, ENV, ctx);
-    assert.equal(pendientes.length, 1);
-    await Promise.all(pendientes);
+    return await cuerpo(llamadas);
   } finally {
     globalThis.fetch = original;
   }
-  assert.equal(llamadas.length, 1);
-  assert.match(llamadas[0], /live-sentinel\.yml\/dispatches$/);
+}
+
+test("scheduled_usa_la_hora_del_cron_y_espera_al_trabajo", async () => {
+  await conFetchGlobal(204, async (llamadas) => {
+    const pendientes = [];
+    const ctx = { waitUntil: (p) => pendientes.push(p) };
+    const controller = { scheduledTime: utc("2026-12-01T06:00:00").getTime(), cron: "*/20 * * * *" };
+    await worker.scheduled(controller, ENV, ctx);
+    assert.equal(pendientes.length, 1);
+    await Promise.all(pendientes);
+    assert.equal(llamadas.length, 1);
+    assert.match(llamadas[0], /refresh-upcoming\.yml\/dispatches$/);
+  });
+});
+
+test("scheduled_marca_el_cron_en_rojo_si_un_dispatch_falla", async () => {
+  await conFetchGlobal(401, async () => {
+    const pendientes = [];
+    const ctx = { waitUntil: (p) => pendientes.push(p) };
+    const controller = { scheduledTime: utc("2026-12-01T06:00:00").getTime(), cron: "*/20 * * * *" };
+    const errores = console.error;
+    console.error = () => {};
+    try {
+      await worker.scheduled(controller, ENV, ctx);
+      await assert.rejects(pendientes[0], /refresh-upcoming\.yml/);
+    } finally {
+      console.error = errores;
+    }
+  });
 });
