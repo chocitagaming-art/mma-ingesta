@@ -34,6 +34,7 @@ pytestmark = pytest.mark.skipif(
 from src.scrapers.upcoming_events import (  # noqa: E402
     ParsedBout,
     ParsedEvent,
+    _parse_bouts,
     _write_event_bouts,
 )
 
@@ -55,6 +56,8 @@ CREATE TEMP TABLE fights (
     status TEXT,
     winner_id INTEGER,
     method TEXT,
+    odds_red NUMERIC,
+    odds_blue NUMERIC,
     updated_at TIMESTAMPTZ DEFAULT NOW(),
     UNIQUE (source, source_id),
     -- The two CHECKs of public.fights: a corner rule that breaks them rolls
@@ -488,3 +491,233 @@ def test_decided_bout_without_any_link_still_follows_the_card_names(conn):
     )
     _run(conn, [_bout("New Spelling", "Other One", "914", 1)], {})
     assert _fight(conn, fid)[:4] == (None, None, "New Spelling", "Other One")
+
+
+# ------------------------------- [i5] bouts without data-fmid are keyed by pair
+#
+# The old '<slug>#<order>' fallback named a SLOT: a reordered card or a dropped
+# bout made each '#N' row take another pairing (and its odds, prediction and
+# link). Event 1107 had 6 of 7 bouts like that. These go through _parse_bouts
+# so they exercise the real key, then through the real SQL.
+
+A, B, C = ("Ana Uno", "Bea Dos"), ("Cris Tres", "Dani Cuatro"), ("Eva Cinco", "Fe Seis")
+IDS = {"Ana Uno": 1, "Bea Dos": 2, "Cris Tres": 3, "Dani Cuatro": 4,
+       "Eva Cinco": 5, "Fe Seis": 6, "Gil Siete": 7}
+
+
+def _card_bouts(*pairs, fmids=None):
+    """Parse a ufc.com card (no data-fmid unless given) for event 'ufc-329'."""
+    from bs4 import BeautifulSoup
+
+    fmids = fmids or [""] * len(pairs)
+    html = "".join(
+        '<div class="c-listing-fight"'
+        + (f' data-fmid="{fmid}"' if fmid else "")
+        + f'><div class="c-listing-fight__corner-name--red">{red}</div>'
+        f'<div class="c-listing-fight__corner-name--blue">{blue}</div></div>'
+        for (red, blue), fmid in zip(pairs, fmids)
+    )
+    soup = BeautifulSoup(f"<html><body>{html}</body></html>", "html.parser")
+    return _parse_bouts(soup, "ufc-329")
+
+
+def _pairs_by_id(conn, event_id=7):
+    """{row id: (red_id, blue_id, status)} of the event."""
+    return {r[0]: (r[4], r[5], r[2]) for r in _rows(conn, event_id)}
+
+
+def _odds(conn, fight_id):
+    with conn.cursor() as cur:
+        cur.execute("SELECT odds_red, odds_blue FROM fights WHERE id = %s", (fight_id,))
+        row = cur.fetchone()
+        return tuple(None if v is None else float(v) for v in row)
+
+
+def test_reordered_card_without_fmid_keeps_every_pair(conn):
+    _run(conn, _card_bouts(A, B, C), IDS)
+    before = _pairs_by_id(conn)
+    counts = _run(conn, _card_bouts(B, A, C), IDS)
+    after = _pairs_by_id(conn)
+    assert len(after) == 3
+    assert after == before, f"a row changed pair: {before} -> {after}"
+    assert counts["bouts_cancelled"] == 0
+
+
+def test_dropped_bout_without_fmid_cancels_that_one(conn):
+    _run(conn, _card_bouts(A, B, C), IDS)
+    by_pair = {(r, b): i for i, (r, b, _s) in _pairs_by_id(conn).items()}
+    counts = _run(conn, _card_bouts(A, C), IDS)
+    after = _pairs_by_id(conn)
+    assert counts["bouts_cancelled"] == 1
+    assert after[by_pair[(3, 4)]] == (3, 4, "cancelled")   # B leaves
+    assert after[by_pair[(5, 6)]] == (5, 6, None)          # C keeps its own row
+    assert after[by_pair[(1, 2)]] == (1, 2, None)
+    assert len(after) == 3
+
+
+def test_substitute_without_fmid_opens_a_new_bout_and_cancels_the_old(conn):
+    # Owner's decision (question 5, 6-nov): a substitute on a bout without
+    # data-fmid is a NEW bout; the old pairing's odds/prediction/link stay home.
+    _run(conn, _card_bouts(A, B), IDS)
+    old_b = next(i for i, (r, _b, _s) in _pairs_by_id(conn).items() if r == 3)
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE fights SET odds_red = 1.5, odds_blue = 2.5 WHERE id = %s", (old_b,)
+        )
+    _run(conn, _card_bouts(A, ("Cris Tres", "Gil Siete")), IDS)
+    after = _pairs_by_id(conn)
+    assert after[old_b] == (3, 4, "cancelled")
+    (new_b,) = [i for i, v in after.items() if v == (3, 7, None)]
+    assert new_b != old_b
+    assert _odds(conn, new_b) == (None, None)
+
+
+def test_legacy_slot_keys_are_relabelled_in_place(conn):
+    # Event 1107 as it is in the DB: bout 1 with a real fmid, the rest '#N'.
+    legacy = [
+        ("Joe Pyfer", "Bo Nickal", "13264"),
+        ("Cody Garbrandt", "Carlos Vera", "ufc-329#2"),
+        ("Jovan Leka", "Thomas Petersen", "ufc-329#3"),
+        ("Taner Trembley", "Manolo Zecchini", "ufc-329#4"),
+    ]
+    names = {}
+    seeded = []
+    for order, (red, blue, key) in enumerate(legacy, start=1):
+        names[red], names[blue] = 100 + 2 * order, 101 + 2 * order
+        seeded.append(_seed(
+            conn, event_id=7, fighter_red_id=names[red], fighter_blue_id=names[blue],
+            fighter_red_name=red, fighter_blue_name=blue, bout_order=order,
+            source="ufc.com", source_id=key,
+        ))
+    counts = _run(conn, _card_bouts(*[(r, b) for r, b, _k in legacy],
+                                     fmids=["13264", "", "", ""]), names)
+    rows = _rows(conn, 7)
+    assert [r[0] for r in rows] == seeded           # same ids, 0 new rows
+    assert [r[1] for r in rows] == [
+        "13264",
+        "ufc-329#carlos vera|cody garbrandt",
+        "ufc-329#jovan leka|thomas petersen",
+        "ufc-329#manolo zecchini|taner trembley",
+    ]
+    assert all(r[2] is None for r in rows)
+    assert counts["bouts_cancelled"] == 0
+
+
+def test_tbd_slot_key_never_takes_a_legacy_row_of_another_pair(conn):
+    # First pass over legacy '#N' rows: a TBD bout keeps the slot key, and
+    # '#2' still names Garbrandt-Vera's legacy row. Every pair must be
+    # relabelled BEFORE any upsert, or the TBD bout overwrites that row and
+    # Garbrandt-Vera comes back as a new bout (new id, odds left behind).
+    names = {"Cody Garbrandt": 11, "Carlos Vera": 12, "Jovan Leka": 13,
+             "Thomas Petersen": 14, "Eva Cinco": 15}
+    garbrandt = _seed(
+        conn, event_id=7, fighter_red_id=11, fighter_blue_id=12,
+        fighter_red_name="Cody Garbrandt", fighter_blue_name="Carlos Vera",
+        bout_order=2, source="ufc.com", source_id="ufc-329#2",
+    )
+    leka = _seed(
+        conn, event_id=7, fighter_red_id=13, fighter_blue_id=14,
+        fighter_red_name="Jovan Leka", fighter_blue_name="Thomas Petersen",
+        bout_order=3, source="ufc.com", source_id="ufc-329#3",
+    )
+    counts = _run(conn, _card_bouts(("Ana Uno", "Bea Dos"), ("TBD", "Eva Cinco"),
+                                    ("Cody Garbrandt", "Carlos Vera"),
+                                    ("Jovan Leka", "Thomas Petersen"),
+                                    fmids=["13800", "", "", ""]), names)
+    by_id = _pairs_by_id(conn)
+    assert by_id[garbrandt] == (11, 12, None)
+    assert by_id[leka] == (13, 14, None)
+    assert len(by_id) == 4          # + Ana-Bea and the TBD bout, both new
+    assert counts["bouts_cancelled"] == 0
+
+
+def test_pair_lookup_prefers_active_over_cancelled(conn):
+    # Event 1097 holds a cancelled 'ufc-335#5' next to live bouts: a drifted
+    # key must adopt the LIVE row of the pairing, not the older cancelled twin.
+    cancelled = _seed(
+        conn, event_id=7, fighter_red_id=61, fighter_blue_id=62,
+        fighter_red_name="Twin Red", fighter_blue_name="Twin Blue",
+        bout_order=5, source="ufc.com", source_id="ufc-329#5", status="cancelled",
+    )
+    active = _seed(
+        conn, event_id=7, fighter_red_id=61, fighter_blue_id=62,
+        fighter_red_name="Twin Red", fighter_blue_name="Twin Blue",
+        bout_order=5, source="ufc.com", source_id="13300",
+    )
+    _run(conn, [_bout("Twin Red", "Twin Blue", "13399", 5)],
+         {"Twin Red": 61, "Twin Blue": 62})
+    by_id = {r[0]: r for r in _rows(conn, 7)}
+    assert len(by_id) == 2
+    assert by_id[active][1:3] == ("13399", None)     # live row adopted in place
+    assert by_id[cancelled][2] == "cancelled"        # twin left as it was
+
+
+def test_pair_change_under_same_key_clears_odds(conn):
+    fid = _seed(
+        conn, event_id=7, fighter_red_id=41, fighter_blue_id=42,
+        fighter_red_name="Old Red", fighter_blue_name="Stays On",
+        bout_order=1, source="ufc.com", source_id="13152", odds_red=1.5, odds_blue=2.5,
+    )
+    _run(conn, [_bout("New Red", "Stays On", "13152", 1)],
+         {"New Red": 43, "Stays On": 42})
+    assert _ids(conn, fid) == (43, 42)
+    assert _odds(conn, fid) == (None, None)
+
+
+def test_same_fmid_name_respelling_keeps_odds(conn):
+    # Event 1097 has its 13 data-fmid: the comparison is by RESOLVED ids, never
+    # by name, so a respelled name (with or without the tilde) keeps the odds,
+    # both when the matcher resolves it and when it does not.
+    fid = _seed(
+        conn, event_id=7, fighter_red_id=6806, fighter_blue_id=9124,
+        fighter_red_name="Roque Conceição", fighter_blue_name="Nilson Rojas",
+        bout_order=13, source="ufc.com", source_id="13289",
+        odds_red=1.448, odds_blue=2.812,
+    )
+    _run(conn, [_bout("Roque Conceicao", "Nilson Rojas", "13289", 13)],
+         {"Roque Conceicao": 6806, "Nilson Rojas": 9124})
+    assert _odds(conn, fid) == (1.448, 2.812)
+    _run(conn, [_bout("Roque Conceição", "Nilson Rojas", "13289", 13)],
+         {"Nilson Rojas": 9124})
+    assert _odds(conn, fid) == (1.448, 2.812)
+
+
+def test_corner_swap_and_late_linking_keep_odds(conn):
+    swapped = _seed(
+        conn, event_id=7, fighter_red_id=71, fighter_blue_id=72,
+        fighter_red_name="Swap Red", fighter_blue_name="Swap Blue",
+        bout_order=1, source="ufc.com", source_id="13500", odds_red=1.5, odds_blue=2.5,
+    )
+    unlinked = _seed(
+        conn, event_id=7, fighter_red_id=None, fighter_blue_id=73,
+        fighter_red_name="Late Red", fighter_blue_name="Late Blue",
+        bout_order=2, source="ufc.com", source_id="13501", odds_red=1.8, odds_blue=2.0,
+    )
+    _run(conn, [_bout("Swap Blue", "Swap Red", "13500", 1),
+                _bout("Late Red", "Late Blue", "13501", 2)],
+         {"Swap Red": 71, "Swap Blue": 72, "Late Red": 74, "Late Blue": 73})
+    assert _odds(conn, swapped) == (1.5, 2.5)
+    assert _odds(conn, unlinked) == (1.8, 2.0)
+    assert _ids(conn, unlinked) == (74, 73)
+
+
+def test_decided_bout_never_clears_odds(conn):
+    fid = _seed(
+        conn, event_id=7, fighter_red_id=31, fighter_blue_id=32,
+        fighter_red_name="Red Done", fighter_blue_name="Blue Done",
+        bout_order=1, source="ufc.com", source_id="13600", winner_id=32,
+        method="KO/TKO", odds_red=1.5, odds_blue=2.5,
+    )
+    _run(conn, [_bout("Red Done", "Blue Done", "13600", 1)],
+         {"Red Done": 99, "Blue Done": 98})
+    assert _odds(conn, fid) == (1.5, 2.5)
+
+
+def test_sunday_rescrape_creates_no_duplicates(conn):
+    card = lambda: _card_bouts(A, B, ("TBD", "Fe Seis"), C, fmids=["13700", "", "", ""])  # noqa: E731
+    _run(conn, card(), IDS)
+    first = _rows(conn, 7)
+    counts = _run(conn, card(), IDS)
+    assert _rows(conn, 7) == first
+    assert len(first) == 4
+    assert counts["bouts_cancelled"] == 0

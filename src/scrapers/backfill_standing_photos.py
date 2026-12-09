@@ -203,7 +203,9 @@ def _get_event_corner_ids(
     connection, event_id: int
 ) -> dict[str, tuple[int | None, int | None]]:
     """This event's fights keyed by bout source_id (the ufc.com data-fmid, or
-    the '<slug>#<order>' fallback) -> (fighter_red_id, fighter_blue_id)."""
+    without one the pair key of upcoming_events._bout_key) ->
+    (fighter_red_id, fighter_blue_id). Both sides use the same _parse_bouts;
+    a miss falls back to the name matcher in _apply_bouts."""
     with connection.cursor() as cursor:
         cursor.execute(
             """

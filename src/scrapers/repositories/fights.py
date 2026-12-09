@@ -132,7 +132,8 @@ def reconcile_upcoming_fight_source_id(
 
     Matching is order-insensitive on the corners and works both by fighter id
     (rows already linked) and by normalized name (rows stored before linking,
-    ids NULL) — never on the "TBD" placeholder. Guards:
+    ids NULL) — never on the "TBD" placeholder. A live row is preferred over a
+    cancelled twin of the same pairing [i5]. Guards:
       - a bout with a result (winner/method) is never adopted (COALESCE policy
         elsewhere already protects decided fights, but this makes it explicit);
       - the relabel is skipped when a row already holds the incoming source_id,
@@ -163,7 +164,10 @@ def reconcile_upcoming_fight_source_id(
                         )
                     )
                   )
-                ORDER BY id
+                -- [i5] A live row of the pairing first: adopting an older
+                -- cancelled twin would reactivate it and cancel the live one
+                -- (new id under the bout, and its odds/prediction left behind).
+                ORDER BY (status IS DISTINCT FROM 'cancelled') DESC, id
                 LIMIT 1
             )
             AND NOT EXISTS (
@@ -196,7 +200,9 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
     no-NULL-overwrite policy (COALESCE both on insert — the column is NOT NULL
     — and on update), and so do weight_class and card_segment. The corner ids
     keep a stored link through an unmatched (NULL) re-scrape only while the
-    ufc.com name in that slot is unchanged; see the CASE comments.
+    ufc.com name in that slot is unchanged; see the CASE comments. odds_red /
+    odds_blue go to NULL when the key now holds another pair of resolved
+    fighter ids [i5]; this function never writes a price.
     """
     with connection.cursor() as cursor:
         cursor.execute(
@@ -325,6 +331,37 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
                 END,
                 bout_order = EXCLUDED.bout_order,
                 card_segment = COALESCE(EXCLUDED.card_segment, fights.card_segment),
+                -- [i5] Odds belong to a PAIR. When the same key now holds
+                -- another pair (a substitute under the same fmid, a TBD slot
+                -- filled), the stored prices are someone else's: NULL until
+                -- refresh-odds prices the new bout. Compared ONLY by resolved
+                -- ids, never by name (a respelling, "Conceição"/"Conceicao",
+                -- must not wipe a fight-week price), and only where both sides
+                -- are known: an unresolved incoming corner, or a corner linked
+                -- late (NULL -> id), is no evidence of a change. The pair
+                -- changed when it differs both straight and swapped (a corner
+                -- swap keeps it). A fought bout is never touched. A "<>" with
+                -- a NULL side is NULL, and no AND/OR below can turn NULL into
+                -- TRUE unless another comparison is TRUE on its own, so the
+                -- CASE falls to ELSE: an unknown corner never counts.
+                odds_red = CASE
+                    WHEN fights.winner_id IS NULL AND fights.method IS NULL
+                     AND (fights.fighter_red_id <> EXCLUDED.fighter_red_id
+                          OR fights.fighter_blue_id <> EXCLUDED.fighter_blue_id)
+                     AND (fights.fighter_red_id <> EXCLUDED.fighter_blue_id
+                          OR fights.fighter_blue_id <> EXCLUDED.fighter_red_id)
+                        THEN NULL
+                    ELSE fights.odds_red
+                END,
+                odds_blue = CASE
+                    WHEN fights.winner_id IS NULL AND fights.method IS NULL
+                     AND (fights.fighter_red_id <> EXCLUDED.fighter_red_id
+                          OR fights.fighter_blue_id <> EXCLUDED.fighter_blue_id)
+                     AND (fights.fighter_red_id <> EXCLUDED.fighter_blue_id
+                          OR fights.fighter_blue_id <> EXCLUDED.fighter_red_id)
+                        THEN NULL
+                    ELSE fights.odds_blue
+                END,
                 -- Not EXCLUDED.is_title_fight: that already went through the
                 -- insert-side COALESCE(placeholder, FALSE), so a NULL argument
                 -- would arrive as FALSE and stomp a stored TRUE. The raw

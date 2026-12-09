@@ -18,7 +18,8 @@ Events are inserted with status='upcoming' and their bouts with NULL results
 filled (like rankings.fighter_name) so the frontend can render unmatched fighters.
 
 Idempotent: events upsert by (source, source_id); each event's bouts upsert by
-their ufc.com fmid, bouts that dropped off the card are marked status='cancelled'
+their ufc.com fmid (without one, by the fighter pair: see _bout_key), bouts that
+dropped off the card are marked status='cancelled'
 (never deleted — a reappearing bout is reactivated by the upsert). An upcoming
 event is completed once its date has passed and EITHER it has dropped off the
 ufc.com list OR its main bout has a result (ufc.com keeps listing a card for a
@@ -35,6 +36,7 @@ import json
 import logging
 import re
 import time
+import unicodedata
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -457,8 +459,36 @@ def _parse_detail_image(soup: BeautifulSoup) -> str | None:
     return _meta_content(soup, "og:image")
 
 
+def _fold_key_name(name: str) -> str:
+    """A fighter name as it goes into a bout key: no accents, lowercase,
+    single spaces. Only for the key, never for display or matching."""
+    decomposed = unicodedata.normalize("NFKD", name)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return " ".join(stripped.casefold().split())
+
+
+def _bout_key(event_source_id: str, fmid: str, order: int, red: str, blue: str) -> str:
+    """The (source, source_id) key of an upcoming bout.
+
+    data-fmid is a globally-unique UFC fight id and wins whenever ufc.com gives
+    it. Without it [i5], the key is the PAIR, '<slug>#<a>|<b>' (folded names,
+    sorted, so a corner swap keeps it): the old '<slug>#<order>' named a slot,
+    and a reordered card or a dropped bout moved each '#N' row onto another
+    pairing, with that bout's odds, prediction and link. A substitute is a new
+    pair, so it opens a new bout and the old one is cancelled. A TBD corner is
+    no identity: that bout keeps the slot key '<slug>#<order>'.
+    """
+    if fmid:
+        return fmid
+    if "TBD" in (red, blue):
+        return f"{event_source_id}#{order}"
+    first, second = sorted((_fold_key_name(red), _fold_key_name(blue)))
+    return f"{event_source_id}#{first}|{second}"
+
+
 def _parse_bouts(soup: BeautifulSoup, event_source_id: str) -> list[ParsedBout]:
     bouts: list[ParsedBout] = []
+    keys: set[str] = set()
     for bout in soup.select(".c-listing-fight"):
         red = _corner_name(bout, "red")
         blue = _corner_name(bout, "blue")
@@ -468,6 +498,12 @@ def _parse_bouts(soup: BeautifulSoup, event_source_id: str) -> list[ParsedBout]:
         class_text = _bout_class_text(bout)
         is_title = bool(class_text and re.search(r"\bTitle\b", class_text, re.IGNORECASE))
         fmid = bout.get("data-fmid") or ""
+        key = _bout_key(event_source_id, fmid, order, red or "TBD", blue or "TBD")
+        if not fmid and key in keys:
+            # The same pair twice on one card (never seen): two bouts under one
+            # key would upsert onto the same row, so the second keeps its slot.
+            key = f"{event_source_id}#{order}"
+        keys.add(key)
         bouts.append(
             ParsedBout(
                 card_segment=_bout_segment(bout),
@@ -476,8 +512,8 @@ def _parse_bouts(soup: BeautifulSoup, event_source_id: str) -> list[ParsedBout]:
                 scheduled_rounds=5 if (order == 1 or is_title) else 3,
                 red_name=red or "TBD",
                 blue_name=blue or "TBD",
-                # data-fmid is a globally-unique UFC fight id; the fallback is unique per event.
-                fmid=fmid if fmid else f"{event_source_id}#{order}",
+                # The bout key (see _bout_key): the data-fmid, or the pair.
+                fmid=key,
                 red_image_url=_corner_image(bout, "red"),
                 blue_image_url=_corner_image(bout, "blue"),
                 is_title=is_title,
@@ -730,7 +766,8 @@ def _complete_finished_upcoming(connection) -> int:
 
 
 def _write_event_bouts(connection, match, counts: Counter, event: ParsedEvent, event_id: int) -> None:
-    """Reconcile one event's card: upsert every scraped bout (keyed by fmid),
+    """Reconcile one event's card: upsert every scraped bout (keyed by
+    _bout_key: the fmid, or the pair when ufc.com gives no fmid),
     then mark the bouts that are no longer on the card as status='cancelled'.
 
     The old behaviour deleted the event's fights wholesale and re-inserted them,
@@ -747,17 +784,22 @@ def _write_event_bouts(connection, match, counts: Counter, event: ParsedEvent, e
     The frontend filters status='cancelled' wherever it counts or lists bouts.
     """
     kept_ids: list[int] = []
-    for bout in event.bouts:
-        red_id = match(bout.red_name)
-        blue_id = match(bout.blue_name)
-        # ufc.com's per-fight fmid is not stable across scrapes: adopt any
-        # existing row of this (event, pairing) whose source_id drifted so the
-        # upsert updates it in place instead of inserting a phantom duplicate
-        # (a 'cancelled' twin sharing the bout_order — see event 1060).
+    resolved = [
+        (bout, match(bout.red_name), match(bout.blue_name)) for bout in event.bouts
+    ]
+    # ufc.com's per-fight fmid is not stable across scrapes: adopt any
+    # existing row of this (event, pairing) whose source_id drifted so the
+    # upsert updates it in place instead of inserting a phantom duplicate
+    # (a 'cancelled' twin sharing the bout_order — see event 1060).
+    # Every pair is relabelled BEFORE any upsert [i5]: a TBD bout keeps the
+    # slot key '<slug>#<order>', which may still name a legacy row of another
+    # pair; upserting it first would overwrite that row.
+    for bout, red_id, blue_id in resolved:
         reconcile_upcoming_fight_source_id(
             connection, event_id, SOURCE, bout.fmid,
             red_id, blue_id, bout.red_name, bout.blue_name,
         )
+    for bout, red_id, blue_id in resolved:
         fight_id = upsert_upcoming_fight(
             connection,
             UpcomingFightRecord(
