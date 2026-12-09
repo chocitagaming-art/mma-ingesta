@@ -173,6 +173,10 @@ class BaseEnMemoria:
             self.eventos_escritos.append(params[12])
             return [(event_id,)]
         # _write_event_bouts
+        if plano.startswith("UPDATE fights AS holder"):
+            # [i5] Liberar la clave de un gemelo cancelado de la misma pareja.
+            # Aqui ningun combate cambia de fmid (lo vigila _reconcile): nada.
+            return []
         if plano.startswith("UPDATE fights SET source_id"):
             return self._reconcile(params)
         if plano.startswith("INSERT INTO fights"):

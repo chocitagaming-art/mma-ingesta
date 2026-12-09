@@ -220,7 +220,10 @@ class Base:
             }
             self.eventos_escritos.append(params[12])
             return [(event_id,)]
-        # _write_event_bouts
+        # _write_event_bouts ([i5]: la liberacion de la clave de un gemelo
+        # cancelado y el re-etiquetado; aqui ningun fmid se mueve)
+        if plano.startswith("UPDATE fights AS holder"):
+            return []
         if plano.startswith("UPDATE fights SET source_id"):
             return []
         if plano.startswith("INSERT INTO fights"):

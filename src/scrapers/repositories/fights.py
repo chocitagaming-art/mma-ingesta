@@ -140,35 +140,67 @@ def reconcile_upcoming_fight_source_id(
       - the relabel is skipped when a row already holds the incoming source_id,
         so the UNIQUE (source, source_id) is never violated — the stale row is
         then simply cancelled by the usual reconciliation (still one active).
+        Except [i5]: when that holder is a CANCELLED twin of this same
+        pairing and a live row of it exists, the twin's key is moved aside
+        first ('<key>~<id>') so the live row is the one that takes it.
     """
+    params = {
+        "event_id": event_id,
+        "source": source,
+        "source_id": source_id,
+        "red_id": fighter_red_id,
+        "blue_id": fighter_blue_id,
+        "red_name": fighter_red_name,
+        "blue_name": fighter_blue_name,
+    }
     with connection.cursor() as cursor:
+        # [i5] (Codex 9-dic) A CANCELLED twin of this same pairing may already
+        # hold the incoming key while the live row of the pairing holds an
+        # older one. The NOT EXISTS guard below would then skip the relabel,
+        # the upsert would reactivate the cancelled twin and the cleanup would
+        # cancel the live row, with its odds (and its prediction, by id). Only
+        # in that case (same event, same pairing, both undecided, a live row
+        # exists) the twin's key is moved aside, '<key>~<id>', unique by id;
+        # the relabel below then gives it to the live row. Same transaction.
         cursor.execute(
-            """
+            f"""
+            UPDATE fights AS holder
+            SET source_id = holder.source_id || '~' || holder.id::text,
+                updated_at = NOW()
+            WHERE holder.source = %(source)s
+              AND holder.source_id = %(source_id)s
+              AND holder.event_id = %(event_id)s
+              AND holder.status = 'cancelled'
+              AND holder.winner_id IS NULL AND holder.method IS NULL
+              AND {_pairing_sql("holder")}
+              AND EXISTS (
+                SELECT 1 FROM fights live
+                WHERE live.event_id = %(event_id)s
+                  AND live.source = %(source)s
+                  AND live.id <> holder.id
+                  AND live.status IS DISTINCT FROM 'cancelled'
+                  AND live.winner_id IS NULL AND live.method IS NULL
+                  AND {_pairing_sql("live")}
+              )
+            """,
+            params,
+        )
+        cursor.execute(
+            f"""
             UPDATE fights
             SET source_id = %(source_id)s, updated_at = NOW()
             WHERE id = (
-                SELECT id FROM fights
-                WHERE event_id = %(event_id)s
-                  AND source = %(source)s
-                  AND source_id <> %(source_id)s
-                  AND winner_id IS NULL AND method IS NULL
-                  AND (
-                    (fighter_red_id = %(red_id)s AND fighter_blue_id = %(blue_id)s)
-                    OR (fighter_red_id = %(blue_id)s AND fighter_blue_id = %(red_id)s)
-                    OR (
-                        %(red_name)s <> 'TBD' AND %(blue_name)s <> 'TBD'
-                        AND (
-                          (LOWER(fighter_red_name) = LOWER(%(red_name)s)
-                           AND LOWER(fighter_blue_name) = LOWER(%(blue_name)s))
-                          OR (LOWER(fighter_red_name) = LOWER(%(blue_name)s)
-                              AND LOWER(fighter_blue_name) = LOWER(%(red_name)s))
-                        )
-                    )
-                  )
+                SELECT id FROM fights candidate
+                WHERE candidate.event_id = %(event_id)s
+                  AND candidate.source = %(source)s
+                  AND candidate.source_id <> %(source_id)s
+                  AND candidate.winner_id IS NULL AND candidate.method IS NULL
+                  AND {_pairing_sql("candidate")}
                 -- [i5] A live row of the pairing first: adopting an older
                 -- cancelled twin would reactivate it and cancel the live one
                 -- (new id under the bout, and its odds/prediction left behind).
-                ORDER BY (status IS DISTINCT FROM 'cancelled') DESC, id
+                ORDER BY (candidate.status IS DISTINCT FROM 'cancelled') DESC,
+                         candidate.id
                 LIMIT 1
             )
             AND NOT EXISTS (
@@ -178,18 +210,53 @@ def reconcile_upcoming_fight_source_id(
             )
             RETURNING id
             """,
-            {
-                "event_id": event_id,
-                "source": source,
-                "source_id": source_id,
-                "red_id": fighter_red_id,
-                "blue_id": fighter_blue_id,
-                "red_name": fighter_red_name,
-                "blue_name": fighter_blue_name,
-            },
+            params,
         )
         row = cursor.fetchone()
         return int(row[0]) if row else None
+
+
+def _pairing_sql(alias: str) -> str:
+    """SQL predicate: row `alias` holds the incoming pairing (the named
+    parameters of reconcile_upcoming_fight_source_id), in either corner order,
+    by fighter id or by ufc.com name, never on the 'TBD' placeholder."""
+    a = alias
+    return f"""(
+        ({a}.fighter_red_id = %(red_id)s AND {a}.fighter_blue_id = %(blue_id)s)
+        OR ({a}.fighter_red_id = %(blue_id)s AND {a}.fighter_blue_id = %(red_id)s)
+        OR (
+            %(red_name)s <> 'TBD' AND %(blue_name)s <> 'TBD'
+            AND (
+              (LOWER({a}.fighter_red_name) = LOWER(%(red_name)s)
+               AND LOWER({a}.fighter_blue_name) = LOWER(%(blue_name)s))
+              OR (LOWER({a}.fighter_red_name) = LOWER(%(blue_name)s)
+                  AND LOWER({a}.fighter_blue_name) = LOWER(%(red_name)s))
+            )
+        )
+    )"""
+
+
+def _same_corner_sql(stored: str, incoming: str) -> str:
+    """SQL (inside upsert_upcoming_fight's conflict branch) that is TRUE when
+    the stored corner `stored` ('red'/'blue') provably holds the same fighter
+    as the incoming corner `incoming`: both ids known and equal or, with an id
+    missing on either side, the same ufc.com name (lower(), never 'TBD').
+    NULL/FALSE otherwise; inside a CASE WHEN both read as "not the same"."""
+    s_id, s_name = f"fights.fighter_{stored}_id", f"fights.fighter_{stored}_name"
+    i_id, i_name = f"EXCLUDED.fighter_{incoming}_id", f"EXCLUDED.fighter_{incoming}_name"
+    return (
+        f"(CASE WHEN {s_id} IS NOT NULL AND {i_id} IS NOT NULL THEN {s_id} = {i_id}"
+        f" ELSE {i_name} <> 'TBD' AND lower({s_name}) = lower({i_name}) END)"
+    )
+
+
+# [i5] The stored pair is the incoming one, corner for corner / swapped.
+_SAME_PAIR_STRAIGHT = (
+    f"({_same_corner_sql('red', 'red')} AND {_same_corner_sql('blue', 'blue')})"
+)
+_SAME_PAIR_SWAPPED = (
+    f"({_same_corner_sql('red', 'blue')} AND {_same_corner_sql('blue', 'red')})"
+)
 
 
 def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) -> int:
@@ -202,8 +269,9 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
     — and on update), and so do weight_class and card_segment. The corner ids
     keep a stored link through an unmatched (NULL) re-scrape only while the
     ufc.com name in that slot is unchanged; see the CASE comments. odds_red /
-    odds_blue go to NULL when the key now holds another pair of resolved
-    fighter ids [i5]; this function never writes a price.
+    odds_blue survive only while the incoming pair is provably the stored one
+    (swapped with the corners when the card swaps them) and go to NULL on any
+    doubt [i5]; this function never writes a new price.
     """
     with connection.cursor() as cursor:
         cursor.execute(
@@ -332,41 +400,37 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
                 END,
                 bout_order = EXCLUDED.bout_order,
                 card_segment = COALESCE(EXCLUDED.card_segment, fights.card_segment),
-                -- [i5] Odds belong to a PAIR. When the same key now holds
-                -- another pair (a substitute under the same fmid, a TBD slot
-                -- filled), the stored prices are someone else's: NULL until
-                -- refresh-odds prices the new bout. Compared ONLY by resolved
-                -- ids, never by name (a respelling, "Conceição"/"Conceicao",
-                -- must not wipe a fight-week price), and only where both sides
-                -- are known: an unresolved incoming corner, or a corner linked
-                -- late (NULL -> id), is no evidence of a change. The pair
-                -- changed when it differs both straight and swapped (a corner
-                -- swap keeps it). A fought bout is never touched. A "<>" with
-                -- a NULL side is NULL, and no AND/OR below can turn NULL into
-                -- TRUE unless another comparison is TRUE on its own, so the
-                -- CASE falls to ELSE: an unknown corner never counts.
-                -- Known limit: a substitute that first arrives UNRESOLVED
-                -- keeps the old prices for good. That run the fighter_*_id
-                -- CASE above stores NULL for the new name, so when the matcher
-                -- resolves it later the comparison is NULL <> id and is again
-                -- no evidence; only refresh-odds pricing the new pair fixes it.
+                -- [i5] Odds belong to a PAIR, and to a CORNER of it. They
+                -- are kept only while the incoming pair is PROVABLY the
+                -- stored one; any doubt clears them until refresh-odds
+                -- (daily, by name, only for fully linked bouts) prices the
+                -- bout again (Codex 9-dic: an unresolved substitute used to
+                -- keep the old prices for good, because every comparison
+                -- with a NULL id was NULL, i.e. "no change").
+                -- A stored corner is the same incoming corner when both ids
+                -- are known and equal, or, with an id missing on either side,
+                -- when the ufc.com name is the same (lower(), like the
+                -- fighter_*_id CASE above, which keeps the stored link on
+                -- exactly that evidence). TBD is never the same anybody.
+                -- Same pair straight: prices stay. Same pair with the corners
+                -- swapped: the ids follow the card (CASE above), so each price
+                -- moves with its fighter (odds_red <-> odds_blue). Anything
+                -- else (a substitute, resolved or not; a TBD slot filled; an
+                -- unresolved respelling, which also loses its stored link):
+                -- NULL. A fought bout is never touched.
                 odds_red = CASE
-                    WHEN fights.winner_id IS NULL AND fights.method IS NULL
-                     AND (fights.fighter_red_id <> EXCLUDED.fighter_red_id
-                          OR fights.fighter_blue_id <> EXCLUDED.fighter_blue_id)
-                     AND (fights.fighter_red_id <> EXCLUDED.fighter_blue_id
-                          OR fights.fighter_blue_id <> EXCLUDED.fighter_red_id)
-                        THEN NULL
-                    ELSE fights.odds_red
+                    WHEN fights.winner_id IS NOT NULL OR fights.method IS NOT NULL
+                        THEN fights.odds_red
+                    WHEN {same_pair_straight} THEN fights.odds_red
+                    WHEN {same_pair_swapped} THEN fights.odds_blue
+                    ELSE NULL
                 END,
                 odds_blue = CASE
-                    WHEN fights.winner_id IS NULL AND fights.method IS NULL
-                     AND (fights.fighter_red_id <> EXCLUDED.fighter_red_id
-                          OR fights.fighter_blue_id <> EXCLUDED.fighter_blue_id)
-                     AND (fights.fighter_red_id <> EXCLUDED.fighter_blue_id
-                          OR fights.fighter_blue_id <> EXCLUDED.fighter_red_id)
-                        THEN NULL
-                    ELSE fights.odds_blue
+                    WHEN fights.winner_id IS NOT NULL OR fights.method IS NOT NULL
+                        THEN fights.odds_blue
+                    WHEN {same_pair_straight} THEN fights.odds_blue
+                    WHEN {same_pair_swapped} THEN fights.odds_red
+                    ELSE NULL
                 END,
                 -- Not EXCLUDED.is_title_fight: that already went through the
                 -- insert-side COALESCE(placeholder, FALSE), so a NULL argument
@@ -385,7 +449,10 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
                 status = NULL,
                 updated_at = NOW()
             RETURNING id
-            """,
+            """.format(
+                same_pair_straight=_SAME_PAIR_STRAIGHT,
+                same_pair_swapped=_SAME_PAIR_SWAPPED,
+            ),
             (
                 fight.event_id,
                 fight.fighter_red_id,

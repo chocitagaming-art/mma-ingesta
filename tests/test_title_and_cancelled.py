@@ -266,8 +266,15 @@ def test_write_event_bouts_reconciles_source_id_before_each_upsert(fakedb):
     ]
     reconciles = [
         s for s in statements
-        if s[0].startswith("UPDATE fights") and "SET source_id =" in s[0]
+        if s[0].startswith("UPDATE fights") and "SET source_id = %(source_id)s" in s[0]
     ]
+    # [i5] Each relabel is preceded by the release of a cancelled twin's key.
+    releases = [
+        s for s in statements
+        if s[0].startswith("UPDATE fights AS holder")
+    ]
+    assert len(releases) == 2
+    assert statements.index(releases[0]) < statements.index(reconciles[0])
     inserts = [s for s in statements if s[0].startswith("INSERT INTO fights")]
     # one reconcile per scraped bout, each keyed by the incoming fmid + pairing,
     # and each runs BEFORE its own upsert.

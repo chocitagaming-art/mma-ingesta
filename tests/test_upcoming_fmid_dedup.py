@@ -533,6 +533,13 @@ def _odds(conn, fight_id):
         return tuple(None if v is None else float(v) for v in row)
 
 
+def _price_by_id(conn, fight_id):
+    """{fighter id: its price} of a bout, so a swap is checked per fighter."""
+    red, blue = _ids(conn, fight_id)
+    odds_red, odds_blue = _odds(conn, fight_id)
+    return {red: odds_red, blue: odds_blue}
+
+
 def test_reordered_card_without_fmid_keeps_every_pair(conn):
     _run(conn, _card_bouts(A, B, C), IDS)
     before = _pairs_by_id(conn)
@@ -604,10 +611,10 @@ def test_legacy_slot_keys_are_relabelled_in_place(conn):
 
 
 def test_tbd_slot_key_never_takes_a_legacy_row_of_another_pair(conn):
-    # First pass over legacy '#N' rows: a TBD bout keeps the slot key, and
-    # '#2' still names Garbrandt-Vera's legacy row. Every pair must be
-    # relabelled BEFORE any upsert, or the TBD bout overwrites that row and
-    # Garbrandt-Vera comes back as a new bout (new id, odds left behind).
+    # First pass over legacy '#N' rows: '#2' still names Garbrandt-Vera's
+    # legacy row and a TBD bout sits in slot 2. The TBD bout must not take
+    # that row (its key is no longer '#2'), and every pair is relabelled
+    # BEFORE any upsert, so Garbrandt-Vera keeps its id and odds.
     names = {"Cody Garbrandt": 11, "Carlos Vera": 12, "Jovan Leka": 13,
              "Thomas Petersen": 14, "Eva Cinco": 15}
     garbrandt = _seed(
@@ -665,9 +672,9 @@ def test_pair_change_under_same_key_clears_odds(conn):
 
 
 def test_same_fmid_name_respelling_keeps_odds(conn):
-    # Event 1097 has its 13 data-fmid: the comparison is by RESOLVED ids, never
-    # by name, so a respelled name (with or without the tilde) keeps the odds,
-    # both when the matcher resolves it and when it does not.
+    # Event 1097 has its 13 data-fmid. A respelled name (with or without the
+    # tilde) that the matcher RESOLVES to the same id keeps the odds: ids win
+    # over names. Unresolved, the same name (lower()) keeps them too.
     fid = _seed(
         conn, event_id=7, fighter_red_id=6806, fighter_blue_id=9124,
         fighter_red_name="Roque Conceição", fighter_blue_name="Nilson Rojas",
@@ -677,9 +684,28 @@ def test_same_fmid_name_respelling_keeps_odds(conn):
     _run(conn, [_bout("Roque Conceicao", "Nilson Rojas", "13289", 13)],
          {"Roque Conceicao": 6806, "Nilson Rojas": 9124})
     assert _odds(conn, fid) == (1.448, 2.812)
+    _run(conn, [_bout("ROQUE CONCEICAO", "Nilson Rojas", "13289", 13)],
+         {"Nilson Rojas": 9124})
+    assert _ids(conn, fid) == (6806, 9124)
+    assert _odds(conn, fid) == (1.448, 2.812)
+
+
+def test_unresolved_respelling_beyond_case_clears_odds_with_the_link(conn):
+    # Codex 9-dic, the safe version: an UNRESOLVED name that differs beyond
+    # case is doubtful identity. The fighter_*_id CASE already drops the stored
+    # link on exactly that evidence, so the prices go with it (refresh-odds
+    # prices the bout again once the matcher links it). Before, the row kept
+    # the prices with its corner unlinked.
+    fid = _seed(
+        conn, event_id=7, fighter_red_id=6806, fighter_blue_id=9124,
+        fighter_red_name="Roque Conceicao", fighter_blue_name="Nilson Rojas",
+        bout_order=13, source="ufc.com", source_id="13289",
+        odds_red=1.448, odds_blue=2.812,
+    )
     _run(conn, [_bout("Roque Conceição", "Nilson Rojas", "13289", 13)],
          {"Nilson Rojas": 9124})
-    assert _odds(conn, fid) == (1.448, 2.812)
+    assert _ids(conn, fid) == (None, 9124)
+    assert _odds(conn, fid) == (None, None)
 
 
 def test_corner_swap_and_late_linking_keep_odds(conn):
@@ -696,7 +722,9 @@ def test_corner_swap_and_late_linking_keep_odds(conn):
     _run(conn, [_bout("Swap Blue", "Swap Red", "13500", 1),
                 _bout("Late Red", "Late Blue", "13501", 2)],
          {"Swap Red": 71, "Swap Blue": 72, "Late Red": 74, "Late Blue": 73})
-    assert _odds(conn, swapped) == (1.5, 2.5)
+    # Codex 9-dic: the swapped row now has 72 in red, so its price moves with
+    # it. Checked per fighter id, not per column.
+    assert _price_by_id(conn, swapped) == {71: 1.5, 72: 2.5}
     assert _odds(conn, unlinked) == (1.8, 2.0)
     assert _ids(conn, unlinked) == (74, 73)
 
@@ -721,3 +749,138 @@ def test_sunday_rescrape_creates_no_duplicates(conn):
     assert _rows(conn, 7) == first
     assert len(first) == 4
     assert counts["bouts_cancelled"] == 0
+
+
+# ------------------------------------------- Codex review 9-dic (i5, round 2)
+
+
+def test_tbd_bout_never_takes_the_slot_row_of_a_vanished_pair(conn):
+    # Codex (Alta): legacy 'ufc-329#2' holds Garbrandt-Vera with odds. That
+    # bout LEAVES the card and a "Cris Tres vs. TBD" bout now sits in slot 2.
+    # Nothing relabels the legacy row (its pair is not on the card), so a TBD
+    # key equal to '<slug>#<order>' upserts onto it: the new bout inherits the
+    # row id (prediction) and, with an unresolved corner, the odds.
+    garbrandt = _seed(
+        conn, event_id=7, fighter_red_id=11, fighter_blue_id=12,
+        fighter_red_name="Cody Garbrandt", fighter_blue_name="Carlos Vera",
+        bout_order=2, source="ufc.com", source_id="ufc-329#2",
+        odds_red=1.7, odds_blue=2.1,
+    )
+    counts = _run(conn, _card_bouts(("Ana Uno", "Bea Dos"), ("Cris Tres", "TBD"),
+                                    fmids=["13800", ""]), {})
+    by_id = _pairs_by_id(conn)
+    assert by_id[garbrandt] == (11, 12, "cancelled")
+    assert _fight(conn, garbrandt)[2:4] == ("Cody Garbrandt", "Carlos Vera")
+    assert _odds(conn, garbrandt) == (1.7, 2.1)
+    assert len(by_id) == 3          # Ana-Bea and Cris-TBD, both new rows
+    assert counts["bouts_cancelled"] == 1
+
+
+def test_unresolved_substitute_clears_odds_and_they_stay_cleared(conn):
+    # Codex (Alta): (41, 42) -> (NULL, 42) -> (43, 42) kept both prices on
+    # both steps: a NULL id made every comparison NULL, i.e. "no change".
+    fid = _seed(
+        conn, event_id=7, fighter_red_id=41, fighter_blue_id=42,
+        fighter_red_name="Old Red", fighter_blue_name="Stays On",
+        bout_order=1, source="ufc.com", source_id="13152", odds_red=1.5, odds_blue=2.5,
+    )
+    _run(conn, [_bout("New Red", "Stays On", "13152", 1)], {"Stays On": 42})
+    assert _ids(conn, fid) == (None, 42)
+    assert _odds(conn, fid) == (None, None)
+    _run(conn, [_bout("New Red", "Stays On", "13152", 1)],
+         {"New Red": 43, "Stays On": 42})
+    assert _ids(conn, fid) == (43, 42)
+    assert _odds(conn, fid) == (None, None)
+
+
+def test_new_resolved_fighter_clears_odds_even_with_the_other_corner_unresolved(conn):
+    # (41, 42) -> (43, NULL "Stays On"): 43 is nobody of the stored pair, so
+    # the pair changed. Pinned (it already cleared; the comment said otherwise).
+    fid = _seed(
+        conn, event_id=7, fighter_red_id=41, fighter_blue_id=42,
+        fighter_red_name="Old Red", fighter_blue_name="Stays On",
+        bout_order=1, source="ufc.com", source_id="13152", odds_red=1.5, odds_blue=2.5,
+    )
+    _run(conn, [_bout("New Red", "Stays On", "13152", 1)], {"New Red": 43})
+    assert _ids(conn, fid) == (43, 42)
+    assert _odds(conn, fid) == (None, None)
+
+
+def test_unresolved_same_names_keep_odds(conn):
+    # A rescrape the matcher cannot resolve at all (both NULL) keeps the stored
+    # link (same names) and therefore the prices.
+    fid = _seed(
+        conn, event_id=7, fighter_red_id=41, fighter_blue_id=42,
+        fighter_red_name="Old Red", fighter_blue_name="Stays On",
+        bout_order=1, source="ufc.com", source_id="13152", odds_red=1.5, odds_blue=2.5,
+    )
+    _run(conn, [_bout("Old Red", "Stays On", "13152", 1)], {})
+    assert _ids(conn, fid) == (41, 42)
+    assert _odds(conn, fid) == (1.5, 2.5)
+
+
+def test_corner_swap_moves_each_price_with_its_fighter(conn):
+    # Codex (Media): A red at 1.50, B blue at 2.50; ufc.com swaps the corners.
+    # The ids follow the card, so the prices must too: B keeps 2.50.
+    resolved = _seed(
+        conn, event_id=7, fighter_red_id=81, fighter_blue_id=82,
+        fighter_red_name="Ana Roja", fighter_blue_name="Bea Azul",
+        bout_order=1, source="ufc.com", source_id="13510", odds_red=1.5, odds_blue=2.5,
+    )
+    unresolved = _seed(
+        conn, event_id=7, fighter_red_id=83, fighter_blue_id=84,
+        fighter_red_name="Cris Roja", fighter_blue_name="Dani Azul",
+        bout_order=2, source="ufc.com", source_id="13511", odds_red=1.2, odds_blue=4.0,
+    )
+    _run(conn, [_bout("Bea Azul", "Ana Roja", "13510", 1),
+                _bout("Dani Azul", "Cris Roja", "13511", 2)],
+         {"Ana Roja": 81, "Bea Azul": 82})
+    assert _ids(conn, resolved) == (82, 81)
+    assert _price_by_id(conn, resolved) == {81: 1.5, 82: 2.5}
+    assert _ids(conn, unresolved) == (84, 83)
+    assert _price_by_id(conn, unresolved) == {83: 1.2, 84: 4.0}
+
+
+def test_cancelled_twin_holding_the_incoming_key_does_not_steal_the_bout(conn):
+    # Codex (Media): row 10 (cancelled) holds '13399', row 20 (live) holds
+    # '13300', both A-B. '13399' comes back: the NOT EXISTS guard blocked the
+    # relabel, the upsert reactivated the cancelled twin and the cleanup
+    # cancelled the live row, with its odds (and its prediction, by id).
+    cancelled = _seed(
+        conn, event_id=7, fighter_red_id=61, fighter_blue_id=62,
+        fighter_red_name="Twin Red", fighter_blue_name="Twin Blue",
+        bout_order=5, source="ufc.com", source_id="13399", status="cancelled",
+    )
+    live = _seed(
+        conn, event_id=7, fighter_red_id=61, fighter_blue_id=62,
+        fighter_red_name="Twin Red", fighter_blue_name="Twin Blue",
+        bout_order=5, source="ufc.com", source_id="13300", odds_red=1.4, odds_blue=3.0,
+    )
+    counts = _run(conn, [_bout("Twin Red", "Twin Blue", "13399", 5)],
+                  {"Twin Red": 61, "Twin Blue": 62})
+    by_id = {r[0]: r for r in _rows(conn, 7)}
+    assert len(by_id) == 2
+    assert by_id[live][1:3] == ("13399", None)        # the live row owns the key
+    assert _odds(conn, live) == (1.4, 3.0)
+    assert by_id[cancelled][2] == "cancelled"
+    assert by_id[cancelled][1] != "13399"
+    assert counts["bouts_cancelled"] == 0
+
+
+def test_cancelled_holder_of_another_pair_is_never_moved(conn):
+    # The key is released only from a cancelled row of the SAME pair. A
+    # cancelled row of another pair under the incoming key keeps it (and the
+    # upsert reuses it, as before): no guess about identity.
+    other = _seed(
+        conn, event_id=7, fighter_red_id=91, fighter_blue_id=92,
+        fighter_red_name="Otro Rojo", fighter_blue_name="Otro Azul",
+        bout_order=5, source="ufc.com", source_id="13399", status="cancelled",
+    )
+    _seed(
+        conn, event_id=7, fighter_red_id=61, fighter_blue_id=62,
+        fighter_red_name="Twin Red", fighter_blue_name="Twin Blue",
+        bout_order=5, source="ufc.com", source_id="13300",
+    )
+    _run(conn, [_bout("Twin Red", "Twin Blue", "13399", 5)],
+         {"Twin Red": 61, "Twin Blue": 62})
+    assert _fight(conn, other)[6] == "13399"
