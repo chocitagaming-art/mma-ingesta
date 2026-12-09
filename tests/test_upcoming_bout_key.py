@@ -5,7 +5,9 @@ the card was reordered (or a bout dropped), each '#N' row silently took another
 pairing, and with it that bout's odds, prediction and link (event 1107, 6 of 7
 bouts without fmid). The key is now the PAIR: '<slug>#<a>|<b>', names folded
 (lowercase, no accents, single spaces) and sorted, so it survives reordering
-and corner swaps. A TBD corner is no identity, so that bout keeps '#<order>'.
+and corner swaps. A TBD corner is no identity: the bout is keyed by its known
+fighter ('<slug>#<a>|tbd'), and TBD vs. TBD by '<slug>#tbd|tbd#<order>', never
+by a bare '#<order>' (that is what the legacy rows are keyed by).
 
 DB-less (runs in CI); the reconciliation against Postgres is in
 test_upcoming_fmid_dedup.py.
@@ -59,17 +61,30 @@ def test_reordered_card_without_fmid_keeps_each_pair_key():
     assert "#1" not in first[0] and "#2" not in first[1]
 
 
-def test_tbd_bout_keeps_slot_key():
+def test_tbd_bout_never_gets_a_legacy_slot_key():
+    # Codex 9-dic: '<slug>#<order>' is what every legacy row without fmid is
+    # keyed by, so a TBD bout keyed like that took the row of whatever bout
+    # sat in that slot before (with its odds and prediction). A TBD bout is
+    # keyed by its known fighter; TBD vs. TBD by the slot, but in its own
+    # namespace.
     keys = _keys(
-        ("", "Ana Uno", "Bea Dos"), ("", "Cris Tres", "TBD"), ("", "", "Eva Cinco")
+        ("", "Ana Uno", "Bea Dos"), ("", "Cris Tres", "TBD"), ("", "", "Eva Cinco"),
+        ("", "TBD", "TBD"),
     )
     assert keys[0] == "ufc-335#ana uno|bea dos"
-    assert keys[1] == "ufc-335#2"   # an explicit "TBD" corner
-    assert keys[2] == "ufc-335#3"   # a missing corner arrives as "TBD" too
+    assert keys[1] == "ufc-335#cris tres|tbd"   # an explicit "TBD" corner
+    assert keys[2] == "ufc-335#eva cinco|tbd"   # a missing corner is "TBD" too
+    assert keys[3] == "ufc-335#tbd|tbd#4"
+    assert not any(k.removeprefix(f"{SLUG}#").isdigit() for k in keys)
+
+
+def test_tbd_vs_tbd_bouts_never_share_a_key():
+    keys = _keys(("", "TBD", "TBD"), ("", "TBD", "TBD"))
+    assert keys == ["ufc-335#tbd|tbd#1", "ufc-335#tbd|tbd#2"]
 
 
 def test_same_pair_twice_on_a_card_never_shares_a_key():
     # Never seen on ufc.com, but two bouts under one key would upsert onto the
-    # same row: the second one falls back to its slot.
+    # same row: the second one adds its slot (never a bare legacy '#N').
     keys = _keys(("", "Ana Uno", "Bea Dos"), ("", "Bea Dos", "Ana Uno"))
-    assert keys == ["ufc-335#ana uno|bea dos", "ufc-335#2"]
+    assert keys == ["ufc-335#ana uno|bea dos", "ufc-335#ana uno|bea dos#2"]

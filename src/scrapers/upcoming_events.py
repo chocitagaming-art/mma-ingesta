@@ -475,8 +475,18 @@ def _bout_key(event_source_id: str, fmid: str, order: int, red: str, blue: str) 
     sorted, so a corner swap keeps it): the old '<slug>#<order>' named a slot,
     and a reordered card or a dropped bout moved each '#N' row onto another
     pairing, with that bout's odds, prediction and link. A substitute is a new
-    pair, so it opens a new bout and the old one is cancelled. A TBD corner is
-    no identity: that bout keeps the slot key '<slug>#<order>'.
+    pair, so it opens a new bout and the old one is cancelled.
+
+    A TBD corner is no identity, but the bout is NEVER keyed '<slug>#<order>'
+    any more: that is the key of every legacy row without fmid, and when the
+    legacy bout of that slot had left the card, a TBD bout landing in the slot
+    upserted onto its row and inherited its id (prediction) and odds (Codex,
+    9-dic). "Cris Tres vs. TBD" is keyed by its pair with the placeholder,
+    '<slug>#cris tres|tbd'; TBD vs. TBD, which has no identity at all, by
+    '<slug>#tbd|tbd#<order>'. Neither can collide with a legacy '#N' key nor
+    with a pair of two real fighters. reconcile_upcoming_fight_source_id never
+    adopts a row for a TBD bout (TBD is no evidence), so when the TBD is
+    filled the bout opens a new row, like any other new pair.
 
     Accepted cost: without fmid the name is part of the identity. If an
     UNRESOLVED corner is respelled beyond accents/case/spacing ("Sean King" ->
@@ -487,9 +497,9 @@ def _bout_key(event_source_id: str, fmid: str, order: int, red: str, blue: str) 
     """
     if fmid:
         return fmid
-    if "TBD" in (red, blue):
-        return f"{event_source_id}#{order}"
     first, second = sorted((_fold_key_name(red), _fold_key_name(blue)))
+    if red == "TBD" and blue == "TBD":
+        return f"{event_source_id}#{first}|{second}#{order}"
     return f"{event_source_id}#{first}|{second}"
 
 
@@ -508,8 +518,9 @@ def _parse_bouts(soup: BeautifulSoup, event_source_id: str) -> list[ParsedBout]:
         key = _bout_key(event_source_id, fmid, order, red or "TBD", blue or "TBD")
         if not fmid and key in keys:
             # The same pair twice on one card (never seen): two bouts under one
-            # key would upsert onto the same row, so the second keeps its slot.
-            key = f"{event_source_id}#{order}"
+            # key would upsert onto the same row, so the second adds its slot.
+            # Never a bare '#<order>': that is a legacy row's key (Codex 9-dic).
+            key = f"{key}#{order}"
         keys.add(key)
         bouts.append(
             ParsedBout(
@@ -798,9 +809,9 @@ def _write_event_bouts(connection, match, counts: Counter, event: ParsedEvent, e
     # existing row of this (event, pairing) whose source_id drifted so the
     # upsert updates it in place instead of inserting a phantom duplicate
     # (a 'cancelled' twin sharing the bout_order — see event 1060).
-    # Every pair is relabelled BEFORE any upsert [i5]: a TBD bout keeps the
-    # slot key '<slug>#<order>', which may still name a legacy row of another
-    # pair; upserting it first would overwrite that row.
+    # Every pair is relabelled BEFORE any upsert [i5], so no upsert ever lands
+    # on a key another bout of this card is about to adopt. (A TBD bout no
+    # longer uses the legacy slot key '<slug>#<order>': see _bout_key.)
     for bout, red_id, blue_id in resolved:
         reconcile_upcoming_fight_source_id(
             connection, event_id, SOURCE, bout.fmid,
