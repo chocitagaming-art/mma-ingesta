@@ -477,6 +477,13 @@ def _bout_key(event_source_id: str, fmid: str, order: int, red: str, blue: str) 
     pairing, with that bout's odds, prediction and link. A substitute is a new
     pair, so it opens a new bout and the old one is cancelled. A TBD corner is
     no identity: that bout keeps the slot key '<slug>#<order>'.
+
+    Accepted cost: without fmid the name is part of the identity. If an
+    UNRESOLVED corner is respelled beyond accents/case/spacing ("Sean King" ->
+    "Sean King III"), the key changes and reconcile_upcoming_fight_source_id
+    cannot adopt the row (no ids, and its name match is LOWER() only), so the
+    bout opens a new row and the old one is cancelled. A resolved pair is
+    adopted by ids and keeps its row.
     """
     if fmid:
         return fmid

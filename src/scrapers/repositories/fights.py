@@ -123,7 +123,8 @@ def reconcile_upcoming_fight_source_id(
     Why this is needed: upcoming bouts are keyed by (source, source_id) where
     source_id is ufc.com's per-fight fmid — which is NOT stable across scrapes.
     An early-prelim first scraped without a data-fmid gets the fallback
-    "<event>#<order>"; once UFC assigns the real fmid, a re-scrape can't match
+    key (the pair key "<event>#<a>|<b>" since [i5], "<event>#<order>"
+    before); once UFC assigns the real fmid, a re-scrape can't match
     on (source, source_id) and inserts a NEW row, and the old one — no longer
     among the kept ids — is flipped to 'cancelled'. Result: two rows for the
     same pairing sharing a bout_order (a phantom 'cancelled' + the active one),
@@ -344,6 +345,11 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
                 -- a NULL side is NULL, and no AND/OR below can turn NULL into
                 -- TRUE unless another comparison is TRUE on its own, so the
                 -- CASE falls to ELSE: an unknown corner never counts.
+                -- Known limit: a substitute that first arrives UNRESOLVED
+                -- keeps the old prices for good. That run the fighter_*_id
+                -- CASE above stores NULL for the new name, so when the matcher
+                -- resolves it later the comparison is NULL <> id and is again
+                -- no evidence; only refresh-odds pricing the new pair fixes it.
                 odds_red = CASE
                     WHEN fights.winner_id IS NULL AND fights.method IS NULL
                      AND (fights.fighter_red_id <> EXCLUDED.fighter_red_id

@@ -22,8 +22,9 @@ both were NULL (guarded UPDATE, never clobbers another source's linkage nor the
 unique (source, source_id) index), so future sweeps cover it directly.
 
 Matching: bouts are keyed by data-fmid, which upcoming_events stored verbatim in
-fights.source_id (fallback '<slug>#<order>'), so each parsed corner maps to the
-fighter_red_id/fighter_blue_id already resolved in our fights table. When that
+fights.source_id (without one, the pair key of upcoming_events._bout_key), so
+each parsed corner maps to the fighter_red_id/fighter_blue_id already resolved
+in our fights table. When that
 row is missing or the corner id is NULL, the central name matcher (same
 espn+rankings chain the daily scraper uses) resolves the corner name. Deduced
 events (ufcstats fights carry no ufc.com fmid) always resolve via the matcher.
