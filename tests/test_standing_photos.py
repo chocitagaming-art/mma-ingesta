@@ -156,6 +156,9 @@ def test_update_standing_photo_same_value_reports_no_update(fakedb):
 
 
 _EVENT_ROWS = [(10, "ufc-328")]
+# _get_event_corner_ids row shape: (source_id, fighter_red_id, fighter_blue_id,
+# fighter_red_name, fighter_blue_name).
+_ROW = ("12722", 1, 2, "Khamzat Chimaev", "Sean Strickland")
 # get_all_fighters row shape: (id, name, nickname, nationality, birth_date,
 # height_cm, reach_cm, weight_grams, stance).
 _FIGHTER_ROWS = [
@@ -223,7 +226,7 @@ def _standing_variant_updates(fakedb, conn):
 
 
 def test_backfill_updates_both_corners_via_fights_source_id(fakedb):
-    conn = fakedb.Connection(_responder(fight_rows=[("12722", 1, 2)]))
+    conn = fakedb.Connection(_responder(fight_rows=[_ROW]))
     counts = backfill_standing_photos.backfill(conn, _fetch)
     assert counts["events"] == 1
     assert counts["images_found"] == 2
@@ -240,8 +243,33 @@ def test_backfill_updates_both_corners_via_fights_source_id(fakedb):
     assert conn.commits == 1  # one commit per event
 
 
+def test_backfill_aligns_corners_by_name_when_ufc_swapped_them(fakedb):
+    # Codex 9-dic: the stored row has Strickland (2) in red and Chimaev (1) in
+    # blue; ufc.com now lists them the other way round. By position, Chimaev's
+    # red photo went to Strickland. Each corner takes the stored id of the
+    # stored corner with ITS name.
+    row = ("12722", 2, 1, "Sean Strickland", "Khamzat Chimaev")
+    conn = fakedb.Connection(_responder(fight_rows=[row]))
+    counts = backfill_standing_photos.backfill(conn, _fetch)
+    assert counts["matched"] == 2
+    updates = _standing_updates(fakedb, conn)
+    assert [(p[0], p[1]) for _sql, p in updates] == [(RED_URL, 1), (BLUE_URL, 2)]
+
+
+def test_backfill_without_a_name_correspondence_uses_the_name_matcher(fakedb):
+    # The stored row under this key names other people (a substitute the
+    # daily scraper has not seen yet): no stored id is trusted, the matcher
+    # resolves each corner by its ufc.com name.
+    row = ("12722", 7, 8, "Otro Rojo", "Otro Azul")
+    conn = fakedb.Connection(_responder(fight_rows=[row]))
+    counts = backfill_standing_photos.backfill(conn, _fetch)
+    assert counts["matched"] == 2
+    updates = _standing_updates(fakedb, conn)
+    assert [p[1] for _sql, p in updates] == [1, 2]
+
+
 def test_backfill_dry_run_writes_nothing(fakedb):
-    conn = fakedb.Connection(_responder(fight_rows=[("12722", 1, 2)]))
+    conn = fakedb.Connection(_responder(fight_rows=[_ROW]))
     counts = backfill_standing_photos.backfill(conn, _fetch, dry_run=True)
     assert counts["images_found"] == 2
     assert counts["matched"] == 2
@@ -254,7 +282,9 @@ def test_backfill_dry_run_writes_nothing(fakedb):
 def test_backfill_falls_back_to_name_matcher_when_corner_id_missing(fakedb):
     # The fights row exists but both corner ids are NULL (unmatched at scrape
     # time): the central matcher resolves them by the parsed corner names.
-    conn = fakedb.Connection(_responder(fight_rows=[("12722", None, None)]))
+    conn = fakedb.Connection(
+        _responder(fight_rows=[("12722", None, None, "Khamzat Chimaev", "Sean Strickland")])
+    )
     counts = backfill_standing_photos.backfill(conn, _fetch)
     assert counts["matched"] == 2
     updates = _standing_updates(fakedb, conn)
@@ -273,7 +303,7 @@ def test_backfill_counts_unmatched_corner_without_writing(fakedb):
 
 
 def test_backfill_counts_fetch_errors_and_continues(fakedb):
-    conn = fakedb.Connection(_responder(fight_rows=[("12722", 1, 2)]))
+    conn = fakedb.Connection(_responder(fight_rows=[_ROW]))
 
     def boom(url: str) -> BeautifulSoup:
         raise RuntimeError("HTTP 500")
@@ -316,7 +346,7 @@ def test_backfill_upcoming_skips_the_deduced_slug_round(fakedb):
     # Round B only probes COMPLETED ufcstats events: nothing to do with the
     # fight-week photos, so the upcoming pass never queries nor fetches them.
     conn = fakedb.Connection(
-        _responder(fight_rows=[("12722", 1, 2)], deduced_rows=_DEDUCED_ROWS)
+        _responder(fight_rows=[_ROW], deduced_rows=_DEDUCED_ROWS)
     )
     fetched = []
 

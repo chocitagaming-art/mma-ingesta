@@ -24,8 +24,12 @@ unique (source, source_id) index), so future sweeps cover it directly.
 Matching: bouts are keyed by data-fmid, which upcoming_events stored verbatim in
 fights.source_id (without one, the pair key of upcoming_events._bout_key), so
 each parsed corner maps to the fighter_red_id/fighter_blue_id already resolved
-in our fights table. When that
-row is missing or the corner id is NULL, the central name matcher (same
+in our fights table, ALIGNED BY NAME (_aligned_corner_ids): the pair key
+ignores the corner order, and ufc.com may have swapped the corners since the
+last scrape, so a corner takes the stored id of the stored corner with its
+ufc.com name, never the one in the same position (Codex 9-dic). When that
+row is missing, no stored corner has the name, or the corner id is NULL, the
+central name matcher (same
 espn+rankings chain the daily scraper uses) resolves the corner name. Deduced
 events (ufcstats fights carry no ufc.com fmid) always resolve via the matcher.
 
@@ -83,6 +87,7 @@ from .upcoming_events import (
     _get_soup,
     _make_matcher,
     _new_session,
+    _fold_key_name,
     _parse_bouts,
     _standing_direction,
 )
@@ -200,17 +205,21 @@ def _claim_event_source(connection, event_id: int, slug: str) -> bool:
         return cursor.rowcount > 0
 
 
-def _get_event_corner_ids(
-    connection, event_id: int
-) -> dict[str, tuple[int | None, int | None]]:
+StoredCorners = tuple[int | None, int | None, str | None, str | None]
+
+
+def _get_event_corner_ids(connection, event_id: int) -> dict[str, StoredCorners]:
     """This event's fights keyed by bout source_id (the ufc.com data-fmid, or
     without one the pair key of upcoming_events._bout_key) ->
-    (fighter_red_id, fighter_blue_id). Both sides use the same _parse_bouts;
-    a miss falls back to the name matcher in _apply_bouts."""
+    (fighter_red_id, fighter_blue_id, fighter_red_name, fighter_blue_name).
+    Both sides use the same _parse_bouts; _aligned_corner_ids pairs each
+    parsed corner with a stored one by name, and a miss falls back to the
+    name matcher in _apply_bouts."""
     with connection.cursor() as cursor:
         cursor.execute(
             """
-            SELECT source_id, fighter_red_id, fighter_blue_id
+            SELECT source_id, fighter_red_id, fighter_blue_id,
+                   fighter_red_name, fighter_blue_name
             FROM fights
             WHERE event_id = %s AND source = %s
             """,
@@ -220,9 +229,39 @@ def _get_event_corner_ids(
             str(row[0]): (
                 int(row[1]) if row[1] is not None else None,
                 int(row[2]) if row[2] is not None else None,
+                row[3],
+                row[4],
             )
             for row in cursor.fetchall()
         }
+
+
+def _aligned_corner_ids(
+    stored: StoredCorners | None, red_name: str, blue_name: str
+) -> tuple[int | None, int | None]:
+    """The stored ids for the parsed (red, blue) corners, matched BY NAME.
+
+    A parsed corner takes the id of the stored corner whose ufc.com name is
+    its own (folded like the bout key: case, accents, spacing), whichever
+    corner that is; no such corner, or an ambiguous one, gives None and the
+    caller asks the name matcher. Never by position: the pair key survives a
+    corner swap, so by position the red photo could land on the blue fighter.
+    """
+    if stored is None:
+        return None, None
+    red_id, blue_id, red_stored, blue_stored = stored
+    by_name: dict[str, int | None] = {}
+    for name, fighter_id in ((red_stored, red_id), (blue_stored, blue_id)):
+        if not name:
+            continue
+        key = _fold_key_name(name)
+        # The same stored name in both corners is no correspondence at all.
+        by_name[key] = None if key in by_name else fighter_id
+    red = by_name.get(_fold_key_name(red_name)) if red_name != "TBD" else None
+    blue = by_name.get(_fold_key_name(blue_name)) if blue_name != "TBD" else None
+    if red is not None and red == blue:
+        return None, None
+    return red, blue
 
 
 def _fetch_bouts(fetch: FetchSoup, slug: str) -> list[ParsedBout]:
@@ -242,7 +281,9 @@ def _apply_bouts(
     """Write each parsed corner's standing photo onto its fighter row."""
     corner_ids = _get_event_corner_ids(connection, event_id)
     for bout in bouts:
-        red_id, blue_id = corner_ids.get(bout.fmid, (None, None))
+        red_id, blue_id = _aligned_corner_ids(
+            corner_ids.get(bout.fmid), bout.red_name, bout.blue_name
+        )
         for fighter_id, name, image_url in (
             (red_id, bout.red_name, bout.red_image_url),
             (blue_id, bout.blue_name, bout.blue_image_url),
