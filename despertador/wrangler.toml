@@ -14,7 +14,7 @@
 #      npx wrangler secret put GITHUB_DISPATCH_TOKEN   (pegar el token)
 #      npx wrangler deploy
 #   3. Un solo Cron Trigger (72 disparos al dia, casi todos sin nada que lanzar).
-#   Desplegado el 9-dic-2026 (version e5437eba), token mma-despertador de
+#   Desplegado el 9-dic-2026 (`npx wrangler deployments list`), token mma-despertador de
 #   chocitagaming-art: caduca el 9-mar-2027. Antes, otro token y `secret put`.
 #
 # VERIFICAR EJECUTANDO, NO MIRANDO (despues del deploy):
