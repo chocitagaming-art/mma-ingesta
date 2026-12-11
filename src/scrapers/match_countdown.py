@@ -41,15 +41,22 @@ is accepted only when ALL hold on the accent-stripped, casefolded title:
      its careo, see match_faceoffs._TITLE_NUM_TEMPLATE). Fight Night without a
      number: a place or brand token of the event, and NO "ufc <N>" at all (that
      is another card's Countdown, even in the same city);
-  5. published within [event_date - 14 d, event_date + 1 d]: measured 6 days
-     before in 9 of 9, so 14 leaves a full week of margin and still keeps the
-     previous card's Countdown out for a fortnightly calendar;
+  5. published within [event_date - 9 d, event_date - 3 d]: measured 6 days
+     before in 9 of 9, so 3 days of margin each side. NO WIDER: the window is
+     7 days on purpose, so two cards a week apart (the APEX, Saturday after
+     Saturday, both 'vegas') never share a day of it. The old [-14, +1] (15
+     days) let card A's Countdown land on card B the day A stopped being a
+     target (review of 11-dic);
   6. at least MIN_DURATION_SECONDS long when a YOUTUBE_API_KEY lets us ask (a
      Full Episode is never under 23 min). Without a key it degrades to OPEN, on
      purpose: see match_faceoffs._duration_ok.
-Two DISTINCT Full Episodes for one card -> none, with a WARNING. One video that
-matches two cards in the same run -> neither. Better to miss than to
-mis-attribute: an unmatched card stays NULL and retries on the next run.
+Two DISTINCT Full Episodes for one card -> none, with a WARNING. Cross-card,
+in run(): a video that ALSO passes the guard of another card goes to neither,
+and that other card counts even when it is no longer a target (already filled,
+or past): get_neighbor_events reads every card whose window can overlap a
+target's. A video another card already holds is not a candidate at all.
+Better to miss than to mis-attribute: an unmatched card stays NULL and retries
+on the next run.
 
 Usage:
     python -m src.scrapers.match_countdown            # dry-run: report, no writes
@@ -104,8 +111,14 @@ _TITLE_NUMS_RE = re.compile(r"(?<!#)\bufc\s+(\d{2,4})\b")
 # ("Crypto.com UFC 331", "Polymarket UFC 334").
 _EVENT_NUM_RE = re.compile(r"\bufc\s*(\d{2,4})\b", re.IGNORECASE)
 
-_DAYS_BEFORE = 14
-_DAYS_AFTER = 1
+# The window, in days before the card: [event_date - 9, event_date - 3].
+_DAYS_BEFORE = 9
+_DAYS_BEFORE_MIN = 3
+# Two cards whose windows can share a day are at most this far apart.
+_NEIGHBOR_SPAN = _DAYS_BEFORE - _DAYS_BEFORE_MIN
+# Target cards: from yesterday to two weeks ahead (get_target_events).
+_TARGET_DAYS_PAST = 1
+_TARGET_DAYS_AHEAD = 14
 
 REPORT_KEYS = ("targets", "matched", "ambiguous", "no_match", "written")
 
@@ -141,6 +154,28 @@ def _belongs_to(event: TargetEvent, title_n: str) -> bool:
     ) or _title_has_place_token(title_n, _name_tokens(event.name))
 
 
+def _in_window(event: TargetEvent, video: FeedVideo) -> bool:
+    """Guard 5: published within [event_date - 9 d, event_date - 3 d]."""
+    if event.event_date is None:
+        return False
+    lo = event.event_date - timedelta(days=_DAYS_BEFORE)
+    hi = event.event_date - timedelta(days=_DAYS_BEFORE_MIN)
+    return lo <= video.published <= hi
+
+
+def _full_episode_of(event: TargetEvent, video: FeedVideo) -> bool:
+    """Would this video be a Full Episode candidate of this card (guards 1-5;
+    the duration is the video's own and does not depend on the card)."""
+    if not _in_window(event, video):
+        return False
+    title_n = _norm(video.title)
+    return (
+        _countdown_title(title_n)
+        and bool(_FULL_EPISODE_RE.search(title_n))
+        and _belongs_to(event, title_n)
+    )
+
+
 def match_countdown(
     event: TargetEvent,
     videos: list[FeedVideo],
@@ -150,15 +185,13 @@ def match_countdown(
     docstring for the six guards; two distinct Full Episodes -> None."""
     if event.event_date is None:
         return None
-    lo = event.event_date - timedelta(days=_DAYS_BEFORE)
-    hi = event.event_date + timedelta(days=_DAYS_AFTER)
 
     candidates: dict[str, FeedVideo] = {}
     pieces = 0
     for video in videos:
         if video.video_id in candidates:
             continue
-        if not (lo <= video.published <= hi):
+        if not _in_window(event, video):
             continue
         title_n = _norm(video.title)
         if not _countdown_title(title_n) or not _belongs_to(event, title_n):
@@ -198,8 +231,8 @@ def get_target_events(connection) -> list[TargetEvent]:
     """Cards from yesterday to two weeks ahead whose Countdown is still NULL.
 
     No status filter: on the card's own day it may already say 'completed'
-    and the Countdown is still the right video for its page. Yesterday is the
-    edge of the [-14, +1] window; older cards are never chased."""
+    and the Countdown is still the right video for its page (one set late
+    by hand, say). Older cards are never chased."""
     with connection.cursor() as cursor:
         cursor.execute(
             """
@@ -216,6 +249,32 @@ def get_target_events(connection) -> list[TargetEvent]:
         ]
 
 
+def get_neighbor_events(connection) -> list[tuple[TargetEvent, str | None]]:
+    """EVERY card whose window can share a day with a target's, with the
+    Countdown it already holds: any status, filled or not. A card that is no
+    longer a target (filled, or already past) still owns the videos of its
+    own window, and nobody else may take them. The targets' range widened by
+    _NEIGHBOR_SPAN each side (same idea as get_weighin_neighbor_events)."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT id, name, location, event_date, countdown_video_id
+            FROM events
+            WHERE event_date IS NOT NULL
+              AND event_date BETWEEN CURRENT_DATE - %s AND CURRENT_DATE + %s
+            ORDER BY event_date ASC
+            """,
+            (
+                _TARGET_DAYS_PAST + _NEIGHBOR_SPAN,
+                _TARGET_DAYS_AHEAD + _NEIGHBOR_SPAN,
+            ),
+        )
+        return [
+            (TargetEvent(int(r[0]), str(r[1]), r[2], r[3]), r[4])
+            for r in cursor.fetchall()
+        ]
+
+
 def run(
     connection,
     *,
@@ -223,28 +282,49 @@ def run(
     videos: list[FeedVideo],
     durations: dict[str, int] | None = None,
     events: list[TargetEvent] | None = None,
+    neighbors: list[tuple[TargetEvent, str | None]] | None = None,
 ) -> Counter:
-    """Match every target card and (with ``apply``) write, one commit each."""
+    """Match every target card and (with ``apply``) write, one commit each.
+
+    Cross-card guards, on top of match_countdown (review of 11-dic: two APEX
+    Fight Nights a week apart, and the Countdown of the first ended up on the
+    second the day the first stopped being a target):
+      - a video another card already holds is never a candidate;
+      - a video that also passes the guard of ANOTHER known card (target or
+        neighbor: filled, or past) is no one's.
+    And the UPDATE itself refuses an id another row already holds."""
     counts: Counter = Counter()
     if events is None:
         events = get_target_events(connection)
+    if neighbors is None:
+        neighbors = get_neighbor_events(connection)
     counts["targets"] = len(events)
 
-    picks: dict[int, FeedVideo] = {}
-    for event in events:
-        video = match_countdown(event, videos, durations)
-        if video is not None:
-            picks[event.id] = video
+    claimed = {vid for _, vid in neighbors if vid}
+    known = {ev.id: ev for ev, _ in neighbors}
+    known.update({ev.id: ev for ev in events})
+    pool = [v for v in videos if v.video_id not in claimed]
 
-    taken = Counter(v.video_id for v in picks.values())
     for event in events:
-        video = picks.get(event.id)
-        if video is not None and taken[video.video_id] > 1:
-            LOGGER.warning(
-                "Countdown %s %r casa con varias veladas a la vez; no se escribe "
-                "en el evento %d %r.",
-                video.video_id, video.title, event.id, event.name,
-            )
+        others = [ev for ev in known.values() if ev.id != event.id]
+        usable: list[FeedVideo] = []
+        shared = 0
+        for video in pool:
+            if _full_episode_of(event, video):
+                rivals = [o for o in others if _full_episode_of(o, video)]
+                if rivals:
+                    LOGGER.warning(
+                        "Countdown %s %r casa tambien con %s; no se escribe "
+                        "en el evento %d %r.",
+                        video.video_id, video.title,
+                        ", ".join(f"{o.id} {o.name!r}" for o in rivals),
+                        event.id, event.name,
+                    )
+                    shared += 1
+                    continue
+            usable.append(video)
+        video = match_countdown(event, usable, durations)
+        if video is None and shared:
             counts["ambiguous"] += 1
             continue
         if video is None:
@@ -287,6 +367,7 @@ def main(argv: list[str] | None = None) -> None:
     settings = get_settings()
     with connect(settings.database_url) as connection:
         events = get_target_events(connection)
+        neighbors = get_neighbor_events(connection) if events else []
         # Close the read transaction BEFORE the network: a connection left idle
         # in a transaction is what Neon kills.
         connection.rollback()
@@ -333,7 +414,7 @@ def main(argv: list[str] | None = None) -> None:
 
         counts = run(
             connection, apply=args.apply, videos=videos,
-            durations=durations, events=events,
+            durations=durations, events=events, neighbors=neighbors,
         )
     _report(counts, args.apply)
 

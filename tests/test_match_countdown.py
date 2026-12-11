@@ -11,9 +11,10 @@ escribe en events.countdown_video_id (+ _title), FIRST-WRITER-WINS:
      con solo piezas no se escribe nada: una pieza ocuparia la columna y el
      completo ya no podria entrar nunca;
   3. rechaza el Countdown de otro numero, el hashtag pegado («#ufc335»), un
-     short, uno fuera de la ventana [velada - 14 d, velada + 1 d], trailers y
+     short, uno fuera de la ventana [velada - 9 d, velada - 3 d], trailers y
      el boxeo que sube el mismo canal;
-  4. no pisa un Countdown ya puesto, y un video no va a dos veladas;
+  4. no pisa un Countdown ya puesto, y un video no va a dos veladas, ni
+     siquiera dias despues, cuando una de las dos ya no es objetivo;
   5. sin objetivos no se gasta ni una unidad de cuota.
 
 LOS DATOS REALES salen de una medicion del 11-dic-2026 sobre las ~4.000
@@ -218,11 +219,29 @@ def test_rechaza_uno_publicado_20_dias_antes():
 
 @pytest.mark.parametrize(
     "delta, casa",
-    [(-14, True), (-15, False), (-6, True), (0, True), (1, True), (2, False)],
+    [
+        (-10, False),
+        (-9, True),
+        (-6, True),
+        (-3, True),
+        (-2, False),
+        (0, False),
+        (1, False),
+    ],
 )
-def test_la_ventana_es_de_14_dias_antes_a_1_despues(delta, casa):
+def test_la_ventana_es_de_9_a_3_dias_antes(delta, casa):
+    """Medido: 6 dias antes en 9 de 9. La ventana dura 7 dias y no mas, para
+    que dos veladas a una semana (el APEX, sabado tras sabado) no se toquen:
+    con [-14, +1] el Countdown de una caia tambien en la de la otra."""
     video = _video(COUNTDOWN_TITULO, dia=EVENTO_1097.event_date + timedelta(days=delta))
     assert (mc.match_countdown(EVENTO_1097, [video]) is not None) is casa
+
+
+def test_las_ventanas_de_dos_veladas_a_una_semana_no_se_tocan():
+    antes = mc._DAYS_BEFORE
+    despues = mc._DAYS_BEFORE_MIN
+    assert antes - despues + 1 <= 7, "ventana de mas de 7 dias: se solapan"
+    assert antes >= 6 >= despues, "la medicion (6 dias antes) debe quedar dentro"
 
 
 @pytest.mark.parametrize(
@@ -363,11 +382,12 @@ class _BaseConUnEvento:
 
     def __call__(self, sql, params=None):
         plano = " ".join(sql.split())
+        e = self.evento
+        if plano.startswith("SELECT") and not _es_consulta_de_objetivos(plano):
+            return [(e.id, e.name, e.location, e.event_date, self.countdown)]
         if plano.startswith("SELECT"):
-            assert "countdown_video_id IS NULL" in plano
             if self.countdown is not None:
                 return []
-            e = self.evento
             return [(e.id, e.name, e.location, e.event_date)]
         if plano.startswith("UPDATE"):
             if "countdown_video_id IS NULL" not in plano or self.countdown is not None:
@@ -424,23 +444,194 @@ def test_la_consulta_de_objetivos_mira_de_ayer_a_14_dias_y_solo_los_null(fakedb)
     assert "CURRENT_DATE - 1" in sql and "CURRENT_DATE + 14" in sql
 
 
+def test_la_consulta_de_vecinas_cubre_las_ventanas_que_se_solapan(fakedb):
+    """Una velada objetivo va de ayer a +14; otra cuya ventana comparta algun
+    dia con la suya esta a 6 dias como mucho: de -7 a +20, sin mirar la
+    columna (las ya puestas y las pasadas tambien cuentan)."""
+    conn = fakedb.Connection(lambda sql, params=None: [])
+    assert mc.get_neighbor_events(conn) == []
+
+    sql, params = conn.cursors[0].executed[0]
+    plano = " ".join(sql.split())
+    assert "countdown_video_id IS NULL" not in plano
+    assert "countdown_video_id" in plano
+    assert params == (1 + 6, 14 + 6)
+
+
+def _es_consulta_de_objetivos(sql):
+    return "countdown_video_id IS NULL" in " ".join(sql.split())
+
+
+def _responder_filas(filas):
+    """SELECT de objetivos -> las filas; SELECT de vecinas -> las mismas con su
+    Countdown (NULL); UPDATE -> una fila tocada."""
+
+    def responder(sql, params=None):
+        if not sql.strip().upper().startswith("SELECT"):
+            return [(1,)]
+        if _es_consulta_de_objetivos(sql):
+            return list(filas)
+        return [tuple(f) + (None,) for f in filas]
+
+    return responder
+
+
 def test_un_video_que_casa_con_dos_veladas_no_va_a_ninguna(fakedb):
-    """Dos veladas del APEX en la misma ventana y un «UFC Vegas Countdown»."""
+    """Dos veladas del APEX con dos dias de diferencia (las ventanas se
+    solapan) y un «UFC Vegas Countdown» dentro de las dos."""
     otra = TargetEvent(
-        1109, "UFC Fight Night: TBD vs. TBD", APEX.location, date(2027, 1, 30)
+        1109, "UFC Fight Night: TBD vs. TBD", APEX.location, date(2027, 1, 25)
     )
     filas = [(e.id, e.name, e.location, e.event_date) for e in (APEX, otra)]
 
-    def responder(sql, params=None):
-        return filas if sql.strip().upper().startswith("SELECT") else [(1,)]
-
-    conn = fakedb.Connection(responder)
+    conn = fakedb.Connection(_responder_filas(filas))
     video = _video("UFC Vegas Countdown - Full Episode", dia=date(2027, 1, 19))
 
     counts = mc.run(conn, apply=True, videos=[video])
 
     assert counts["written"] == 0
     assert fakedb.mutating_statements(conn) == []
+
+
+# --- 3b. Varias pasadas, una por dia, como el cron ----------------------------
+
+
+class _TablaEvents:
+    """La tabla events en memoria, con su CURRENT_DATE (``hoy``) movible.
+
+    Respeta lo que hace la base de verdad: la consulta de objetivos (de ayer a
+    14 dias y con la columna a NULL), la de vecinas (por fecha, con lo que
+    tengan puesto) y el UPDATE con IS NULL + NOT EXISTS."""
+
+    def __init__(self, eventos, puestos=None):
+        self.eventos = {e.id: e for e in eventos}
+        self.countdown = {e.id: None for e in eventos}
+        self.countdown.update(puestos or {})
+        self.hoy = None
+
+    def __call__(self, sql, params=None):
+        plano = " ".join(sql.split())
+        if plano.startswith("SELECT"):
+            if _es_consulta_de_objetivos(plano):
+                lo, hi = self.hoy - timedelta(days=1), self.hoy + timedelta(days=14)
+                return [
+                    (e.id, e.name, e.location, e.event_date)
+                    for e in self.eventos.values()
+                    if lo <= e.event_date <= hi and self.countdown[e.id] is None
+                ]
+            atras, delante = params
+            lo = self.hoy - timedelta(days=atras)
+            hi = self.hoy + timedelta(days=delante)
+            return [
+                (e.id, e.name, e.location, e.event_date, self.countdown[e.id])
+                for e in self.eventos.values()
+                if lo <= e.event_date <= hi
+            ]
+        if plano.startswith("UPDATE"):
+            video_id, _titulo, event_id, _otra_vez = params
+            if self.countdown[event_id] is not None:
+                return []
+            if video_id in self.countdown.values():
+                return []
+            self.countdown[event_id] = video_id
+            return [(1,)]
+        raise AssertionError(f"SQL inesperado: {sql}")
+
+
+def _cron_dia_a_dia(fakedb, tabla, subidas, desde, hasta):
+    """Una pasada con --apply cada dia; cada dia el canal solo tiene lo ya
+    publicado."""
+    dia = desde
+    while dia <= hasta:
+        tabla.hoy = dia
+        conn = fakedb.Connection(tabla)
+        mc.run(conn, apply=True, videos=[v for v in subidas if v.published <= dia])
+        dia += timedelta(days=1)
+    return {i: tabla.countdown[i] for i in sorted(tabla.countdown)}
+
+
+APEX_B = TargetEvent(
+    1107,
+    "UFC Fight Night: Royval vs. Kape",
+    "Meta APEX, Las Vegas, NV, United States",
+    date(2027, 1, 30),
+)
+VEGAS_A = FeedVideo(
+    "AAAAAAAAAAA", "UFC Vegas Countdown - Full Episode", date(2027, 1, 17)
+)
+
+
+def test_dos_veladas_del_apex_seguidas_b_no_hereda_el_countdown_de_a(fakedb):
+    """El hallazgo de la revision: A el 23-ene, B el 30-ene, las dos en el
+    APEX. El Countdown de A sale el 17-ene. Con la ventana de 15 dias casaba
+    con las dos, no iba a ninguna y, el dia que A dejaba de ser objetivo
+    (25-ene), B se lo quedaba. Ahora es de A, y B (solo una pieza) sigue NULL."""
+    pieza_b = FeedVideo(
+        "BBBBBBBpiez", "UFC Vegas Countdown - Royval vs Kape", date(2027, 1, 24)
+    )
+    tabla = _TablaEvents([APEX, APEX_B])
+
+    final = _cron_dia_a_dia(
+        fakedb, tabla, [VEGAS_A, pieza_b], date(2027, 1, 17), date(2027, 1, 31)
+    )
+
+    assert final == {APEX.id: "AAAAAAAAAAA", APEX_B.id: None}
+
+
+def test_dos_veladas_del_apex_seguidas_cada_una_con_su_countdown(fakedb):
+    """Variante: B tambien tiene su Full Episode (24-ene). Antes ninguna de
+    las dos recibia nada nunca (B veia siempre dos candidatos)."""
+    vegas_b = FeedVideo(
+        "BBBBBBBBBBB", "UFC Vegas Countdown - Full Episode", date(2027, 1, 24)
+    )
+    tabla = _TablaEvents([APEX, APEX_B])
+
+    final = _cron_dia_a_dia(
+        fakedb, tabla, [VEGAS_A, vegas_b], date(2027, 1, 17), date(2027, 1, 31)
+    )
+
+    assert final == {APEX.id: "AAAAAAAAAAA", APEX_B.id: "BBBBBBBBBBB"}
+
+
+def test_un_video_de_dos_veladas_seguidas_no_va_a_la_segunda_cuando_la_primera_pasa(
+    fakedb,
+):
+    """Viernes y sabado en Las Vegas (ventanas solapadas): el video casa con
+    las dos y no va a ninguna... tampoco al dia siguiente de la primera, cuando
+    ya no es objetivo. La primera sigue siendo VECINA y lo reclama."""
+    viernes = TargetEvent(
+        1110, "UFC Fight Night: Uno vs. Dos", APEX.location, date(2027, 1, 22)
+    )
+    sabado = TargetEvent(
+        1111, "UFC Fight Night: Tres vs. Cuatro", APEX.location, date(2027, 1, 23)
+    )
+    tabla = _TablaEvents([viernes, sabado])
+
+    final = _cron_dia_a_dia(
+        fakedb, tabla, [VEGAS_A], date(2027, 1, 17), date(2027, 1, 25)
+    )
+
+    assert final == {viernes.id: None, sabado.id: None}
+
+
+def test_un_video_ya_puesto_en_otra_velada_no_cuenta_como_candidato(fakedb):
+    """El operador fijo a mano el video X en la velada de Paris. X tambien
+    pasaria la guarda del APEX: no compite con el Countdown propio del APEX
+    (si compitiera, «dos episodios completos» -> ninguno)."""
+    paris = TargetEvent(
+        1112, "UFC Fight Night: Cinco vs. Seis", "Accor Arena, Paris, France",
+        date(2027, 1, 16),
+    )
+    a_mano = FeedVideo(
+        "XXXXXXXXXXX", "UFC Vegas Countdown: Full Episode", date(2027, 1, 18)
+    )
+    tabla = _TablaEvents([paris, APEX], puestos={paris.id: "XXXXXXXXXXX"})
+
+    final = _cron_dia_a_dia(
+        fakedb, tabla, [a_mano, VEGAS_A], date(2027, 1, 18), date(2027, 1, 18)
+    )
+
+    assert final == {paris.id: "XXXXXXXXXXX", APEX.id: "AAAAAAAAAAA"}
 
 
 # --- 4. main: cuota, feeds y salida -------------------------------------------
@@ -471,12 +662,7 @@ def lanzar(monkeypatch, fakedb):
         else:
             monkeypatch.delenv("YOUTUBE_API_KEY", raising=False)
 
-        def responder(sql, params=None):
-            if sql.strip().upper().startswith("SELECT"):
-                return list(filas)
-            return [(1,)]
-
-        conn = fakedb.Connection(responder)
+        conn = fakedb.Connection(_responder_filas(filas))
 
         def uploads(api_key, **kwargs):
             llamadas["uploads"].append(kwargs)
@@ -525,7 +711,7 @@ def test_main_con_apply_rescata_por_la_api_y_escribe(lanzar, fakedb):
 
     assert len(llamadas["uploads"]) == 1
     desde = llamadas["uploads"][0]["published_after"]
-    assert desde <= EVENTO_1097.event_date - timedelta(days=14)
+    assert desde <= EVENTO_1097.event_date - timedelta(days=mc._DAYS_BEFORE)
     # Solo se pregunta la duracion de los titulos con "countdown": 1 unidad.
     assert COUNTDOWN in llamadas["durations"][0]
     assert "G1eDScO8hk8" not in llamadas["durations"][0]
@@ -562,11 +748,7 @@ def test_main_si_la_api_revienta_sigue_con_el_rss(monkeypatch, fakedb):
     monkeypatch.setattr(mc, "fetch_channel_uploads", revienta)
     monkeypatch.setenv("YOUTUBE_API_KEY", "quota-key")
     rss = [_video(COUNTDOWN_TITULO)]
-    conn = fakedb.Connection(
-        lambda sql, params=None: [FILA_1097]
-        if sql.strip().upper().startswith("SELECT")
-        else [(1,)]
-    )
+    conn = fakedb.Connection(_responder_filas([FILA_1097]))
     monkeypatch.setattr(mc, "fetch_channel_feed", lambda *a, **k: rss)
     monkeypatch.setattr(mc, "fetch_video_durations", lambda *a, **k: {})
     monkeypatch.setattr(mc, "get_settings", lambda: SimpleNamespace(database_url="x"))

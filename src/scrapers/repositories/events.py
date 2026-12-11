@@ -238,9 +238,11 @@ def set_event_countdown_video(
         operator set by hand (scripts/fijar_videos_evento.py --countdown, which
         does overwrite on purpose) always wins and re-runs are idempotent;
       - ``NOT EXISTS (... o.countdown_video_id = video_id)``: one Countdown,
-        one card. Two Fight Nights at the Apex a week apart share the 'vegas'
-        token and the 14-day window, so one video could otherwise land on both,
-        one run after the other.
+        one card. It is only the LAST line: it protects a video some card
+        already wrote, not one that no card wrote yet. Keeping a video that
+        fits two cards off both, run after run (two Fight Nights at the Apex
+        share the 'vegas' token), is match_countdown.run's job: the 7-day
+        window and the neighbor cards (review of 11-dic).
     The id and its title travel together (the page prints the title under the
     player), the same rule as fijar_videos_evento.
 
