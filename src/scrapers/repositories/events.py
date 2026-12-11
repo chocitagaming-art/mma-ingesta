@@ -227,6 +227,40 @@ def set_event_weighin_video(
         return cursor.rowcount > 0
 
 
+def set_event_countdown_video(
+    connection: PgConnection, event_id: int, video_id: str | None, title: str | None
+) -> bool:
+    """Store the official UFC Countdown (Full Episode) of an event (migration 038).
+
+    Written by match_countdown. FIRST-WRITER-WINS, like the careo and the
+    weigh-in, with two guards in the WHERE:
+      - ``countdown_video_id IS NULL``: it NEVER overwrites, so whatever the
+        operator set by hand (scripts/fijar_videos_evento.py --countdown, which
+        does overwrite on purpose) always wins and re-runs are idempotent;
+      - ``NOT EXISTS (... o.countdown_video_id = video_id)``: one Countdown,
+        one card. Two Fight Nights at the Apex a week apart share the 'vegas'
+        token and the 14-day window, so one video could otherwise land on both,
+        one run after the other.
+    The id and its title travel together (the page prints the title under the
+    player), the same rule as fijar_videos_evento.
+
+    Returns True if a row was written."""
+    if not video_id:
+        return False
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE events
+            SET countdown_video_id = %s, countdown_video_title = %s
+            WHERE id = %s
+              AND countdown_video_id IS NULL
+              AND NOT EXISTS (SELECT 1 FROM events o WHERE o.countdown_video_id = %s)
+            """,
+            (video_id, title, event_id, video_id),
+        )
+        return cursor.rowcount > 0
+
+
 def set_event_image(
     connection: PgConnection, event_id: int, image_url: str
 ) -> bool:

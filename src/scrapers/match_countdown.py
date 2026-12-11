@@ -1,0 +1,342 @@
+"""Match each upcoming event to its official UFC "Countdown" (Full Episode) and
+store the YouTube id and title (migration 038).
+
+The Countdown is the first video of fight week: UFC uploads "UFC <N> Countdown -
+Full Episode" to its official channel the Sunday before the card. MEASURED on
+11-dic-2026 over the ~4,000 latest uploads of the channel (Jan-Dec 2026, the
+playlistItems + videos.list API): 23 titles say "countdown", and
+
+  - the 9 Full Episodes of the numbered cards 325-335 were ALL published
+    exactly 6 days before the card, and last 23-49 minutes;
+  - the same day, the same channel uploads PIECES of it ("UFC 335 Countdown -
+    Oliveira vs Lopes", 14-28 min), and they come AHEAD of the Full Episode in
+    the uploads list. A piece is a fine video, but the column is first-writer-
+    wins: a piece written first would lock the Full Episode out for good. So
+    only a Full Episode is written; with pieces only, the card stays NULL (the
+    operator can set one with fijar_videos_evento --countdown);
+  - UFC 329 (White House) only had a 61 s promo short and UFC 334 only a piece:
+    both correctly get nothing;
+  - the Korean re-uploads ("UFC 326 카운트다운 | ... #UFCCountdown") carry
+    hashtags and no "countdown" word: out;
+  - zero Fight Night Countdowns in the period. The Fight Night path (city or
+    brand token, as the careo) is there for when one shows up.
+
+WHY THE API IS NOT OPTIONAL HERE. The RSS feed only carries the ~15 latest
+uploads, and the channel uploads ~15 a day: a video published 6 days before the
+card is long gone from the RSS by the time anyone looks (on 11-dic the UFC 335
+Countdown of 6-dic was already out of it). With a YOUTUBE_API_KEY this pages the
+uploads playlist (playlistItems, 1 quota unit per 50 videos) back to the oldest
+window it needs. Without a key it still tries the RSS, which only catches a
+Countdown on the day it comes out.
+
+MATCH GUARD (conservative, same spirit as match_faceoffs.match_event) — a video
+is accepted only when ALL hold on the accent-stripped, casefolded title:
+  1. the word "countdown" AND "full episode";
+  2. none of the excluded words: '#' (hashtag shorts), trailer, teaser, promo,
+     shorts, preview, and the other sports of the same channel (boxing, zuffa,
+     bjj);
+  3. the word "ufc" with no hashtag glued to it (keeps Zuffa Boxing out);
+  4. numbered card: its "ufc <N>" with a REAL separator, and no other "ufc <M>"
+     ("#ufc335" and "UFC335" do not count: the hashtag gap that cost the 1090
+     its careo, see match_faceoffs._TITLE_NUM_TEMPLATE). Fight Night without a
+     number: a place or brand token of the event, and NO "ufc <N>" at all (that
+     is another card's Countdown, even in the same city);
+  5. published within [event_date - 14 d, event_date + 1 d]: measured 6 days
+     before in 9 of 9, so 14 leaves a full week of margin and still keeps the
+     previous card's Countdown out for a fortnightly calendar;
+  6. at least MIN_DURATION_SECONDS long when a YOUTUBE_API_KEY lets us ask (a
+     Full Episode is never under 23 min). Without a key it degrades to OPEN, on
+     purpose: see match_faceoffs._duration_ok.
+Two DISTINCT Full Episodes for one card -> none, with a WARNING. One video that
+matches two cards in the same run -> neither. Better to miss than to
+mis-attribute: an unmatched card stays NULL and retries on the next run.
+
+Usage:
+    python -m src.scrapers.match_countdown            # dry-run: report, no writes
+    python -m src.scrapers.match_countdown --apply    # persist matches
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import re
+from collections import Counter
+from datetime import timedelta
+
+import requests
+
+from .config import get_settings
+from .db import connect
+from .logging_config import configure_logging
+from .match_faceoffs import (
+    _UPLOADS_MAX_PAGES,
+    MIN_DURATION_SECONDS,
+    FeedVideo,
+    TargetEvent,
+    _duration_ok,
+    _merge_feeds,
+    _name_tokens,
+    _norm,
+    _place_tokens,
+    _title_has_place_token,
+    fetch_channel_feed,
+    fetch_channel_uploads,
+    fetch_video_durations,
+)
+from .repositories.events import set_event_countdown_video
+
+LOGGER = logging.getLogger(__name__)
+
+_COUNTDOWN_RE = re.compile(r"\bcountdown\b")
+_FULL_EPISODE_RE = re.compile(r"\bfull\s+episode\b")
+_EXCLUDE_RE = re.compile(
+    r"#|\btrailers?\b|\bteasers?\b|\bpromos?\b|\bshorts?\b|\bpreview\b"
+    r"|\bboxing\b|\bzuffa\b|\bbjj\b"
+)
+_UFC_WORD_RE = re.compile(r"(?<!#)\bufc\b")
+# Same rule as match_faceoffs._TITLE_NUM_TEMPLATE, but collecting EVERY number
+# in the title: a real separator, nothing glued to a '#'.
+_TITLE_NUMS_RE = re.compile(r"(?<!#)\bufc\s+(\d{2,4})\b")
+# The event NAME is produced by our own scraper: the faceoff rule applies
+# ("Crypto.com UFC 331", "Polymarket UFC 334").
+_EVENT_NUM_RE = re.compile(r"\bufc\s*(\d{2,4})\b", re.IGNORECASE)
+
+_DAYS_BEFORE = 14
+_DAYS_AFTER = 1
+
+REPORT_KEYS = ("targets", "matched", "ambiguous", "no_match", "written")
+
+
+def _countdown_title(title_n: str) -> bool:
+    """Has the word countdown and none of the excluded words."""
+    return bool(_COUNTDOWN_RE.search(title_n)) and not _EXCLUDE_RE.search(title_n)
+
+
+def countdown_candidate_ids(*feeds: list[FeedVideo] | None) -> list[str]:
+    """Ids worth a videos.list lookup: titles that already passed the word
+    guard. A handful per run, so the duration check is one batch, 1 unit."""
+    ids: list[str] = []
+    for feed in feeds:
+        for video in feed or []:
+            if _countdown_title(_norm(video.title)):
+                ids.append(video.video_id)
+    return list(dict.fromkeys(ids))
+
+
+def _belongs_to(event: TargetEvent, title_n: str) -> bool:
+    """Guards 3 and 4 of the module docstring: is this title about THIS card."""
+    if not _UFC_WORD_RE.search(title_n):
+        return False
+    numbers = set(_TITLE_NUMS_RE.findall(title_n))
+    event_num = _EVENT_NUM_RE.search(event.name or "")
+    if event_num:
+        return numbers == {event_num.group(1)}
+    if numbers:
+        return False
+    return _title_has_place_token(
+        title_n, _place_tokens(event.location)
+    ) or _title_has_place_token(title_n, _name_tokens(event.name))
+
+
+def match_countdown(
+    event: TargetEvent,
+    videos: list[FeedVideo],
+    durations: dict[str, int] | None = None,
+) -> FeedVideo | None:
+    """The card's official Countdown Full Episode, or None. See the module
+    docstring for the six guards; two distinct Full Episodes -> None."""
+    if event.event_date is None:
+        return None
+    lo = event.event_date - timedelta(days=_DAYS_BEFORE)
+    hi = event.event_date + timedelta(days=_DAYS_AFTER)
+
+    candidates: dict[str, FeedVideo] = {}
+    pieces = 0
+    for video in videos:
+        if video.video_id in candidates:
+            continue
+        if not (lo <= video.published <= hi):
+            continue
+        title_n = _norm(video.title)
+        if not _countdown_title(title_n) or not _belongs_to(event, title_n):
+            continue
+        if not _duration_ok(video.video_id, durations):
+            LOGGER.info(
+                "Countdown descartado %s %r: %ds < %ds (parece un short).",
+                video.video_id,
+                video.title,
+                (durations or {}).get(video.video_id, -1),
+                MIN_DURATION_SECONDS,
+            )
+            continue
+        if not _FULL_EPISODE_RE.search(title_n):
+            pieces += 1
+            continue
+        candidates[video.video_id] = video
+
+    if len(candidates) > 1:
+        LOGGER.warning(
+            "Countdown ambiguo para el evento %d %r: %d episodios completos (%s). "
+            "No se escribe ninguno; se fija a mano con fijar_videos_evento "
+            "--countdown.",
+            event.id, event.name, len(candidates), ", ".join(candidates),
+        )
+        return None
+    if not candidates and pieces:
+        LOGGER.info(
+            "Evento %d %r: %d pieza(s) del Countdown pero ningun Full Episode; "
+            "no se escribe una pieza (bloquearia el completo).",
+            event.id, event.name, pieces,
+        )
+    return next(iter(candidates.values()), None)
+
+
+def get_target_events(connection) -> list[TargetEvent]:
+    """Cards from yesterday to two weeks ahead whose Countdown is still NULL.
+
+    No status filter: on the card's own day it may already say 'completed'
+    and the Countdown is still the right video for its page. Yesterday is the
+    edge of the [-14, +1] window; older cards are never chased."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT id, name, location, event_date
+            FROM events
+            WHERE event_date IS NOT NULL
+              AND event_date BETWEEN CURRENT_DATE - 1 AND CURRENT_DATE + 14
+              AND countdown_video_id IS NULL
+            ORDER BY event_date ASC
+            """
+        )
+        return [
+            TargetEvent(int(r[0]), str(r[1]), r[2], r[3]) for r in cursor.fetchall()
+        ]
+
+
+def run(
+    connection,
+    *,
+    apply: bool,
+    videos: list[FeedVideo],
+    durations: dict[str, int] | None = None,
+    events: list[TargetEvent] | None = None,
+) -> Counter:
+    """Match every target card and (with ``apply``) write, one commit each."""
+    counts: Counter = Counter()
+    if events is None:
+        events = get_target_events(connection)
+    counts["targets"] = len(events)
+
+    picks: dict[int, FeedVideo] = {}
+    for event in events:
+        video = match_countdown(event, videos, durations)
+        if video is not None:
+            picks[event.id] = video
+
+    taken = Counter(v.video_id for v in picks.values())
+    for event in events:
+        video = picks.get(event.id)
+        if video is not None and taken[video.video_id] > 1:
+            LOGGER.warning(
+                "Countdown %s %r casa con varias veladas a la vez; no se escribe "
+                "en el evento %d %r.",
+                video.video_id, video.title, event.id, event.name,
+            )
+            counts["ambiguous"] += 1
+            continue
+        if video is None:
+            counts["no_match"] += 1
+            continue
+        counts["matched"] += 1
+        LOGGER.info(
+            "Event %d %r -> countdown %s %r",
+            event.id, event.name, video.video_id, video.title,
+        )
+        if apply and set_event_countdown_video(
+            connection, event.id, video.video_id, video.title
+        ):
+            connection.commit()
+            counts["written"] += 1
+    return counts
+
+
+def _report(counts: Counter, apply: bool) -> None:
+    print(json.dumps({k: counts.get(k, 0) for k in REPORT_KEYS}, indent=2))
+    if not apply:
+        print("Dry-run: nothing written. Re-run with --apply to persist.")
+
+
+def main(argv: list[str] | None = None) -> None:
+    configure_logging()
+    parser = argparse.ArgumentParser(
+        description="Match the official UFC Countdown (Full Episode) to events."
+    )
+    parser.add_argument(
+        "--apply", action="store_true", help="Persist matches (default: dry-run)."
+    )
+    parser.add_argument(
+        "--max-pages", type=int, default=_UPLOADS_MAX_PAGES, dest="max_pages",
+        help=f"Cap on uploads pages (50 videos, 1 quota unit each). "
+        f"Default {_UPLOADS_MAX_PAGES}.",
+    )
+    args = parser.parse_args(argv)
+
+    settings = get_settings()
+    with connect(settings.database_url) as connection:
+        events = get_target_events(connection)
+        # Close the read transaction BEFORE the network: a connection left idle
+        # in a transaction is what Neon kills.
+        connection.rollback()
+        if not events:
+            LOGGER.info("Ninguna velada sin Countdown en los proximos 14 dias.")
+            _report(Counter(targets=0), args.apply)
+            return
+
+        feed = fetch_channel_feed(requests.Session())
+        api_feed: list[FeedVideo] | None = None
+        api_key = os.getenv("YOUTUBE_API_KEY", "").strip()
+        if api_key:
+            oldest = min(e.event_date for e in events)
+            cutoff = oldest - timedelta(days=_DAYS_BEFORE + 1)
+            try:
+                api_feed = fetch_channel_uploads(
+                    api_key, published_after=cutoff, max_pages=args.max_pages
+                )
+                LOGGER.info(
+                    "API: %d subidas, pedido desde %s, alcanzado %s.",
+                    len(api_feed), cutoff,
+                    min((v.published for v in api_feed), default=None),
+                )
+            except Exception as exc:  # noqa: BLE001 - fall back to the RSS
+                LOGGER.warning(
+                    "La API de YouTube fallo (%s); sigo solo con el RSS.", exc
+                )
+                api_feed = None
+        else:
+            LOGGER.warning(
+                "Sin YOUTUBE_API_KEY: solo RSS (~15 videos). El Countdown sale "
+                "6 dias antes de la velada y casi nunca sigue ahi."
+            )
+
+        videos = _merge_feeds(feed, api_feed)
+        if not videos:
+            raise SystemExit(
+                "Ni RSS ni API han devuelto videos: aborto sin escribir."
+            )
+
+        durations: dict[str, int] | None = None
+        if api_key:
+            durations = fetch_video_durations(api_key, countdown_candidate_ids(videos))
+
+        counts = run(
+            connection, apply=args.apply, videos=videos,
+            durations=durations, events=events,
+        )
+    _report(counts, args.apply)
+
+
+if __name__ == "__main__":
+    main()

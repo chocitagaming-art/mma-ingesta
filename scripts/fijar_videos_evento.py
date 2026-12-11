@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Fija A MANO los videos de la semana de un evento: careo, pesaje, rueda de
-prensa y directo.
+"""Fija A MANO los videos de la semana de un evento: Countdown, careo, pesaje,
+rueda de prensa y directo.
 
 POR QUE EXISTE ESTO. `set_event_faceoff_video` (repositories/events.py) es
 FIRST-WRITER-WINS a proposito: solo escribe mientras la columna esta a NULL, asi
@@ -45,6 +45,13 @@ portada: la rueda vive en la ficha del evento, que se cachea 60 s. Ojo, el
 video puede ser de un canal tercero no oficial (el del UFC 333 lo es: ver la
 cabecera de la 033) y caerse sin avisar; si pasa, se fija otro id.
 
+EL COUNTDOWN (countdown_video_id + countdown_video_title, migracion 038). El
+programa oficial de la UFC con los estelares, lo PRIMERO de la semana: el Full
+Episode sale el domingo de antes (medido el 11-dic-2026: 9 de 9 a 6 dias). Lo
+escribe el cron `match_countdown` (first-writer-wins, como el careo), y
+`--countdown <id>` es la via para corregirlo o adelantarse: el id pelado, titulo
+por oembed, aviso de short y --forzar, igual que careo, pesaje y rueda.
+
 EL DIRECTO (live_video_id + live_video_title, migracion 027). Es la via MANUAL,
 la red de seguridad del automatico de la web. Tres palancas, y solo una a la vez:
 
@@ -85,6 +92,10 @@ Uso:
     .venv/Scripts/python.exe -m scripts.fijar_videos_evento --evento 1093 \
         --rueda g3h-jwpkxJU --aplicar
 
+    # El Countdown (el del UFC 335)
+    .venv/Scripts/python.exe -m scripts.fijar_videos_evento --evento 1097 \
+        --countdown pNMSq3ligSo --aplicar
+
     # El directo: fijarlo, quitarlo o apagarlo
     .venv/Scripts/python.exe -m scripts.fijar_videos_evento --evento 1088 \
         --directo "https://www.youtube.com/live/qM-h-OudTqM?si=abc" --aplicar
@@ -94,9 +105,9 @@ Uso:
         --ocultar-directo --aplicar
 
 Es idempotente: correrlo dos veces con los mismos ids no escribe la segunda vez.
-Cada acto necesita sus dos columnas: careo 022+029, pesaje 029, directo 027 y
-rueda 033. Si falta alguna de las de los actos PEDIDOS, aborta diciendo que
-migracion aplicar en vez de reventar con un "column does not exist". Las de
+Cada acto necesita sus dos columnas: careo 022+029, pesaje 029, directo 027,
+rueda 033 y countdown 038. Si falta alguna de las de los actos PEDIDOS, aborta
+diciendo que migracion aplicar en vez de reventar con un "column does not exist". Las de
 los actos no pedidos ni se miran ni se leen: asi la 033 pendiente bloquea
 --rueda y nada mas, y el interruptor del directo no espera a una migracion
 que no usa.
@@ -147,18 +158,22 @@ _HEADERS = {"User-Agent": BOT_USER_AGENT}
 # from migrations 022 (faceoff_video_id), 027 (the live pair), 029 (the faceoff
 # title and the weigh-in pair) and 033 (the press conference pair).
 ID_COLUMN = {
+    "countdown": "countdown_video_id",
     "careo": "faceoff_video_id",
     "pesaje": "weighin_video_id",
     "rueda": "press_video_id",
     "directo": "live_video_id",
 }
 TITLE_COLUMN = {
+    "countdown": "countdown_video_title",
     "careo": "faceoff_video_title",
     "pesaje": "weighin_video_title",
     "rueda": "press_video_title",
     "directo": "live_video_title",
 }
-ACTS = ("careo", "pesaje", "rueda", "directo")
+# En el orden de la semana: el Countdown sale el domingo de antes (medido: 9 de
+# 9 a 6 dias de la velada), luego careo, rueda de prensa y pesaje.
+ACTS = ("countdown", "careo", "pesaje", "rueda", "directo")
 
 # Solo el directo acepta una URL ademas del id pelado: es el que se fija con
 # prisa en plena velada, copiando de la barra del navegador o del boton
@@ -225,6 +240,10 @@ COLUMNS_FROM_MIGRATION_033 = (
     "press_video_id",
     "press_video_title",
 )
+COLUMNS_FROM_MIGRATION_038 = (
+    "countdown_video_id",
+    "countdown_video_title",
+)
 
 # Each group with the file that adds it, so the abort names the migration to run.
 REQUIRED_MIGRATIONS = (
@@ -232,6 +251,7 @@ REQUIRED_MIGRATIONS = (
     ("db/migrations/027_events_live_video.sql", COLUMNS_FROM_MIGRATION_027),
     ("db/migrations/029_events_weighin_video.sql", COLUMNS_FROM_MIGRATION_029),
     ("db/migrations/033_events_press_video.sql", COLUMNS_FROM_MIGRATION_033),
+    ("db/migrations/038_events_countdown_video.sql", COLUMNS_FROM_MIGRATION_038),
 )
 REQUIRED_COLUMNS = tuple(
     column for _migration, columns in REQUIRED_MIGRATIONS for column in columns
@@ -308,9 +328,9 @@ def build_parser() -> argparse.ArgumentParser:
         prog="fijar_videos_evento",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
-            "Fija a mano el video del careo, del pesaje, de la rueda de prensa\n"
-            "y/o del directo de un evento. Sin --aplicar solo ensena el antes y\n"
-            "el despues."
+            "Fija a mano el video del Countdown, del careo, del pesaje, de la\n"
+            "rueda de prensa y/o del directo de un evento. Sin --aplicar solo\n"
+            "ensena el antes y el despues."
         ),
         epilog=(
             "El directo tiene tres palancas, y solo se puede usar una a la vez:\n"
@@ -325,6 +345,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--evento", type=int, required=True, help="events.id")
+    parser.add_argument(
+        "--countdown",
+        metavar="VIDEO_ID",
+        help=(
+            "id del Countdown (el Full Episode oficial): escribe "
+            "countdown_video_id y countdown_video_title (el titulo REAL, pedido "
+            "al oembed). Lo rellena tambien el cron match_countdown, que nunca "
+            "pisa; esto SI sobrescribe. Necesita la migracion 038"
+        ),
+    )
     parser.add_argument("--careo", metavar="VIDEO_ID", help="id del careo")
     parser.add_argument("--pesaje", metavar="VIDEO_ID", help="id del pesaje")
     parser.add_argument(
@@ -378,9 +408,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "escribe el id aunque el oembed no conteste; el titulo quedara a "
-            "NULL (nunca se deja el titulo viejo con un id nuevo). Solo careo, "
-            "pesaje y rueda: un directo sin titulo la web no lo pinta, asi que "
-            "no se escribe"
+            "NULL (nunca se deja el titulo viejo con un id nuevo). Solo "
+            "countdown, careo, pesaje y rueda: un directo sin titulo la web no "
+            "lo pinta, asi que no se escribe"
         ),
     )
     return parser
@@ -709,8 +739,8 @@ def main(argv=None) -> int:
     )
     if not peticion_cruda and interruptor is None:
         print(
-            "ABORTA: hay que dar al menos --careo, --pesaje, --rueda, "
-            "--directo, --quitar-directo u --ocultar-directo."
+            "ABORTA: hay que dar al menos --countdown, --careo, --pesaje, "
+            "--rueda, --directo, --quitar-directo u --ocultar-directo."
         )
         return 2
 

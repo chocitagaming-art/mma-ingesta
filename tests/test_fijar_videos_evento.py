@@ -70,9 +70,16 @@ RUEDA = "g3h-jwpkxJU"
 RUEDA_TITULO = "UFC 333: CONFERENCIA DE PRENSA COMPLETA EN ESPAÑOL"
 RUEDA_SEGUNDOS = 1402
 
+# El Countdown del UFC 335 (evento 1097): canal oficial UFC, publicado el
+# 6-dic-2026, 39:39. Titulo verificado con el oembed el 11-dic-2026.
+COUNTDOWN = "pNMSq3ligSo"
+COUNTDOWN_TITULO = "UFC 335 Countdown - Full Episode"
+COUNTDOWN_SEGUNDOS = 2379
+
 EVENTO = 1090
 
 TITULOS = {
+    COUNTDOWN: COUNTDOWN_TITULO,
     CAREO: CAREO_TITULO,
     PESAJE: PESAJE_TITULO,
     SHORT: SHORT_TITULO,
@@ -81,6 +88,7 @@ TITULOS = {
     RUEDA: RUEDA_TITULO,
 }
 DURACIONES = {
+    COUNTDOWN: COUNTDOWN_SEGUNDOS,
     CAREO: CAREO_SEGUNDOS,
     PESAJE: PESAJE_SEGUNDOS,
     SHORT: SHORT_SEGUNDOS,
@@ -1431,3 +1439,225 @@ def test_el_help_explica_la_rueda():
     assert "--rueda" in ayuda
     assert "rueda de prensa" in ayuda
     assert "press_video_id" in ayuda
+
+
+# --- 15. El Countdown (migracion 038) -----------------------------------------
+# Lo primero que se publica en la semana de la velada. Lo escribe el cron
+# match_countdown (first-writer-wins) y, para corregirlo o adelantarse, esto:
+# --countdown, con las mismas tres redes que careo, pesaje y rueda.
+MIGRACION_038 = RAIZ / "db" / "migrations" / "038_events_countdown_video.sql"
+COLUMNAS_COUNTDOWN = {"countdown_video_id", "countdown_video_title"}
+
+FILA_1097 = dict(
+    FILA_1090_TRAS_EL_ARREGLO_A_MANO,
+    id=1097,
+    name="UFC 335: Oliveira vs. Lopes",
+    event_date="2026-12-12",
+    faceoff_video_id=None,
+    press_video_id="uwVGcXvsE7o",
+    press_video_title="UFC 335: Pre-Fight Press Conference",
+    countdown_video_id=None,
+    countdown_video_title=None,
+)
+
+COLUMNAS_SIN_LA_038 = [
+    c for c in fijar.REQUIRED_COLUMNS if c not in COLUMNAS_COUNTDOWN
+]
+FILA_SIN_LA_038 = {
+    k: v for k, v in FILA_1097.items() if k not in COLUMNAS_COUNTDOWN
+}
+
+
+def test_countdown_escribe_id_y_titulo_en_un_update_y_no_toca_nada_mas(ejecutar):
+    antes = dict(FILA_1097)
+    codigo, base, _youtube, escrituras = ejecutar(
+        "--evento", "1097", "--countdown", COUNTDOWN, "--aplicar",
+        base=BaseFalsa(FILA_1097),
+    )
+
+    assert codigo == 0
+    assert len(escrituras) == 1, "id y titulo en UN solo UPDATE"
+    sql, params = base.updates[0]
+    assert columnas_del_update(sql) == COLUMNAS_COUNTDOWN
+    assert params[-1] == 1097
+    assert base.fila["countdown_video_id"] == COUNTDOWN
+    assert base.fila["countdown_video_title"] == COUNTDOWN_TITULO, (
+        "el titulo sale del oembed"
+    )
+    resto = {k: v for k, v in base.fila.items() if k not in COLUMNAS_COUNTDOWN}
+    assert resto == {k: v for k, v in antes.items() if k not in COLUMNAS_COUNTDOWN}
+
+
+def test_countdown_sin_aplicar_ensena_el_antes_y_el_despues_y_no_escribe(
+    ejecutar, capsys
+):
+    codigo, base, _youtube, escrituras = ejecutar(
+        "--evento", "1097", "--countdown", COUNTDOWN, base=BaseFalsa(FILA_1097)
+    )
+
+    salida = capsys.readouterr().out
+    assert codigo == 0
+    assert escrituras == []
+    assert base.fila["countdown_video_id"] is None
+    assert "countdown_video_id" in salida and "countdown_video_title" in salida
+    assert COUNTDOWN_TITULO in salida
+    assert "SIMULACION" in salida
+
+
+def test_countdown_SOBRESCRIBE_el_que_metio_el_cron(ejecutar):
+    """Es la via para corregir: aqui no hay guarda IS NULL."""
+    con_pieza = dict(
+        FILA_1097,
+        countdown_video_id="yoDYHVOqOCI",
+        countdown_video_title="UFC 335 Countdown - Oliveira vs Lopes",
+    )
+    codigo, base, _youtube, escrituras = ejecutar(
+        "--evento", "1097", "--countdown", COUNTDOWN, "--aplicar",
+        base=BaseFalsa(con_pieza),
+    )
+
+    assert codigo == 0
+    assert len(escrituras) == 1
+    assert "IS NULL" not in escrituras[0].upper()
+    assert base.fila["countdown_video_id"] == COUNTDOWN
+    assert base.fila["countdown_video_title"] == COUNTDOWN_TITULO
+
+
+def test_countdown_que_no_resuelve_no_se_escribe_sin_forzar(ejecutar):
+    codigo, base, _youtube, escrituras = ejecutar(
+        "--evento", "1097", "--countdown", COUNTDOWN, "--aplicar",
+        base=BaseFalsa(FILA_1097),
+        youtube=YouTubeFalso(sin_oembed={COUNTDOWN}),
+    )
+
+    assert codigo == 1
+    assert escrituras == []
+    assert base.fila["countdown_video_id"] is None
+
+
+def test_countdown_con_forzar_escribe_el_id_y_el_titulo_queda_a_null(ejecutar):
+    con_titulo_viejo = dict(
+        FILA_1097,
+        countdown_video_id="yoDYHVOqOCI",
+        countdown_video_title="UFC 335 Countdown - Oliveira vs Lopes",
+    )
+    codigo, base, _youtube, escrituras = ejecutar(
+        "--evento", "1097", "--countdown", COUNTDOWN, "--aplicar", "--forzar",
+        base=BaseFalsa(con_titulo_viejo),
+        youtube=YouTubeFalso(sin_oembed={COUNTDOWN}),
+    )
+
+    assert codigo == 0
+    assert len(escrituras) == 1
+    assert base.fila["countdown_video_id"] == COUNTDOWN
+    assert base.fila["countdown_video_title"] is None, (
+        "nunca el rotulo viejo sobre el video nuevo"
+    )
+
+
+@pytest.mark.parametrize("malo", ["#ufc335", "pNMSq3ligS", "https://youtu.be/pNMSq3ligSo"])
+def test_countdown_con_id_mal_formado_aborta_sin_pedir_nada(ejecutar, malo):
+    """Como careo y rueda: el id pelado de 11 caracteres, sin URL."""
+    codigo, base, youtube, escrituras = ejecutar(
+        "--evento", "1097", "--countdown", malo, "--aplicar", base=BaseFalsa(FILA_1097)
+    )
+
+    assert codigo == 1
+    assert escrituras == []
+    assert youtube.pedidas == []
+    assert base.lecturas == 0
+
+
+def test_el_countdown_avisa_de_short_y_el_real_no(ejecutar, capsys):
+    ejecutar("--evento", "1097", "--countdown", COUNTDOWN, base=BaseFalsa(FILA_1097))
+    assert "SHORT" not in capsys.readouterr().out.upper()
+
+    ejecutar("--evento", "1097", "--countdown", SHORT, base=BaseFalsa(FILA_1097))
+    assert "AVISO GORDO" in capsys.readouterr().out
+
+
+def test_el_countdown_no_revalida_la_portada(ejecutar, capsys):
+    codigo, base, _youtube, _escrituras = ejecutar(
+        "--evento", "1097", "--countdown", COUNTDOWN, "--aplicar",
+        base=BaseFalsa(FILA_1097), secreto="s3cr3t",
+    )
+
+    assert codigo == 0
+    assert base.revalidaciones == []
+    assert "PORTADA" not in capsys.readouterr().out
+
+
+def test_si_falta_la_migracion_038_el_countdown_aborta_diciendolo(ejecutar, capsys):
+    base = BaseFalsa(FILA_SIN_LA_038, columnas_presentes=COLUMNAS_SIN_LA_038)
+
+    codigo, base, _youtube, escrituras = ejecutar(
+        "--evento", "1097", "--countdown", COUNTDOWN, "--aplicar", base=base
+    )
+
+    salida = capsys.readouterr().out
+    assert codigo == 1
+    assert escrituras == []
+    assert base.lecturas == 0, "no se lee una fila con columnas que no existen"
+    assert "038_events_countdown_video.sql" in salida
+    assert "033" not in salida and "029" not in salida
+
+
+@pytest.mark.parametrize(
+    "palanca, fila_inicial",
+    [
+        (("--careo", CAREO), FILA_SIN_LA_038),
+        (("--rueda", RUEDA), FILA_SIN_LA_038),
+        (("--ocultar-directo",), dict(FILA_SIN_LA_038, live_video_id=DIRECTO)),
+    ],
+    ids=["careo", "rueda", "ocultar"],
+)
+def test_la_038_pendiente_no_bloquea_los_otros_actos(
+    ejecutar, capsys, palanca, fila_inicial
+):
+    base = BaseFalsa(fila_inicial, columnas_presentes=COLUMNAS_SIN_LA_038)
+
+    codigo, base, _youtube, escrituras = ejecutar(
+        "--evento", "1097", *palanca, "--aplicar", base=base
+    )
+
+    salida = capsys.readouterr().out
+    assert codigo == 0, salida
+    assert len(escrituras) == 1
+    assert "038" not in salida
+    assert "countdown_video" not in salida
+
+
+def test_countdown_y_careo_de_una_vez(ejecutar):
+    codigo, base, _youtube, escrituras = ejecutar(
+        "--evento", "1097", "--countdown", COUNTDOWN, "--careo", CAREO, "--aplicar",
+        base=BaseFalsa(FILA_1097),
+    )
+
+    assert codigo == 0
+    assert len(escrituras) == 1
+    assert base.fila["countdown_video_id"] == COUNTDOWN
+    assert base.fila["faceoff_video_id"] == CAREO
+
+
+def test_el_countdown_usa_sus_columnas_y_su_migracion():
+    assert fijar.ID_COLUMN["countdown"] == "countdown_video_id"
+    assert fijar.TITLE_COLUMN["countdown"] == "countdown_video_title"
+    assert fijar.ACTS[0] == "countdown", "es lo primero de la semana"
+    assert (
+        "db/migrations/038_events_countdown_video.sql",
+        ("countdown_video_id", "countdown_video_title"),
+    ) in fijar.REQUIRED_MIGRATIONS
+
+
+def test_la_migracion_038_existe_y_no_tiene_default():
+    plano = " ".join(MIGRACION_038.read_text(encoding="utf-8").split())
+    for columna in sorted(COLUMNAS_COUNTDOWN):
+        assert f"ADD COLUMN IF NOT EXISTS {columna} TEXT;" in plano
+
+
+def test_el_help_explica_el_countdown():
+    ayuda = " ".join(fijar.build_parser().format_help().split())
+
+    assert "--countdown" in ayuda
+    assert "countdown_video_id" in ayuda
+    assert "038" in ayuda
