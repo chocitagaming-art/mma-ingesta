@@ -1,0 +1,53 @@
+name: Match Countdown videos
+
+# EL COUNTDOWN (11-dic-2026, migraciones 038 y 039): el «UFC <N> Countdown -
+# Full Episode» del canal oficial, que sale 6 dias antes de la velada, en
+# events.countdown_video_id (+ _title). Ver src/scrapers/match_countdown.py.
+#
+# SU PROPIO WORKFLOW, y no un paso mas de refresh-faceoffs.yml (revision de
+# Codex del 11-dic): alli compartia los 10 minutos del job y la cola
+# (concurrency) del careo. Si el careo acababa en el minuto 9 y YouTube iba
+# lento, el Countdown agotaba el tiempo del job; y mientras corria, un
+# lanzamiento manual del careo esperaba en cola. Aqui tiene su limite y su grupo.
+#
+# DOS PASADAS AL DIA bastan: la ventana de busqueda dura 7 dias (de velada - 9
+# a velada - 3) y el episodio se queda en la lista de subidas, que la API pagina
+# hacia atras. 07:15 y 19:15 UTC, lejos de las horas en punto del careo.
+#
+#  - Solo NUMERADAS («UFC <N>»). Las Fight Nights las salta y lo dice en el log:
+#    se fijan a mano con scripts/fijar_videos_evento.py --countdown.
+#  - First-writer-wins: lo fijado a mano nunca se pisa.
+#  - Necesita la YOUTUBE_API_KEY: sin ella no hay duracion verificada y el
+#    automatico no escribe (ni llama a YouTube). Sin objetivos o sin ninguna
+#    ventana abierta tampoco gasta cuota; con ellos, 3-5 paginas de subidas + 1
+#    lote de duraciones por pasada.
+#  - Mientras no se aplique la 038 (la columna) este workflow FALLA en rojo.
+#    No esta en notify-on-failure.yml a proposito: un Countdown que no llega no
+#    rompe nada de la web (la ficha no pinta el reproductor).
+on:
+  schedule:
+    - cron: "15 7 * * *"
+    - cron: "15 19 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: match-countdown
+  cancel-in-progress: false
+
+jobs:
+  match:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-scrapers.txt
+      - run: pip install -r requirements-scrapers.txt
+      - name: Match Countdown videos to upcoming events
+        run: python -m src.scrapers.match_countdown --apply
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}

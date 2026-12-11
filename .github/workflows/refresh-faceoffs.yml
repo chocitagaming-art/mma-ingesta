@@ -90,27 +90,3 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           # Optional: enables the API rescue pass. Absent -> RSS-only (no error).
           YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
-      # EL COUNTDOWN (11-dic-2026, migracion 038): el «UFC <N> Countdown - Full
-      # Episode» del canal oficial, que sale 6 dias antes de la velada, en
-      # events.countdown_video_id (+ _title). First-writer-wins: lo fijado a mano
-      # con fijar_videos_evento --countdown nunca se pisa. Ver match_countdown.py.
-      #  - `if: !cancelled()`: corre aunque el paso del careo haya fallado; son
-      #    independientes.
-      #  - `continue-on-error`: si ESTE falla, el job sigue en verde y
-      #    notify-on-failure no abre Issue. O sea: un Countdown que no llega
-      #    solo se ve en el log (y en la ficha, sin reproductor). Es a proposito:
-      #    el careo y el pesaje son los que mandan en este workflow.
-      #  - La MISMA YOUTUBE_API_KEY, y aqui es casi imprescindible: el RSS solo
-      #    guarda ~15 videos y el Countdown se cae de el en horas. Sin objetivos
-      #    (ninguna velada a 14 dias con el Countdown a NULL) no gasta cuota; con
-      #    ellos, 3-5 paginas (medido el 11-dic: 119 subidas en 15 dias) + 1
-      #    lote de duraciones por pasada, unas 25 unidades al dia de 10.000.
-      #  - Hasta que se aplique la migracion 038 este paso falla (no existe la
-      #    columna) y, por el continue-on-error, no tumba nada.
-      - name: Match Countdown videos to upcoming events
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        run: python -m src.scrapers.match_countdown --apply
-        env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}

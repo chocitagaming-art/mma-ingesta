@@ -243,6 +243,10 @@ def set_event_countdown_video(
         fits two cards off both, run after run (two Fight Nights at the Apex
         share the 'vegas' token), is match_countdown.run's job: the 7-day
         window and the neighbor cards (review of 11-dic).
+    The NOT EXISTS alone does not hold under concurrency (two transactions on
+    two cards can both pass it): the unique index of migration 039 does. Then
+    this raises psycopg2.errors.UniqueViolation, and the caller rolls back
+    (match_countdown.run skips that card and goes on).
     The id and its title travel together (the page prints the title under the
     player), the same rule as fijar_videos_evento.
 

@@ -48,9 +48,18 @@ cabecera de la 033) y caerse sin avisar; si pasa, se fija otro id.
 EL COUNTDOWN (countdown_video_id + countdown_video_title, migracion 038). El
 programa oficial de la UFC con los estelares, lo PRIMERO de la semana: el Full
 Episode sale el domingo de antes (medido el 11-dic-2026: 9 de 9 a 6 dias). Lo
-escribe el cron `match_countdown` (first-writer-wins, como el careo), y
-`--countdown <id>` es la via para corregirlo o adelantarse: el id pelado, titulo
-por oembed, aviso de short y --forzar, igual que careo, pesaje y rueda.
+escribe el cron `match_countdown` (first-writer-wins, como el careo; SOLO las
+numeradas), y `--countdown <id>` es la via para corregirlo, adelantarse o fijar
+el de una Fight Night: el id pelado, titulo por oembed, aviso de short y
+--forzar, igual que careo, pesaje y rueda. Dos redes mas (revision de Codex,
+11-dic): en una numerada, un titulo que nombra OTRO «UFC <N>» (con separador o
+pegado) aborta salvo --forzar; y un id que ya tiene otra velada lo rechaza el
+indice unico de la migracion 039 (aborta sin escribir).
+
+TODOS LOS ACTOS: el UPDATE pisa lo que se LEYO, no lo que haya. Cada columna
+que escribe va con `IS NOT DISTINCT FROM <valor leido>` en el WHERE; si el
+cron (u otra persona) escribio entre la lectura y el UPDATE, no casa ninguna
+fila y aborta sin escribir: se repite y se ve lo que hay.
 
 EL DIRECTO (live_video_id + live_video_title, migracion 027). Es la via MANUAL,
 la red de seguridad del automatico de la web. Tres palancas, y solo una a la vez:
@@ -124,6 +133,7 @@ from dataclasses import dataclass
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from src.scrapers.identity import BOT_USER_AGENT
+from src.scrapers.ufc_numbers import event_number, other_numbers
 
 # Same guard the other operator scripts carry (event_readiness, live_watch,
 # post_event_review, repair_incomplete_round_stats). It is NOT cosmetic here:
@@ -410,7 +420,8 @@ def build_parser() -> argparse.ArgumentParser:
             "escribe el id aunque el oembed no conteste; el titulo quedara a "
             "NULL (nunca se deja el titulo viejo con un id nuevo). Solo "
             "countdown, careo, pesaje y rueda: un directo sin titulo la web no "
-            "lo pinta, asi que no se escribe"
+            "lo pinta, asi que no se escribe. Tambien deja escribir en una "
+            "numerada un Countdown cuyo titulo nombra otro «UFC <N>»"
         ),
     )
     return parser
@@ -628,15 +639,25 @@ def plan_changes(
     column, with the resolved title or with None. Leaving the previous title next
     to a new id is the lie migration 029 was written to prevent. A LiveSwitch
     follows the same rule: NULL or 'off' in the id, and NULL in the title.
+
+    And when the id changes, its title column goes in the plan EVEN IF its value
+    does not change (NULL -> NULL). Codex review of 11-dic: with both read as
+    NULL and the oembed down (--forzar), the plan carried the id alone; if the
+    cron wrote id AND title in between, the UPDATE swapped the id under the
+    cron's title. Both in the plan means both in the UPDATE and both in its
+    read-value condition (build_update).
     """
     changes: list[Change] = []
     for act, info in requested.items():
         id_column = ID_COLUMN[act]
         title_column = TITLE_COLUMN[act]
-        for column, after in ((id_column, info.video_id), (title_column, info.title)):
-            before = current.get(column)
-            if before != after:
-                changes.append(Change(column=column, before=before, after=after))
+        id_before = current.get(id_column)
+        title_before = current.get(title_column)
+        id_changes = id_before != info.video_id
+        if id_changes:
+            changes.append(Change(id_column, id_before, info.video_id))
+        if id_changes or title_before != info.title:
+            changes.append(Change(title_column, title_before, info.title))
     return changes
 
 
@@ -645,11 +666,23 @@ def build_update(event_id: int, changes: list[Change]) -> tuple[str, tuple]:
 
     No `AND ... IS NULL` guard here, unlike set_event_faceoff_video: the cron
     must never overwrite, and the operator must always be able to.
+
+    But it overwrites what the operator SAW (Codex review of 11-dic): every
+    column it writes carries `IS NOT DISTINCT FROM <value read>` in the WHERE
+    (NULL-safe). If something wrote in between -- the cron, another operator --
+    no row matches, rowcount is 0 and main() aborts without writing.
     `events` has no updated_at column (see db/migrations), so nothing else is set.
     """
     assignments = ", ".join(f"{change.column} = %s" for change in changes)
-    params = tuple(change.after for change in changes) + (event_id,)
-    return f"UPDATE events SET {assignments} WHERE id = %s", params
+    conditions = "".join(
+        f" AND {change.column} IS NOT DISTINCT FROM %s" for change in changes
+    )
+    params = (
+        tuple(change.after for change in changes)
+        + (event_id,)
+        + tuple(change.before for change in changes)
+    )
+    return f"UPDATE events SET {assignments} WHERE id = %s{conditions}", params
 
 
 def missing_columns(cursor, columns: tuple[str, ...]) -> list[str]:
@@ -860,6 +893,24 @@ def main(argv=None) -> int:
 
     changes = plan_changes(current, requested)
 
+    # El Countdown de OTRA numerada (revision de Codex, 11-dic): un id valido
+    # del UFC 334 reemplazaba al del 335 sin pedir --forzar. Si el titulo real
+    # lleva otro «UFC <N>» (con separador o pegado), se avisa y, al aplicar,
+    # se aborta salvo --forzar. Solo el Countdown: el careo del 331 se titula
+    # «#CryptoCom #UFC331» y el directo cambia de rotulo a cada rato.
+    otros_numeros: set[str] = set()
+    countdown = requested.get("countdown")
+    if isinstance(countdown, VideoInfo) and countdown.title:
+        otros_numeros = other_numbers(current.get("name"), countdown.title)
+    if otros_numeros:
+        print()
+        print(
+            "AVISO: el titulo del Countdown nombra otra velada (UFC %s) y este "
+            "evento es el UFC %s." % (
+                ", ".join(sorted(otros_numeros)), event_number(current.get("name"))
+            )
+        )
+
     print()
     print("CAMBIOS")
     for act in requested:
@@ -927,8 +978,47 @@ def main(argv=None) -> int:
         conn.close()
         return 1
 
+    if otros_numeros and not args.forzar:
+        print()
+        print(
+            "ABORTA: ese Countdown es de otra velada (UFC %s). Comprueba el id."
+            % ", ".join(sorted(otros_numeros))
+        )
+        print("Si de verdad es el de este evento, repite con --forzar.")
+        conn.close()
+        return 1
+
+    import psycopg2.errors  # inside: importing this module must not require the DB
+
     sql, params = build_update(args.evento, changes)
-    cur.execute(sql, params)
+    try:
+        cur.execute(sql, params)
+    except psycopg2.errors.UniqueViolation:
+        # Migracion 039: un Countdown, una velada. El indice unico lo rechaza.
+        conn.rollback()
+        print()
+        print(
+            "ABORTA: ese Countdown ya esta fijado en otra velada (indice unico "
+            "de la migracion 039). Nada escrito."
+        )
+        print(
+            "Quitalo primero de la otra velada, o comprueba que el id es el de "
+            "este evento."
+        )
+        conn.close()
+        return 1
+    if cur.rowcount == 0:
+        # La condicion de build_update no caso: alguien escribio entre la
+        # lectura y el UPDATE (el cron, otro operador).
+        conn.rollback()
+        print()
+        print(
+            "ABORTA: la fila cambio entre la lectura y la escritura (el cron u "
+            "otra persona escribio a la vez). Nada escrito."
+        )
+        print("Repite para ver lo que hay ahora y decidir.")
+        conn.close()
+        return 1
     # 🪤 Commit EXPLICITO. psycopg2 abre transaccion y no hace autocommit, y
     # connect() de src/scrapers/db.py tampoco hace commit (incluso hace
     # rollback al devolver al pool): sin esta linea el UPDATE se pierde callado.

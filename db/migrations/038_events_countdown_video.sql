@@ -20,8 +20,9 @@
 -- El orden de la semana es countdown, careo, rueda de prensa y pesaje.
 --
 -- LA RELLENAN DOS ESCRITORES, como el pesaje:
---   · el cron src/scrapers/match_countdown.py (en refresh-faceoffs.yml), que es
---     FIRST-WRITER-WINS: solo escribe mientras la columna está a NULL;
+--   · el cron src/scrapers/match_countdown.py (refresh-countdown.yml, solo las
+--     numeradas), que es FIRST-WRITER-WINS: solo escribe mientras la columna
+--     está a NULL;
 --   · a mano, scripts/fijar_videos_evento.py --countdown (título pedido al
 --     oembed, aviso de short, simulación por defecto), que SÍ sobrescribe: es la
 --     vía para corregir lo que el cron meta mal.

@@ -171,8 +171,16 @@ class BaseFalsa:
     idempotencia puede volver a correr `main` contra el estado resultante.
     """
 
-    def __init__(self, fila: dict | None = None, columnas_presentes=None):
+    def __init__(
+        self,
+        fila: dict | None = None,
+        columnas_presentes=None,
+        antes_del_update=None,
+    ):
         self.fila = dict(fila) if fila is not None else None
+        # Lo que pasa en la base ENTRE la lectura y el UPDATE (el cron que
+        # escribe a la vez, el indice unico que salta): recibe la fila.
+        self.antes_del_update = antes_del_update
         self.columnas = (
             list(fijar.REQUIRED_COLUMNS)
             if columnas_presentes is None
@@ -204,13 +212,23 @@ class BaseFalsa:
             return [tuple(self.fila[c.strip()] for c in pedidas)]
         if plano.startswith("update events"):
             self.updates.append((sql, params))
-            columnas = [
-                trozo.split("=")[0].strip()
-                for trozo in sql.split("SET", 1)[1].split("WHERE")[0].split(",")
+            if self.antes_del_update is not None:
+                self.antes_del_update(self.fila)
+            set_sql, where_sql = sql.split("SET", 1)[1].split("WHERE", 1)
+            columnas = [trozo.split("=")[0].strip() for trozo in set_sql.split(",")]
+            # WHERE id = %s [AND <col> IS NOT DISTINCT FROM %s]...: como
+            # Postgres, si una condicion no se cumple no se toca ninguna fila.
+            condiciones = [
+                trozo.split(" IS NOT DISTINCT FROM ")[0].strip()
+                for trozo in " ".join(where_sql.split()).split(" AND ")[1:]
             ]
+            esperados = params[len(columnas) + 1:]
+            assert len(condiciones) == len(esperados), sql
+            if any(self.fila[c] != v for c, v in zip(condiciones, esperados)):
+                return []
             for columna, valor in zip(columnas, params):
                 self.fila[columna] = valor
-            return []
+            return [(1,)]
         raise AssertionError(f"SQL inesperado en el test: {sql}")
 
 
@@ -464,8 +482,40 @@ def test_el_update_SOBRESCRIBE_sin_guarda_is_null():
     assert "is null" not in plano, "con la guarda del cron no se podria corregir nada"
     assert "faceoff_video_id = %s" in plano and "faceoff_video_title = %s" in plano
     assert "where id = %s" in plano
-    assert params == (CAREO, CAREO_TITULO, EVENTO)
+    assert params[:3] == (CAREO, CAREO_TITULO, EVENTO)
     assert "updated_at" not in plano, "events NO tiene esa columna (ver db/migrations)"
+
+
+def test_el_update_solo_pisa_lo_que_se_leyo():
+    """Revision de Codex (11-dic): sobrescribe, si, pero lo que el operador
+    VIO. Si entre la lectura y el UPDATE alguien (el cron) escribio, la
+    condicion no casa y no se toca nada."""
+    cambios = [
+        fijar.Change("countdown_video_id", None, COUNTDOWN),
+        fijar.Change("countdown_video_title", None, None),
+    ]
+
+    sql, params = fijar.build_update(1097, cambios)
+
+    plano = " ".join(sql.split()).lower()
+    assert "countdown_video_id is not distinct from %s" in plano
+    assert "countdown_video_title is not distinct from %s" in plano
+    assert params == (COUNTDOWN, None, 1097, None, None)
+
+
+def test_un_id_nuevo_lleva_SIEMPRE_su_titulo_aunque_no_cambie():
+    """Caso de Codex: se leen los dos a NULL y el oembed no contesta
+    (--forzar). Antes el plan solo llevaba el id; si el cron escribia id y
+    titulo entre medias, el titulo del cron quedaba sobre el id del manual."""
+    actual = {"countdown_video_id": None, "countdown_video_title": None}
+    info = fijar.VideoInfo(COUNTDOWN, title=None, error="el oembed no contesto")
+
+    cambios = fijar.plan_changes(actual, {"countdown": info})
+
+    assert [(c.column, c.before, c.after) for c in cambios] == [
+        ("countdown_video_id", None, COUNTDOWN),
+        ("countdown_video_title", None, None),
+    ]
 
 
 # --- 7. main(): lo que escribe y, sobre todo, lo que no ------------------
@@ -489,8 +539,8 @@ def test_con_aplicar_escribe_id_y_titulo(ejecutar):
     assert len(escrituras) == 1, escrituras
     assert base.fila["weighin_video_id"] == PESAJE
     assert base.fila["weighin_video_title"] == PESAJE_TITULO
-    _sql, params = base.updates[0]
-    assert params[-1] == EVENTO
+    sql, params = base.updates[0]
+    assert id_del_update(sql, params) == EVENTO
 
 
 def test_correrlo_dos_veces_no_escribe_la_segunda(ejecutar):
@@ -709,6 +759,12 @@ def columnas_del_update(sql: str) -> set[str]:
     }
 
 
+def id_del_update(sql: str, params: tuple):
+    """El events.id del WHERE: va justo detras de los valores del SET (y
+    delante de los valores leidos de la condicion, ver build_update)."""
+    return params[len(columnas_del_update(sql))]
+
+
 def test_directo_escribe_id_y_titulo_a_la_vez(ejecutar):
     codigo, base, _youtube, escrituras = ejecutar(
         "--evento", str(EVENTO), "--directo", DIRECTO, "--aplicar"
@@ -720,7 +776,7 @@ def test_directo_escribe_id_y_titulo_a_la_vez(ejecutar):
     assert columnas_del_update(sql) == {"live_video_id", "live_video_title"}, (
         "el directo no puede tocar careo ni pesaje"
     )
-    assert params[-1] == EVENTO
+    assert id_del_update(sql, params) == EVENTO
     assert base.fila["live_video_id"] == DIRECTO
     assert base.fila["live_video_title"] == DIRECTO_TITULO, "el titulo sale del oembed"
 
@@ -1233,7 +1289,7 @@ def test_rueda_escribe_id_y_titulo_en_un_update_y_no_toca_nada_mas(ejecutar):
     assert columnas_del_update(sql) == COLUMNAS_RUEDA, (
         "la rueda no puede tocar careo, pesaje ni directo"
     )
-    assert params[-1] == 1093
+    assert id_del_update(sql, params) == 1093
     assert base.fila["press_video_id"] == RUEDA
     assert base.fila["press_video_title"] == RUEDA_TITULO, "el titulo sale del oembed"
     sin_rueda = {k: v for k, v in base.fila.items() if k not in COLUMNAS_RUEDA}
@@ -1479,7 +1535,7 @@ def test_countdown_escribe_id_y_titulo_en_un_update_y_no_toca_nada_mas(ejecutar)
     assert len(escrituras) == 1, "id y titulo en UN solo UPDATE"
     sql, params = base.updates[0]
     assert columnas_del_update(sql) == COLUMNAS_COUNTDOWN
-    assert params[-1] == 1097
+    assert id_del_update(sql, params) == 1097
     assert base.fila["countdown_video_id"] == COUNTDOWN
     assert base.fila["countdown_video_title"] == COUNTDOWN_TITULO, (
         "el titulo sale del oembed"
@@ -1661,3 +1717,125 @@ def test_el_help_explica_el_countdown():
     assert "--countdown" in ayuda
     assert "countdown_video_id" in ayuda
     assert "038" in ayuda
+
+
+# --- 16. Revision de Codex (11-dic): el manual contra el cron y el indice ------
+# El Countdown de OTRA velada (real: la unica pieza del UFC 334).
+COUNTDOWN_334 = "46uAKr3WqY4"
+TITULOS[COUNTDOWN_334] = "Polymarket UFC 334 Countdown - Harrison vs Nunes"
+DURACIONES[COUNTDOWN_334] = 1274
+# Un titulo con el numero bueno Y otro pegado.
+COUNTDOWN_PEGADO = "Pegado336xx"
+TITULOS[COUNTDOWN_PEGADO] = "UFC 335 Countdown - Full Episode | UFC336"
+DURACIONES[COUNTDOWN_PEGADO] = 2379
+
+
+def _el_cron_escribe_entre_medias(fila):
+    fila["countdown_video_id"] = COUNTDOWN
+    fila["countdown_video_title"] = COUNTDOWN_TITULO
+
+
+def test_si_el_cron_escribe_entre_la_lectura_y_el_update_no_se_pisa(
+    ejecutar, capsys
+):
+    """Caso de Codex: el manual lee NULL/NULL, el oembed no contesta
+    (--forzar) y el cron guarda el episodio bueno antes del UPDATE. Antes el
+    manual cambiaba el id y dejaba el titulo del cron. Ahora no escribe nada y
+    lo dice."""
+    base = BaseFalsa(FILA_1097, antes_del_update=_el_cron_escribe_entre_medias)
+
+    codigo, base, _youtube, escrituras = ejecutar(
+        "--evento", "1097", "--countdown", "OtroVideo01", "--aplicar", "--forzar",
+        base=base,
+        youtube=YouTubeFalso(),
+    )
+
+    salida = capsys.readouterr().out
+    assert codigo == 1
+    assert len(escrituras) == 1, "se intento, con la condicion"
+    assert (base.fila["countdown_video_id"], base.fila["countdown_video_title"]) == (
+        COUNTDOWN,
+        COUNTDOWN_TITULO,
+    ), "id y titulo del cron, juntos: el manual no los mezcla"
+    assert base.commits == 0
+    assert "cambio" in salida.lower() and "repite" in salida.lower()
+
+
+def test_numerada_con_el_countdown_de_otro_numero_aborta_sin_forzar(ejecutar, capsys):
+    """Caso de Codex: un id VALIDO del UFC 334 reemplazaba al del 335."""
+    codigo, base, _youtube, escrituras = ejecutar(
+        "--evento", "1097", "--countdown", COUNTDOWN_334, "--aplicar",
+        base=BaseFalsa(FILA_1097),
+    )
+
+    salida = capsys.readouterr().out
+    assert codigo == 1
+    assert escrituras == []
+    assert base.fila["countdown_video_id"] is None
+    assert "334" in salida and "--forzar" in salida
+
+
+def test_un_numero_pegado_de_otra_velada_tambien_aborta(ejecutar):
+    codigo, _base, _youtube, escrituras = ejecutar(
+        "--evento", "1097", "--countdown", COUNTDOWN_PEGADO, "--aplicar",
+        base=BaseFalsa(FILA_1097),
+    )
+
+    assert codigo == 1
+    assert escrituras == []
+
+
+def test_con_forzar_el_countdown_de_otro_numero_si_se_escribe(ejecutar):
+    codigo, base, _youtube, escrituras = ejecutar(
+        "--evento", "1097", "--countdown", COUNTDOWN_334, "--aplicar", "--forzar",
+        base=BaseFalsa(FILA_1097),
+    )
+
+    assert codigo == 0
+    assert len(escrituras) == 1
+    assert base.fila["countdown_video_id"] == COUNTDOWN_334
+
+
+def test_la_comprobacion_del_numero_es_solo_para_el_countdown(ejecutar):
+    """El careo del 331 se titula «#CryptoCom #UFC331»: no se toca su via."""
+    fila = dict(FILA_1097, faceoff_video_id=None, faceoff_video_title=None)
+    codigo, _base, _youtube, escrituras = ejecutar(
+        "--evento", "1097", "--careo", CAREO, "--aplicar", base=BaseFalsa(fila)
+    )
+
+    assert codigo == 0
+    assert len(escrituras) == 1
+
+
+def test_el_countdown_del_335_en_el_335_no_aborta(ejecutar):
+    codigo, _base, _youtube, escrituras = ejecutar(
+        "--evento", "1097", "--countdown", COUNTDOWN, "--aplicar",
+        base=BaseFalsa(FILA_1097),
+    )
+    assert codigo == 0
+    assert len(escrituras) == 1
+
+
+def test_si_otra_velada_ya_tiene_ese_countdown_aborta_sin_reventar(ejecutar, capsys):
+    """Migracion 039: el indice unico rechaza el UPDATE. El script hace
+    rollback, no hace commit y explica que pasa."""
+    import psycopg2
+
+    def indice_unico(_fila):
+        raise psycopg2.errors.UniqueViolation(
+            "duplicate key value violates unique constraint "
+            '"events_countdown_video_id_key"'
+        )
+
+    base = BaseFalsa(FILA_1097, antes_del_update=indice_unico)
+
+    codigo, base, _youtube, _escrituras = ejecutar(
+        "--evento", "1097", "--countdown", COUNTDOWN, "--aplicar", base=base
+    )
+
+    salida = capsys.readouterr().out
+    assert codigo == 1
+    assert base.commits == 0
+    assert sum(conn.rollbacks for conn in base.conexiones) == 1
+    assert base.fila["countdown_video_id"] is None
+    assert "otra velada" in salida.lower()

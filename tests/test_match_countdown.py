@@ -17,6 +17,17 @@ escribe en events.countdown_video_id (+ _title), FIRST-WRITER-WINS:
      siquiera dias despues, cuando una de las dos ya no es objetivo;
   5. sin objetivos no se gasta ni una unidad de cuota.
 
+REVISION DE CODEX (11-dic), y lo que se fija por ella:
+  - el automatico solo rellena NUMERADAS: las Fight Nights se saltan y el log
+    dice que van a mano (los dos casos de Codex: APEX a una semana y el mismo
+    dia);
+  - el numero principal exige separador, pero un «UFC336» pegado VETA;
+  - duracion VERIFICADA obligatoria y minimo propio de 10 minutos;
+  - un UniqueViolation (indice de la 039) salta esa velada sin tumbar la pasada;
+  - sin ventana abierta (o sin clave) ni una llamada a YouTube, y duraciones
+    solo de los Full Episode que casan con alguna velada;
+  - su propio workflow, refresh-countdown.yml.
+
 LOS DATOS REALES salen de una medicion del 11-dic-2026 sobre las ~4.000
 ultimas subidas del canal (playlistItems + videos.list): los 23 titulos con
 "countdown" de ene a dic-2026, con su fecha y su duracion.
@@ -30,10 +41,12 @@ from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import psycopg2
 import pytest
 import yaml
 
 from src.scrapers import match_countdown as mc
+from src.scrapers import ufc_numbers
 from src.scrapers.match_faceoffs import FeedVideo, TargetEvent
 from src.scrapers.repositories.events import set_event_countdown_video
 
@@ -55,6 +68,13 @@ EVENTO_1097 = TargetEvent(
 
 def _video(titulo, dia=PUBLICADO, video_id=COUNTDOWN):
     return FeedVideo(video_id, titulo, dia)
+
+
+def _largo(*videos, segundos=2400):
+    """Duraciones VERIFICADAS de un episodio completo (40 min): sin ellas el
+    automatico no escribe, asi que un test de la guarda que no las pase
+    saldria verde por el motivo equivocado."""
+    return {v.video_id: segundos for v in videos}
 
 
 # Las 23 subidas reales con "countdown" en el titulo (11-dic-2026), en el
@@ -153,10 +173,14 @@ def test_acepta_el_countdown_real_del_ufc_335():
     assert elegido.title == COUNTDOWN_TITULO, "el titulo viaja con el id"
 
 
-def test_sin_clave_de_api_la_duracion_no_bloquea():
-    """Sin YOUTUBE_API_KEY no hay duraciones: la guarda se abre (como el careo)."""
-    elegido = mc.match_countdown(EVENTO_1097, [_video(COUNTDOWN_TITULO)], None)
-    assert elegido is not None and elegido.video_id == COUNTDOWN
+def test_sin_duracion_verificada_no_se_elige():
+    """Revision de Codex (11-dic): la escritura automatica EXIGE la duracion
+    verificada. Sin clave (None) o con el id sin duracion ({}), nada: una vez
+    escrito, un video malo bloquea al bueno (first-writer-wins)."""
+    video = _video(COUNTDOWN_TITULO)
+    assert mc.match_countdown(EVENTO_1097, [video], None) is None
+    assert mc.match_countdown(EVENTO_1097, [video], {}) is None
+    assert mc.match_countdown(EVENTO_1097, [video], {"otroId00001": 2400}) is None
 
 
 def test_entre_el_episodio_y_sus_piezas_gana_el_episodio_completo():
@@ -183,7 +207,7 @@ def test_solo_con_piezas_no_se_escribe_nada():
 )
 def test_rechaza_el_countdown_de_otro_numero(titulo):
     video = _video(titulo, video_id="otroNumero1")
-    assert mc.match_countdown(EVENTO_1097, [video]) is None
+    assert mc.match_countdown(EVENTO_1097, [video], _largo(video)) is None
 
 
 @pytest.mark.parametrize(
@@ -197,24 +221,47 @@ def test_rechaza_el_countdown_de_otro_numero(titulo):
 def test_rechaza_el_numero_pegado_o_con_almohadilla(titulo):
     """La grieta del hashtag del 1090: el numero va con separador real."""
     video = _video(titulo, video_id="hashtag0001")
-    assert mc.match_countdown(EVENTO_1097, [video]) is None
+    assert mc.match_countdown(EVENTO_1097, [video], _largo(video)) is None
 
 
-def test_rechaza_un_short_de_40_segundos():
+@pytest.mark.parametrize(
+    "titulo",
+    [
+        "UFC 335 Countdown - Full Episode | UFC336",
+        "UFC 335 Countdown - Full Episode (UFC336)",
+        "UFC336 / UFC 335 Countdown - Full Episode",
+    ],
+)
+def test_un_numero_pegado_de_otra_velada_veta_a_la_numerada(titulo):
+    """Revision de Codex (11-dic): el numero PRINCIPAL exige separador, pero
+    un «UFC336» pegado tambien es otra velada y VETA."""
+    video = _video(titulo, video_id="pegado00001")
+    assert mc.match_countdown(EVENTO_1097, [video], _largo(video)) is None
+
+
+def test_un_short_de_90_segundos_no_es_un_episodio_completo():
+    """Revision de Codex (11-dic): con el umbral heredado del careo (75 s)
+    pasaba un video de 90 s, y una vez escrito el bueno ya no entra."""
+    video = _video(COUNTDOWN_TITULO)
+    assert mc.match_countdown(EVENTO_1097, [video], {COUNTDOWN: 90}) is None
     short = _video(COUNTDOWN_TITULO, video_id="shortCd0040")
     assert mc.match_countdown(EVENTO_1097, [short], {"shortCd0040": 40}) is None
 
 
-def test_el_umbral_de_duracion_es_el_de_la_web_e_inclusivo():
-    assert mc.MIN_DURATION_SECONDS == 75
+def test_el_umbral_propio_del_countdown_es_de_10_minutos_e_inclusivo():
+    """Medido: el Full Episode mas corto dura 23 min (1.421 s, el UFC 332)."""
+    assert mc.COUNTDOWN_MIN_DURATION_SECONDS == 600
+    assert mc.COUNTDOWN_MIN_DURATION_SECONDS * 2 < min(
+        s for i, t, _d, s in SUBIDAS_REALES if "Full Episode" in t
+    )
     video = _video(COUNTDOWN_TITULO)
-    assert mc.match_countdown(EVENTO_1097, [video], {COUNTDOWN: 75}) is not None
-    assert mc.match_countdown(EVENTO_1097, [video], {COUNTDOWN: 74}) is None
+    assert mc.match_countdown(EVENTO_1097, [video], {COUNTDOWN: 600}) is not None
+    assert mc.match_countdown(EVENTO_1097, [video], {COUNTDOWN: 599}) is None
 
 
 def test_rechaza_uno_publicado_20_dias_antes():
     viejo = _video(COUNTDOWN_TITULO, dia=date(2026, 11, 22))
-    assert mc.match_countdown(EVENTO_1097, [viejo]) is None
+    assert mc.match_countdown(EVENTO_1097, [viejo], _largo(viejo)) is None
 
 
 @pytest.mark.parametrize(
@@ -234,7 +281,8 @@ def test_la_ventana_es_de_9_a_3_dias_antes(delta, casa):
     que dos veladas a una semana (el APEX, sabado tras sabado) no se toquen:
     con [-14, +1] el Countdown de una caia tambien en la de la otra."""
     video = _video(COUNTDOWN_TITULO, dia=EVENTO_1097.event_date + timedelta(days=delta))
-    assert (mc.match_countdown(EVENTO_1097, [video]) is not None) is casa
+    elegido = mc.match_countdown(EVENTO_1097, [video], _largo(video))
+    assert (elegido is not None) is casa
 
 
 def test_las_ventanas_de_dos_veladas_a_una_semana_no_se_tocan():
@@ -258,7 +306,7 @@ def test_las_ventanas_de_dos_veladas_a_una_semana_no_se_tocan():
 )
 def test_rechaza_trailers_shorts_y_lo_que_no_es_countdown(titulo):
     video = _video(titulo, video_id="noEsCuenta1")
-    assert mc.match_countdown(EVENTO_1097, [video]) is None
+    assert mc.match_countdown(EVENTO_1097, [video], _largo(video)) is None
 
 
 def test_el_coreano_con_hashtag_no_cuela():
@@ -274,19 +322,20 @@ def test_dos_episodios_completos_distintos_no_se_elige_ninguno(caplog):
         _video(COUNTDOWN_TITULO),
         _video("UFC 335 Countdown: Full Episode", video_id="otroComplet"),
     ]
-    assert mc.match_countdown(EVENTO_1097, dos) is None
+    assert mc.match_countdown(EVENTO_1097, dos, _largo(*dos)) is None
     assert "ambiguo" in caplog.text.lower()
 
 
 def test_el_mismo_video_repetido_no_es_ambiguo():
     """RSS + API traen el mismo id dos veces: sigue siendo uno."""
     video = _video(COUNTDOWN_TITULO)
-    assert mc.match_countdown(EVENTO_1097, [video, video]) == video
+    assert mc.match_countdown(EVENTO_1097, [video, video], _largo(video)) == video
 
 
 def test_sin_fecha_no_casa():
     evento = TargetEvent(1097, EVENTO_1097.name, EVENTO_1097.location, None)
-    assert mc.match_countdown(evento, [_video(COUNTDOWN_TITULO)]) is None
+    video = _video(COUNTDOWN_TITULO)
+    assert mc.match_countdown(evento, [video], _largo(video)) is None
 
 
 def test_las_23_subidas_reales_casan_9_de_9_y_ningun_falso_positivo():
@@ -297,7 +346,13 @@ def test_las_23_subidas_reales_casan_9_de_9_y_ningun_falso_positivo():
         assert (elegido.video_id if elegido else None) == esperado, nombre
 
 
-# --- 2. Fight Nights sin numero: ciudad o marca, como el careo ----------------
+# --- 2. Fight Nights: el automatico NO las rellena ------------------------------
+# Revision de Codex (11-dic), hallazgo ALTO: «UFC Vegas Countdown» no dice de
+# QUE velada del APEX es. Con dos seguidas, la de la semana que viene se la
+# quedaba la primera; con dos el mismo dia, las dos. Hasta poder exigir una
+# identidad inequivoca, las Fight Nights se fijan A MANO (fijar_videos_evento
+# --countdown). La guarda de ciudad/marca sigue viva, pero solo para VETAR: un
+# video que casa con una Fight Night vecina no es de nadie.
 
 RIAD = TargetEvent(
     1105,
@@ -311,27 +366,57 @@ APEX = TargetEvent(
     "Meta APEX, Las Vegas, NV, United States",
     date(2027, 1, 23),
 )
+APEX_B = TargetEvent(
+    1107,
+    "UFC Fight Night: Royval vs. Kape",
+    "Meta APEX, Las Vegas, NV, United States",
+    date(2027, 1, 30),
+)
+# El caso de Codex: el episodio de Royval-Kape (la del 30) subido el dia 20,
+# dentro de la ventana de la del 23.
+ROYVAL_KAPE = FeedVideo(
+    "BBBBBBBBBBB",
+    "UFC Vegas Countdown - Full Episode | Royval vs Kape",
+    date(2027, 1, 20),
+)
 
 
-def test_fight_night_casa_por_la_ciudad():
-    video = _video("UFC Riyadh Countdown - Full Episode", dia=date(2026, 11, 29))
-    assert mc.match_countdown(RIAD, [video]) is not None
-
-
-def test_fight_night_del_apex_casa_por_vegas():
+def test_match_countdown_no_elige_nada_para_una_fight_night():
+    """Ni con el titulo perfecto ni con la duracion verificada."""
     video = _video("UFC Vegas Countdown - Full Episode", dia=date(2027, 1, 17))
-    assert mc.match_countdown(APEX, [video]) is not None
+    assert mc.match_countdown(APEX, [video], _largo(video)) is None
+    riad = _video("UFC Riyadh Countdown - Full Episode", dia=date(2026, 11, 29))
+    assert mc.match_countdown(RIAD, [riad], _largo(riad)) is None
 
 
-def test_fight_night_rechaza_el_countdown_de_una_numerada():
-    """El UFC 335 tambien es en Las Vegas: su Countdown no es del APEX."""
-    video = _video("UFC 335 Countdown - Full Episode Las Vegas", dia=date(2027, 1, 17))
-    assert mc.match_countdown(APEX, [video]) is None
+def test_el_episodio_de_la_semana_siguiente_no_va_a_la_primera_fight_night():
+    """Caso 1 de Codex: APEX el 23 y el 30; el de Royval-Kape (la del 30) sale
+    el 20 y caia en la ventana de la del 23."""
+    assert mc.match_countdown(APEX, [ROYVAL_KAPE], _largo(ROYVAL_KAPE)) is None
 
 
-def test_fight_night_rechaza_otra_ciudad():
-    video = _video("UFC Paris Countdown - Full Episode", dia=date(2026, 11, 29))
-    assert mc.match_countdown(RIAD, [video]) is None
+def test_la_guarda_de_ciudad_sigue_sirviendo_para_vetar():
+    """_full_episode_of (la que usa run() para los rivales) sigue viendo que
+    un «UFC Vegas Countdown» es de una Fight Night de Las Vegas."""
+    video = _video("UFC Vegas Countdown - Full Episode", dia=date(2027, 1, 17))
+    assert mc._full_episode_of(APEX, video)
+    otra_ciudad = _video("UFC Paris Countdown - Full Episode", dia=date(2026, 11, 29))
+    assert not mc._full_episode_of(RIAD, otra_ciudad)
+
+
+@pytest.mark.parametrize(
+    "titulo",
+    [
+        "UFC 335 Countdown - Full Episode Las Vegas",
+        "UFC Vegas Countdown - Full Episode | UFC335",
+        "UFC Vegas Countdown - Full Episode (ufc 336)",
+    ],
+)
+def test_una_fight_night_no_reclama_el_countdown_de_una_numerada(titulo):
+    """El UFC 335 tambien es en Las Vegas: su Countdown no es del APEX, ni con
+    el numero pegado (caso de Codex: «| UFC335»)."""
+    video = _video(titulo, dia=date(2027, 1, 17))
+    assert not mc._full_episode_of(APEX, video)
 
 
 @pytest.mark.parametrize(
@@ -345,7 +430,7 @@ def test_fight_night_rechaza_otra_ciudad():
 def test_el_boxeo_del_mismo_canal_no_cuela(titulo):
     """Sin "ufc" en el titulo no es nuestro (el canal sube Zuffa Boxing)."""
     video = _video(titulo, dia=date(2026, 11, 29), video_id="boxeo000001")
-    assert mc.match_countdown(RIAD, [video]) is None
+    assert not mc._full_episode_of(RIAD, video)
 
 
 # --- 3. Repositorio: first-writer-wins --------------------------------------
@@ -476,9 +561,10 @@ def _responder_filas(filas):
     return responder
 
 
-def test_un_video_que_casa_con_dos_veladas_no_va_a_ninguna(fakedb):
-    """Dos veladas del APEX con dos dias de diferencia (las ventanas se
-    solapan) y un «UFC Vegas Countdown» dentro de las dos."""
+def test_run_salta_las_fight_nights_y_lo_dice_en_el_log(fakedb, caplog):
+    """Dos veladas del APEX con dos dias de diferencia y un «UFC Vegas
+    Countdown» dentro de las dos: el automatico ni lo intenta, y el log dice
+    como fijarlo a mano."""
     otra = TargetEvent(
         1109, "UFC Fight Night: TBD vs. TBD", APEX.location, date(2027, 1, 25)
     )
@@ -487,10 +573,44 @@ def test_un_video_que_casa_con_dos_veladas_no_va_a_ninguna(fakedb):
     conn = fakedb.Connection(_responder_filas(filas))
     video = _video("UFC Vegas Countdown - Full Episode", dia=date(2027, 1, 19))
 
-    counts = mc.run(conn, apply=True, videos=[video])
+    with caplog.at_level("INFO", logger=mc.LOGGER.name):
+        counts = mc.run(conn, apply=True, videos=[video], durations=_largo(video))
 
     assert counts["written"] == 0
+    assert counts["fight_night"] == 2
     assert fakedb.mutating_statements(conn) == []
+    assert "fijar_videos_evento --countdown" in caplog.text
+
+
+def test_un_conflicto_de_unicidad_no_tumba_la_pasada(fakedb, caplog):
+    """Migracion 039: el indice UNICO rechaza un id que otra fila confirmo
+    entre medias (dos transacciones a la vez pasan el NOT EXISTS). Esa velada
+    se salta con rollback y la siguiente se escribe."""
+    ufc_336 = TargetEvent(1098, "UFC 336: Uno vs. Dos", None, date(2026, 12, 19))
+    del_336 = FeedVideo(
+        "Cd336Cd336X", "UFC 336 Countdown - Full Episode", date(2026, 12, 13)
+    )
+    filas = [(e.id, e.name, e.location, e.event_date) for e in (EVENTO_1097, ufc_336)]
+    responder_normal = _responder_filas(filas)
+
+    def responder(sql, params=None):
+        if sql.strip().upper().startswith("UPDATE") and params[2] == 1097:
+            raise psycopg2.errors.UniqueViolation(
+                "duplicate key value violates unique constraint "
+                '"events_countdown_video_id_key"'
+            )
+        return responder_normal(sql, params)
+
+    conn = fakedb.Connection(responder)
+    videos = [_video(COUNTDOWN_TITULO), del_336]
+
+    counts = mc.run(conn, apply=True, videos=videos, durations=_largo(*videos))
+
+    assert counts["conflict"] == 1
+    assert counts["written"] == 1
+    assert conn.rollbacks == 1
+    assert conn.commits == 1
+    assert "039" in caplog.text or "unic" in caplog.text.lower()
 
 
 # --- 3b. Varias pasadas, una por dia, como el cron ----------------------------
@@ -540,98 +660,73 @@ class _TablaEvents:
 
 def _cron_dia_a_dia(fakedb, tabla, subidas, desde, hasta):
     """Una pasada con --apply cada dia; cada dia el canal solo tiene lo ya
-    publicado."""
+    publicado, y todos los videos duran 40 min (duracion verificada)."""
     dia = desde
     while dia <= hasta:
         tabla.hoy = dia
         conn = fakedb.Connection(tabla)
-        mc.run(conn, apply=True, videos=[v for v in subidas if v.published <= dia])
+        hoy = [v for v in subidas if v.published <= dia]
+        mc.run(conn, apply=True, videos=hoy, durations=_largo(*hoy))
         dia += timedelta(days=1)
     return {i: tabla.countdown[i] for i in sorted(tabla.countdown)}
 
 
-APEX_B = TargetEvent(
-    1107,
-    "UFC Fight Night: Royval vs. Kape",
-    "Meta APEX, Las Vegas, NV, United States",
-    date(2027, 1, 30),
-)
-VEGAS_A = FeedVideo(
-    "AAAAAAAAAAA", "UFC Vegas Countdown - Full Episode", date(2027, 1, 17)
-)
-
-
-def test_dos_veladas_del_apex_seguidas_b_no_hereda_el_countdown_de_a(fakedb):
-    """El hallazgo de la revision: A el 23-ene, B el 30-ene, las dos en el
-    APEX. El Countdown de A sale el 17-ene. Con la ventana de 15 dias casaba
-    con las dos, no iba a ninguna y, el dia que A dejaba de ser objetivo
-    (25-ene), B se lo quedaba. Ahora es de A, y B (solo una pieza) sigue NULL."""
-    pieza_b = FeedVideo(
-        "BBBBBBBpiez", "UFC Vegas Countdown - Royval vs Kape", date(2027, 1, 24)
-    )
+def test_caso_de_codex_dos_fight_nights_del_apex_a_una_semana(fakedb):
+    """Caso 1 de Codex: APEX el 23 y el 30 de enero. El episodio de
+    Royval-Kape (la del 30) sale el 20 y caia en la ventana de la del 23, que
+    se lo quedaba. Ahora ninguna recibe nada del automatico."""
     tabla = _TablaEvents([APEX, APEX_B])
 
     final = _cron_dia_a_dia(
-        fakedb, tabla, [VEGAS_A, pieza_b], date(2027, 1, 17), date(2027, 1, 31)
+        fakedb, tabla, [ROYVAL_KAPE], date(2027, 1, 14), date(2027, 1, 31)
     )
 
-    assert final == {APEX.id: "AAAAAAAAAAA", APEX_B.id: None}
+    assert final == {APEX.id: None, APEX_B.id: None}
 
 
-def test_dos_veladas_del_apex_seguidas_cada_una_con_su_countdown(fakedb):
-    """Variante: B tambien tiene su Full Episode (24-ene). Antes ninguna de
-    las dos recibia nada nunca (B veia siempre dos candidatos)."""
-    vegas_b = FeedVideo(
-        "BBBBBBBBBBB", "UFC Vegas Countdown - Full Episode", date(2027, 1, 24)
-    )
-    tabla = _TablaEvents([APEX, APEX_B])
+def test_caso_de_codex_dos_fight_nights_el_mismo_dia(fakedb):
+    """Caso 2 de Codex: las dos el mismo dia; el titulo nombra solo a la
+    segunda pareja y pasaba la guarda de las dos."""
+    mismo_dia = TargetEvent(1108, APEX_B.name, APEX.location, APEX.event_date)
+    tabla = _TablaEvents([APEX, mismo_dia])
 
     final = _cron_dia_a_dia(
-        fakedb, tabla, [VEGAS_A, vegas_b], date(2027, 1, 17), date(2027, 1, 31)
+        fakedb, tabla, [ROYVAL_KAPE], date(2027, 1, 14), date(2027, 1, 24)
     )
 
-    assert final == {APEX.id: "AAAAAAAAAAA", APEX_B.id: "BBBBBBBBBBB"}
+    assert final == {APEX.id: None, mismo_dia.id: None}
 
 
-def test_un_video_de_dos_veladas_seguidas_no_va_a_la_segunda_cuando_la_primera_pasa(
-    fakedb,
-):
-    """Viernes y sabado en Las Vegas (ventanas solapadas): el video casa con
-    las dos y no va a ninguna... tampoco al dia siguiente de la primera, cuando
-    ya no es objetivo. La primera sigue siendo VECINA y lo reclama."""
-    viernes = TargetEvent(
-        1110, "UFC Fight Night: Uno vs. Dos", APEX.location, date(2027, 1, 22)
-    )
-    sabado = TargetEvent(
-        1111, "UFC Fight Night: Tres vs. Cuatro", APEX.location, date(2027, 1, 23)
-    )
-    tabla = _TablaEvents([viernes, sabado])
+UFC_340 = TargetEvent(1120, "UFC 340: Uno vs. Dos", APEX.location, date(2027, 1, 23))
+UFC_341 = TargetEvent(1121, "UFC 341: Tres vs. Cua", APEX.location, date(2027, 1, 30))
+CD_340 = FeedVideo("Cd340Cd340X", "UFC 340 Countdown - Full Episode", date(2027, 1, 17))
+CD_341 = FeedVideo("Cd341Cd341X", "UFC 341 Countdown - Full Episode", date(2027, 1, 24))
+
+
+def test_dos_numeradas_seguidas_cada_una_con_su_countdown(fakedb):
+    tabla = _TablaEvents([UFC_340, UFC_341])
 
     final = _cron_dia_a_dia(
-        fakedb, tabla, [VEGAS_A], date(2027, 1, 17), date(2027, 1, 25)
+        fakedb, tabla, [CD_340, CD_341], date(2027, 1, 14), date(2027, 1, 31)
     )
 
-    assert final == {viernes.id: None, sabado.id: None}
+    assert final == {UFC_340.id: CD_340.video_id, UFC_341.id: CD_341.video_id}
 
 
 def test_un_video_ya_puesto_en_otra_velada_no_cuenta_como_candidato(fakedb):
-    """El operador fijo a mano el video X en la velada de Paris. X tambien
-    pasaria la guarda del APEX: no compite con el Countdown propio del APEX
-    (si compitiera, «dos episodios completos» -> ninguno)."""
-    paris = TargetEvent(
-        1112, "UFC Fight Night: Cinco vs. Seis", "Accor Arena, Paris, France",
-        date(2027, 1, 16),
-    )
+    """El operador fijo a mano el video X en la velada 340 (aunque sea del
+    341). X no compite con el Countdown que el 341 encuentre despues (si
+    compitiera, «dos episodios completos» -> ninguno)."""
     a_mano = FeedVideo(
-        "XXXXXXXXXXX", "UFC Vegas Countdown: Full Episode", date(2027, 1, 18)
+        "XXXXXXXXXXX", "UFC 341 Countdown: Full Episode", date(2027, 1, 24)
     )
-    tabla = _TablaEvents([paris, APEX], puestos={paris.id: "XXXXXXXXXXX"})
+    tabla = _TablaEvents([UFC_340, UFC_341], puestos={UFC_340.id: "XXXXXXXXXXX"})
 
     final = _cron_dia_a_dia(
-        fakedb, tabla, [a_mano, VEGAS_A], date(2027, 1, 18), date(2027, 1, 18)
+        fakedb, tabla, [a_mano, CD_341], date(2027, 1, 24), date(2027, 1, 24)
     )
 
-    assert final == {paris.id: "XXXXXXXXXXX", APEX.id: "AAAAAAAAAAA"}
+    assert final == {UFC_340.id: "XXXXXXXXXXX", UFC_341.id: CD_341.video_id}
 
 
 # --- 4. main: cuota, feeds y salida -------------------------------------------
@@ -655,14 +750,26 @@ _AJUSTES = SimpleNamespace(database_url="postgresql://falsa/no-existe")
 def lanzar(monkeypatch, fakedb):
     """Corre main() sin red ni Postgres. Devuelve (conn, llamadas)."""
 
-    def correr(*argv, filas=(), rss=(), api=(), clave="quota-key", duraciones=None):
-        llamadas: dict = {"uploads": [], "durations": []}
+    def correr(
+        *argv,
+        filas=(),
+        rss=(),
+        api=(),
+        clave="quota-key",
+        duraciones=None,
+        hoy=date(2026, 12, 11),
+    ):
+        llamadas: dict = {"rss": 0, "uploads": [], "durations": []}
         if clave:
             monkeypatch.setenv("YOUTUBE_API_KEY", clave)
         else:
             monkeypatch.delenv("YOUTUBE_API_KEY", raising=False)
 
         conn = fakedb.Connection(_responder_filas(filas))
+
+        def feed(*a, **k):
+            llamadas["rss"] += 1
+            return list(rss)
 
         def uploads(api_key, **kwargs):
             llamadas["uploads"].append(kwargs)
@@ -672,11 +779,12 @@ def lanzar(monkeypatch, fakedb):
             llamadas["durations"].append(list(ids))
             return dict(duraciones or {})
 
-        monkeypatch.setattr(mc, "fetch_channel_feed", lambda *a, **k: list(rss))
+        monkeypatch.setattr(mc, "fetch_channel_feed", feed)
         monkeypatch.setattr(mc, "fetch_channel_uploads", uploads)
         monkeypatch.setattr(mc, "fetch_video_durations", durations)
         monkeypatch.setattr(mc, "get_settings", lambda: _AJUSTES)
         monkeypatch.setattr(mc, "connect", lambda url: _Ctx(conn))
+        monkeypatch.setattr(mc, "_today", lambda: hoy)
         mc.main(list(argv))
         return conn, llamadas
 
@@ -686,11 +794,56 @@ def lanzar(monkeypatch, fakedb):
 FILA_1097 = (1097, EVENTO_1097.name, EVENTO_1097.location, EVENTO_1097.event_date)
 
 
+def _sin_red(llamadas):
+    return llamadas == {"rss": 0, "uploads": [], "durations": []}
+
+
 def test_main_sin_objetivos_no_gasta_cuota(lanzar):
     conn, llamadas = lanzar("--apply", filas=[])
-    assert llamadas["uploads"] == []
-    assert llamadas["durations"] == []
+    assert _sin_red(llamadas)
     assert conn.commits == 0
+
+
+def test_main_sin_ninguna_ventana_abierta_no_llama_a_youtube(lanzar, caplog):
+    """Revision de Codex (11-dic): la unica velada esta a 14 dias, su ventana
+    empieza dentro de 5 y aun no puede haber candidatos. Ni RSS ni API."""
+    lejana = (1099, "UFC 337: Cinco vs. Seis", None, date(2026, 12, 25))
+    with caplog.at_level("INFO", logger=mc.LOGGER.name):
+        conn, llamadas = lanzar("--apply", filas=[lejana], hoy=date(2026, 12, 11))
+    assert _sin_red(llamadas)
+    assert conn.commits == 0
+    assert "ventana" in caplog.text.lower()
+
+
+def test_main_el_primer_dia_de_la_ventana_si_llama(lanzar):
+    """El borde: velada - 9 dias == hoy -> ya puede haber Countdown."""
+    lejana = (1099, "UFC 337: Cinco vs. Seis", None, date(2026, 12, 20))
+    otro = _video(
+        "Every Diego Lopes Finish!", dia=date(2026, 12, 11), video_id="G1eDScO8hk8"
+    )
+    _conn, llamadas = lanzar(
+        "--apply", filas=[lejana], api=[otro], hoy=date(2026, 12, 11)
+    )
+    assert llamadas["rss"] == 1
+    assert len(llamadas["uploads"]) == 1
+    # Ningun Full Episode compatible: ni siquiera el lote de duraciones.
+    assert llamadas["durations"] == []
+
+
+def test_main_solo_con_fight_nights_no_llama_a_youtube(lanzar):
+    """El automatico solo rellena numeradas: sin ninguna, nada que buscar."""
+    fila = (APEX.id, APEX.name, APEX.location, date(2026, 12, 12))
+    conn, llamadas = lanzar("--apply", filas=[fila])
+    assert _sin_red(llamadas)
+    assert fakedb_sin_escrituras(conn)
+
+
+def fakedb_sin_escrituras(conn):
+    return all(
+        not sql.strip().upper().startswith("UPDATE")
+        for cur in conn.cursors
+        for sql, _ in cur.executed
+    )
 
 
 def test_main_con_apply_rescata_por_la_api_y_escribe(lanzar, fakedb):
@@ -712,9 +865,10 @@ def test_main_con_apply_rescata_por_la_api_y_escribe(lanzar, fakedb):
     assert len(llamadas["uploads"]) == 1
     desde = llamadas["uploads"][0]["published_after"]
     assert desde <= EVENTO_1097.event_date - timedelta(days=mc._DAYS_BEFORE)
-    # Solo se pregunta la duracion de los titulos con "countdown": 1 unidad.
-    assert COUNTDOWN in llamadas["durations"][0]
-    assert "G1eDScO8hk8" not in llamadas["durations"][0]
+    # Revision de Codex (11-dic): la duracion SOLO de los Full Episode que
+    # casan con alguna velada objetivo. Ni las piezas del mismo dia, ni los
+    # episodios de otras veladas, ni lo que no es Countdown.
+    assert llamadas["durations"] == [[COUNTDOWN]]
     escrituras = fakedb.mutating_statements(conn)
     assert len(escrituras) == 1 and "countdown_video_id" in escrituras[0]
     assert conn.commits == 1
@@ -726,13 +880,23 @@ def test_main_sin_apply_no_escribe(lanzar, fakedb, capsys):
     assert "Dry-run" in capsys.readouterr().out
 
 
-def test_main_sin_clave_va_solo_con_el_rss(lanzar, fakedb):
+def test_main_sin_clave_no_escribe_ni_llama_a_youtube(lanzar, fakedb, caplog):
+    """Sin YOUTUBE_API_KEY no hay duracion VERIFICADA, y sin ella el
+    automatico no escribe (revision de Codex, 11-dic): ni se pide el RSS."""
     conn, llamadas = lanzar(
         "--apply", filas=[FILA_1097], rss=[_video(COUNTDOWN_TITULO)], clave=""
     )
-    assert llamadas["uploads"] == []
-    assert llamadas["durations"] == []
-    assert len(fakedb.mutating_statements(conn)) == 1
+    assert _sin_red(llamadas)
+    assert fakedb.mutating_statements(conn) == []
+    assert "YOUTUBE_API_KEY" in caplog.text
+
+
+def test_main_si_videos_list_no_da_la_duracion_no_escribe(lanzar, fakedb):
+    conn, llamadas = lanzar(
+        "--apply", filas=[FILA_1097], api=FEED_REAL, duraciones={}
+    )
+    assert llamadas["durations"] == [[COUNTDOWN]]
+    assert fakedb.mutating_statements(conn) == []
 
 
 def test_main_sin_rss_ni_api_con_objetivos_sale_con_error(lanzar):
@@ -750,9 +914,12 @@ def test_main_si_la_api_revienta_sigue_con_el_rss(monkeypatch, fakedb):
     rss = [_video(COUNTDOWN_TITULO)]
     conn = fakedb.Connection(_responder_filas([FILA_1097]))
     monkeypatch.setattr(mc, "fetch_channel_feed", lambda *a, **k: rss)
-    monkeypatch.setattr(mc, "fetch_video_durations", lambda *a, **k: {})
+    monkeypatch.setattr(
+        mc, "fetch_video_durations", lambda *a, **k: {COUNTDOWN: COUNTDOWN_SEGUNDOS}
+    )
     monkeypatch.setattr(mc, "get_settings", lambda: SimpleNamespace(database_url="x"))
     monkeypatch.setattr(mc, "connect", lambda url: _Ctx(conn))
+    monkeypatch.setattr(mc, "_today", lambda: date(2026, 12, 11))
 
     mc.main(["--apply"])
 
@@ -766,42 +933,59 @@ def test_el_modulo_se_lanza_como_cli():
     assert 'if __name__ == "__main__":' in texto
 
 
-# --- 5. El cron: un paso mas en refresh-faceoffs.yml --------------------------
+# --- 5. El cron: su PROPIO workflow, refresh-countdown.yml ----------------------
+# Revision de Codex (11-dic): como paso de refresh-faceoffs.yml compartia los
+# 10 minutos del job y la cola (concurrency) del careo. Ahora va aparte, con su
+# limite y su grupo, y refresh-faceoffs.yml vuelve a ser el de main.
 
-WORKFLOW = RAIZ / ".github" / "workflows" / "refresh-faceoffs.yml"
-
-
-def _pasos():
-    flujo = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    return flujo, flujo["jobs"]["match"]["steps"]
-
-
-def test_el_workflow_lanza_el_countdown_despues_del_careo():
-    _flujo, pasos = _pasos()
-    comandos = [p.get("run", "") for p in pasos]
-    careo = next(i for i, c in enumerate(comandos) if "match_faceoffs --apply" in c)
-    cuenta = next(i for i, c in enumerate(comandos) if "match_countdown --apply" in c)
-    assert cuenta > careo
+WORKFLOWS = RAIZ / ".github" / "workflows"
+WORKFLOW = WORKFLOWS / "refresh-countdown.yml"
 
 
-def test_el_paso_del_countdown_no_tumba_el_job_y_usa_la_misma_clave():
-    _flujo, pasos = _pasos()
+def _flujo(fichero=WORKFLOW):
+    return yaml.safe_load(fichero.read_text(encoding="utf-8"))
+
+
+def _disparadores(flujo):
+    return flujo.get("on", flujo.get(True))
+
+
+def test_el_countdown_tiene_su_propio_workflow_con_limite_y_grupo():
+    flujo = _flujo()
+    assert flujo["concurrency"]["group"] == "match-countdown"
+    assert flujo["concurrency"]["cancel-in-progress"] is False
+    (job,) = flujo["jobs"].values()
+    assert 0 < job["timeout-minutes"] <= 10
+    pasos = job["steps"]
     paso = next(p for p in pasos if "match_countdown" in p.get("run", ""))
-    assert paso.get("continue-on-error") is True
-    # Corre aunque el careo haya fallado: son independientes.
-    assert "!cancelled()" in str(paso.get("if", ""))
+    assert paso["run"].strip() == "python -m src.scrapers.match_countdown --apply"
     assert paso["env"]["YOUTUBE_API_KEY"] == "${{ secrets.YOUTUBE_API_KEY }}"
     assert paso["env"]["DATABASE_URL"] == "${{ secrets.DATABASE_URL }}"
 
 
-def test_los_crons_no_cambian():
-    flujo, _pasos_ = _pasos()
-    disparadores = flujo.get("on", flujo.get(True))
+def test_el_countdown_corre_dos_veces_al_dia_y_a_mano():
+    disparadores = _disparadores(_flujo())
     crons = [c["cron"] for c in disparadores["schedule"]]
+    assert crons == ["15 7 * * *", "15 19 * * *"]
+    assert "workflow_dispatch" in disparadores
+    assert not (disparadores["workflow_dispatch"] or {}).get("inputs")
+
+
+def test_el_grupo_del_countdown_no_es_el_del_careo():
+    careo = _flujo(WORKFLOWS / "refresh-faceoffs.yml")
+    assert _flujo()["concurrency"]["group"] != careo["concurrency"]["group"]
+
+
+def test_el_workflow_del_careo_ya_no_lanza_el_countdown():
+    texto = (WORKFLOWS / "refresh-faceoffs.yml").read_text(encoding="utf-8")
+    assert "match_countdown" not in texto
+    flujo = _flujo(WORKFLOWS / "refresh-faceoffs.yml")
+    crons = [c["cron"] for c in _disparadores(flujo)["schedule"]]
     assert crons == [
         "0 20 * * *", "0 23 * * *", "0 2 * * *", "0 11 * * *", "30 18 * * 5"
     ]
     assert flujo["name"] == "Match face-off videos"
+    assert flujo["jobs"]["match"]["timeout-minutes"] == 10
 
 
 # --- 6. La migracion 038 ---------------------------------------------------
@@ -824,4 +1008,63 @@ def test_la_migracion_038_anade_las_dos_columnas_sin_valor_por_defecto():
     assert "DEFAULT" not in sentencias and "NOT NULL" not in sentencias
     assert "DROP " not in sentencias and "UPDATE " not in sentencias
     assert "SET LOCK_TIMEOUT" in sentencias
+
+
+# --- 6b. Los numeros: los que prueban y los que vetan ---------------------------
+
+
+@pytest.mark.parametrize(
+    "titulo, separados, todos",
+    [
+        ("UFC 335 Countdown - Full Episode", {"335"}, {"335"}),
+        ("UFC335 Countdown", set(), {"335"}),
+        ("#ufc336 lo que sea", set(), {"336"}),
+        ("UFC 335 Countdown | UFC336", {"335"}, {"335", "336"}),
+        ("UFC Vegas Countdown", set(), set()),
+        ("Crypto.com UFC 331 Countdown", {"331"}, {"331"}),
+    ],
+)
+def test_los_numeros_de_un_titulo(titulo, separados, todos):
+    assert ufc_numbers.separated_numbers(titulo) == separados
+    assert ufc_numbers.all_numbers(titulo) == todos
+
+
+def test_otros_numeros_solo_para_las_numeradas():
+    assert ufc_numbers.other_numbers("UFC 335: A vs. B", "UFC 334 Countdown") == {"334"}
+    assert ufc_numbers.other_numbers("UFC 335: A vs. B", "UFC 335 Countdown") == set()
+    assert ufc_numbers.other_numbers("UFC Fight Night: A vs. B", "UFC 334") == set()
+    assert ufc_numbers.event_number("Polymarket UFC 334: Gane vs. Hokit") == "334"
+    assert ufc_numbers.event_number("UFC Fight Night: Brady vs. Bonfim") is None
+
+
+# --- 7. La migracion 039: un Countdown, una velada -----------------------------
+# Revision de Codex (11-dic): el NOT EXISTS del UPDATE no lo garantiza con dos
+# transacciones a la vez, y el manual podia duplicarlo. Lo garantiza el indice.
+
+MIGRACION_039 = RAIZ / "db" / "migrations" / "039_events_countdown_video_unique.sql"
+
+
+def _sentencias_039():
+    texto = MIGRACION_039.read_text(encoding="utf-8")
+    sql = "\n".join(
+        linea for linea in texto.splitlines() if not linea.lstrip().startswith("--")
+    )
+    return " ".join(sql.split()).upper()
+
+
+def test_la_039_crea_un_indice_unico_parcial_sobre_el_countdown():
+    plano = _sentencias_039()
+    assert "CREATE UNIQUE INDEX IF NOT EXISTS EVENTS_COUNTDOWN_VIDEO_ID_KEY" in plano
+    assert "ON EVENTS (COUNTDOWN_VIDEO_ID)" in plano
+    assert "WHERE COUNTDOWN_VIDEO_ID IS NOT NULL" in plano
+
+
+def test_la_039_lleva_lock_timeout_y_no_toca_datos():
+    plano = _sentencias_039()
+    assert "SET LOCK_TIMEOUT" in plano
+    # events tiene ~800 filas: el indice se construye en milisegundos y
+    # CONCURRENTLY no puede ir dentro de una transaccion.
+    assert "CONCURRENTLY" not in plano
+    for prohibido in ("DROP ", "UPDATE ", "DELETE ", "ALTER TABLE"):
+        assert prohibido not in plano
 
