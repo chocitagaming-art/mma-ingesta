@@ -126,7 +126,12 @@ export async function despertar(fecha, env, fetchFn, log = console) {
   const plan = planDeDisparos(fecha);
   if (plan.length === 0) return [];
 
-  const token = env && env.GITHUB_DISPATCH_TOKEN;
+  // A secret pasted through PowerShell (Get-Clipboard | wrangler secret put)
+  // arrived with a UTF-8 BOM in front, and GitHub answered 401 to every
+  // dispatch (x-i11, 11-dic). Strip it and any stray whitespace or newline.
+  const token = env && typeof env.GITHUB_DISPATCH_TOKEN === "string"
+    ? env.GITHUB_DISPATCH_TOKEN.replace(/^﻿+/, "").trim()
+    : "";
   if (!token) {
     log.error(`despertador: falta el secreto GITHUB_DISPATCH_TOKEN; no se lanza ${plan.join(", ")}`);
     return plan.map((workflow) => ({ workflow, ok: false, error: "sin token" }));

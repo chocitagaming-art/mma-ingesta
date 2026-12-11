@@ -194,6 +194,26 @@ test("sin_token_no_llama_a_github_y_lo_dice", async () => {
   assert.match(lineas.error[0], /GITHUB_DISPATCH_TOKEN/);
 });
 
+test("token_con_bom_o_salto_de_linea_se_limpia_antes_de_github", async () => {
+  // x-i11 (11-dic): `Get-Clipboard | wrangler secret put` stored the token
+  // with a UTF-8 BOM in front and GitHub answered 401 to every dispatch.
+  for (const sucio of [`﻿${SECRETO}`, `${SECRETO}\r\n`, ` ﻿${SECRETO} `.trim()]) {
+    const { fn, llamadas } = fetchFalso();
+    const resultados = await despertar(utc("2026-12-01T06:00:00"), { GITHUB_DISPATCH_TOKEN: sucio }, fn, logFalso());
+    assert.deepEqual(resultados.map((r) => r.ok), [true]);
+    assert.equal(llamadas[0].init.headers.Authorization, `Bearer ${SECRETO}`);
+  }
+});
+
+test("token_que_solo_es_una_bom_cuenta_como_sin_token", async () => {
+  const { fn, llamadas } = fetchFalso();
+  const { log, error, lineas } = logFalso();
+  const resultados = await despertar(utc("2026-12-01T06:00:00"), { GITHUB_DISPATCH_TOKEN: "﻿ \n" }, fn, { log, error });
+  assert.equal(llamadas.length, 0);
+  assert.deepEqual(resultados.map((r) => r.ok), [false]);
+  assert.match(lineas.error[0], /GITHUB_DISPATCH_TOKEN/);
+});
+
 test("hueco_sin_nada_que_lanzar_no_llama_a_github", async () => {
   const { fn, llamadas } = fetchFalso();
   const resultados = await despertar(utc("2026-12-01T10:20:00"), ENV, fn, logFalso());
