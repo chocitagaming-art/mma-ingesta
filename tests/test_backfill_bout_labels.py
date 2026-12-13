@@ -256,7 +256,7 @@ def test_a_ufc_com_bout_goes_through_its_event_page(fakedb, monkeypatch):
     monkeypatch.setattr(bbl, "cargar_indice_completo", fake_index)
     bout_row = (
         103, 201, 202, "Charles Oliveira", "Diego Lopes", "KO/TKO",
-        True, True, "Herb Dean", False, None, None, None, None, None, None,
+        True, True, "Herb Dean", False, None, None, None, None, None, None, 201,
     )
     conn, client, counts = _run(
         fakedb,
@@ -296,7 +296,7 @@ def test_one_failing_ufc_com_bout_does_not_drop_the_rest_of_its_event(fakedb, mo
         .replace("fighter-details/b1", "fighter-details/b2")
     )
     event_html = _event_html().replace("</tbody>", second_row + "</tbody>")
-    rest = ("KO/TKO", True, True, "Herb Dean", False, None, None, None, None, None, None)
+    rest = ("KO/TKO", True, True, "Herb Dean", False, None, None, None, None, None, None, None)
     bouts = [
         (103, 201, 202, "Charles Oliveira", "Diego Lopes", *rest),
         (104, 203, 204, "Alex Pereira", "Magomed Ankalaev", *rest),

@@ -234,8 +234,10 @@ def delete_live_fight_stat_samples(connection: PgConnection, fight_id: int) -> N
         )
 
 
-def last_in_progress_clock(connection: PgConnection, fight_id: int) -> str | None:
-    """Último reloj visto con la pelea EN CURSO, en formato mm:ss.
+def last_in_progress_clock(
+    connection: PgConnection, fight_id: int, final_round: int | None
+) -> str | None:
+    """Último reloj visto EN CURSO dentro del asalto final, en formato mm:ss.
 
     Lo usa `elapsed_end_time` para distinguir la cuenta atrás congelada del
     tiempo transcurrido: una cuenta atrás nunca sube dentro del asalto. Se pide
@@ -244,6 +246,20 @@ def last_in_progress_clock(connection: PgConnection, fight_id: int) -> str | Non
     es que llegamos tarde, y ahí ESPN ya sirve el transcurrido oficial (medido
     el 16-ago-2026 sobre las 12 finalizaciones del evento 1063). Adivinar salía
     mal en las 12.
+
+    STATUS_END_OF_FIGHT does NOT count, although ESPN sends it with state 'in'
+    [n-19]: the fight is over and its clock is as ambiguous as the 'post' one.
+    It may repeat the frozen countdown (Steveson 2:26, fight 21249 4:15) or
+    already carry the official elapsed time (fight 22271, 12-dic-2026: 3:31 left
+    at END_OF_ROUND, then 1:28 at END_OF_FIGHT). In the second case it equalled
+    the 'post' clock, read as "frozen", and 1:28 was published as 3:32. When it
+    is a countdown, the END_OF_ROUND sample before it holds the same clock, so
+    that status must stay.
+
+    Only samples of ``final_round`` count: the clock restarts every round, so the
+    last one of the round before says nothing about the finish. If the bout ended
+    before any running clock of that round was sampled, the answer is None too
+    and ufcstats fills the time, instead of a guess up to 4 minutes off.
     """
     with connection.cursor() as cursor:
         cursor.execute(
@@ -252,11 +268,13 @@ def last_in_progress_clock(connection: PgConnection, fight_id: int) -> str | Non
             FROM live_fight_stat_samples
             WHERE fight_id = %s
               AND state = 'in'
+              AND period = %s
+              AND status_name IS DISTINCT FROM 'STATUS_END_OF_FIGHT'
               AND display_clock ~ '^[0-9]+:[0-9]{2}$'
             ORDER BY sampled_at DESC
             LIMIT 1
             """,
-            (fight_id,),
+            (fight_id, final_round),
         )
         row = cursor.fetchone()
     return row[0] if row else None

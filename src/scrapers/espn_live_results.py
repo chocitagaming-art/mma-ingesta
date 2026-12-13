@@ -700,7 +700,7 @@ def _process_fight(
     end_time = elapsed_end_time(
         fight.end_time,
         method,
-        last_in_progress_clock(connection, fight_id),
+        last_in_progress_clock(connection, fight_id, fight.end_round),
     )
     LOGGER.info(
         "  LIVE %s def. %s — %s [%s] R%s %s (reloj ESPN %s) (fight %s%s)",
@@ -759,7 +759,8 @@ def _process_winnerless_fight(
     # A draw is a decision, so elapsed_end_time gives the exact 5:00; a no
     # contest goes through the same clock heuristic as any stoppage.
     end_time = elapsed_end_time(
-        fight.end_time, method, last_in_progress_clock(connection, fight_id)
+        fight.end_time, method,
+        last_in_progress_clock(connection, fight_id, fight.end_round),
     )
     LOGGER.info(
         "  LIVE %s vs %s — %s [core-status] R%s %s (reloj ESPN %s) (fight %s%s)",

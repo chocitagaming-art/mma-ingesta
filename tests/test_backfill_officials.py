@@ -190,7 +190,7 @@ def test_get_bouts_reads_officials_state(fakedb):
         11, 201, 202, "Shara Magomedov", "Michel Pereira", "Decision - Unanimous",
         True, True, None, False,
         "/fighter-details/06734ca9d88dec3a", "/fighter-details/595db60957de51d3",
-        None, None, None, None,
+        None, None, None, None, 201,
     )
     conn = fakedb.Connection(lambda sql, params=None: [row])
     bout = _get_bouts(conn, 5)[0]
@@ -212,14 +212,17 @@ def test_get_bouts_reads_the_ufc_com_names_as_alternatives(fakedb):
     row = (
         16352, 9130, 9129, "Mehemmedeli Osmanli", "Ilimbek Akylbek Uulu", "DQ",
         False, False, "Kerry Hatley", False, None, None,
-        "Mahammadali Osmanli", "Ilimbek Akylbek", "Ineffable", None,
+        "Mahammadali Osmanli", "Ilimbek Akylbek", "Ineffable", None, 9130,
     )
     conn = fakedb.Connection(lambda sql, params=None: [row])
     bout = _get_bouts(conn, 1091)[0]
     assert (bout.red_alt_name, bout.blue_alt_name) == ("Mahammadali Osmanli", "Ilimbek Akylbek")
     assert bout.fighter_id_for("Mahammadali Osmanli") == 9130
     flat = " ".join(conn.cursors[0].executed[0][0].split())
-    assert "fi.fighter_red_name, fi.fighter_blue_name, red.nickname, blue.nickname FROM fights fi" in flat
+    assert (
+        "fi.fighter_red_name, fi.fighter_blue_name, red.nickname, blue.nickname,"
+        " fi.winner_id FROM fights fi"
+    ) in flat
 
 
 def test_is_decision_covers_all_spellings():
