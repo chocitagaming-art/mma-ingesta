@@ -849,18 +849,18 @@ def _process_winnerless_fight(
         counts["fights_already_filled"] += 1
 
 
-# A stopped clock still settles a few seconds between two readings: 1 to 6 s
-# measured (see elapsed_end_time). A running one drops by the whole interval.
-_PAUSE_CLOCK_DRIFT_SECONDS = 6
+# The scoreboard can show the "Round Pause" with a clock up to 45 s older than
+# the core API's (UFC 335: 4:15 against 3:31), so in a real pause it still drops
+# that much before standing still. Only a longer run means the bout went on.
+_PAUSE_CLOCK_LAG_SECONDS = 60
 
 
 @dataclass(frozen=True)
 class _SeenPause:
-    """A pause as FIRST read: later clocks are compared against that one."""
+    """A pause and the fight second it was FIRST read at (None: discarded)."""
 
     detail_id: str | None
-    round: int
-    seconds: int
+    start: int | None
 
 
 # Per-process memo: fight_id -> the pause it was in on the last pass, or None if
@@ -875,43 +875,43 @@ def forget_pauses() -> None:
     _SEEN_PAUSES.clear()
 
 
-def _clock_ran(
-    round_before: int | None, seconds_before: int | None, round_now: int, seconds_now: int
-) -> bool:
-    return (
-        round_before != round_now
-        or seconds_before is None
-        or seconds_before - seconds_now > _PAUSE_CLOCK_DRIFT_SECONDS
-    )
+def _fight_second(period: int | None, clock: str | None) -> int | None:
+    """Seconds fought so far, so that clocks of two rounds can be compared."""
+    seconds = _clock_seconds(clock)
+    return period * ROUND_SECONDS - seconds if period and seconds is not None else None
 
 
 def current_pause(connection, fight: LiveFight, fight_id: int) -> dict[str, Any] | None:
     """`stats.pause` for this pass: {"reason", "round", "clock"} or None [n-20].
 
-    ESPN's clock stands still during a pause. If it runs with the pause still on
-    top of details[], ESPN forgot the "Round Unpause", and that pause (by its
-    detail id) never counts again.
+    ESPN's clock stands still during a pause, once it catches up. If it runs on
+    with the pause still on top of details[], ESPN forgot the "Round Unpause",
+    and that pause (by its detail id) never counts again.
 
     A process with no memory of the bout (the */10 cron, the loop's relief)
-    cannot tell a new pause from a forgotten one, so it asks the live row: if
-    the clock has run since that write, it waits for a second reading.
+    cannot tell a new pause from a discarded one, so the live row decides: it
+    only carries on with a pause that is still written there.
     """
     if fight.pause is None:
         _SEEN_PAUSES[fight_id] = None
         return None
-    seconds = _clock_seconds(fight.end_time)
-    if not fight.end_round or seconds is None:
+    now = _fight_second(fight.end_round, fight.end_time)
+    if now is None:
         return None
     first_look = fight_id not in _SEEN_PAUSES
     seen = _SEEN_PAUSES.get(fight_id)
+    start = seen.start if seen else None
     if seen is None or seen.detail_id != fight.pause.detail_id:
-        _SEEN_PAUSES[fight_id] = _SeenPause(fight.pause.detail_id, fight.end_round, seconds)
         stored = get_live_clock(connection, fight_id) if first_look else None
-        if stored is not None and _clock_ran(
-            stored[0], _clock_seconds(stored[1]), fight.end_round, seconds
-        ):
-            return None
-    elif _clock_ran(seen.round, seen.seconds, fight.end_round, seconds):
+        if stored is None:
+            start = now
+        else:
+            period, clock, paused = stored
+            start = _fight_second(period, clock) if paused else None
+    if start is not None and now - start > _PAUSE_CLOCK_LAG_SECONDS:
+        start = None
+    _SEEN_PAUSES[fight_id] = _SeenPause(fight.pause.detail_id, start)
+    if start is None:
         return None
     return {"reason": fight.pause.reason, "round": fight.end_round, "clock": fight.end_time}
 

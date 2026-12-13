@@ -153,15 +153,20 @@ def update_live_judges(
 
 def get_live_clock(
     connection: PgConnection, fight_id: int
-) -> tuple[int | None, str | None] | None:
-    """(round, clock) of the last live row written for the bout, or None."""
+) -> tuple[int | None, str | None, bool] | None:
+    """(round, clock, paused) of the last live row written for the bout, or None."""
     with connection.cursor() as cursor:
+        # ->> turns both a JSON null and a missing key into NULL.
         cursor.execute(
-            "SELECT period, display_clock FROM live_fight_stats WHERE fight_id = %s",
+            """
+            SELECT period, display_clock, (stats ->> 'pause') IS NOT NULL
+            FROM live_fight_stats
+            WHERE fight_id = %s
+            """,
             (fight_id,),
         )
         row = cursor.fetchone()
-    return (row[0], row[1]) if row else None
+    return (row[0], row[1], bool(row[2])) if row else None
 
 
 def insert_live_fight_stat_sample(connection: PgConnection, fight_id: int) -> int:

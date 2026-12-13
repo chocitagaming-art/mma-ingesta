@@ -20,6 +20,8 @@ import time
 import psycopg2
 import pytest
 
+from src.scrapers import espn_live_results
+from src.scrapers.espn_live_results import LiveFight, LivePause, current_pause
 from src.scrapers.repositories.live_stats import (
     get_final_stats_fight_ids,
     get_live_clock,
@@ -295,7 +297,53 @@ def test_samples_never_carry_cards_nor_pause(conn):
     assert _samples(conn) == [RED | BLUE, RED | BLUE, RED | {"502": {"ssl": 5}}]
 
 
+@pytest.fixture
+def new_process():
+    """The */10 backup cron or the loop's relief: no memory of any pause."""
+    espn_live_results.forget_pauses()
+    yield espn_live_results.forget_pauses
+    espn_live_results.forget_pauses()
+
+
+def _pause_pass(conn, clock, *, on_top=True):
+    """One pass of a writer over round 2: reads the pause, writes the row."""
+    fight = LiveFight(
+        competition_id="401937587", red_espn_id="1", blue_espn_id="2", red_name="", blue_name="",
+        winner_espn_id=None, completed=False, state="in", method=None, end_round=2, end_time=clock,
+        pause=LivePause("27866", "low_blow") if on_top else None,
+    )
+    pause = current_pause(conn, fight, FIGHT)
+    _write(conn, RED | BLUE, pause=pause, clock=clock)
+    return _row(conn)[0]["pause"]
+
+
+def test_a_new_process_does_not_revive_a_discarded_pause(conn, new_process):
+    for clock in ("4:41", "4:15", "3:31"):
+        _pause_pass(conn, clock, on_top=clock != "4:41")
+    assert _pause_pass(conn, "2:22") is None  # ran too far: forgotten unpause
+    # ESPN serves the same clock to the next reader, and repeats it later.
+    new_process()
+    assert [_pause_pass(conn, clock) for clock in ("2:22", "2:22", "1:50")] == [None] * 3
+
+
+def test_a_new_process_carries_on_with_a_pause_still_on(conn, new_process):
+    assert _pause_pass(conn, "4:15")["clock"] == "4:15"  # no row yet: ESPN is trusted
+    new_process()
+    assert _pause_pass(conn, "3:31")["clock"] == "3:31"  # the late clock catches up
+    new_process()
+    assert _pause_pass(conn, "3:31")["clock"] == "3:31"
+    # The delay is counted from the row, so a running clock ends it here too.
+    new_process()
+    assert _pause_pass(conn, "2:22") is None
+
+
 def test_the_stored_clock(conn):
     assert get_live_clock(conn, FIGHT) is None
     _write(conn, None, clock="3:31")
-    assert get_live_clock(conn, FIGHT) == (2, "3:31")
+    assert get_live_clock(conn, FIGHT) == (2, "3:31", False)
+    _write(conn, None, clock="3:31", pause=LOW_BLOW)
+    assert get_live_clock(conn, FIGHT) == (2, "3:31", True)
+    # A row of the code before [n-20] has no "pause" key.
+    with conn.cursor() as cur:
+        cur.execute("UPDATE live_fight_stats SET stats = NULL")
+    assert get_live_clock(conn, FIGHT) == (2, "3:31", False)
