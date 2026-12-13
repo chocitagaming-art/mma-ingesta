@@ -54,6 +54,7 @@ import sys
 
 import psycopg2
 from collections import Counter
+from datetime import date, datetime, timezone
 
 from .backfill_event_fights import EVENTS_INDEX_URL, _distinctive_name_overlap
 from .config import get_settings
@@ -108,6 +109,13 @@ UFCSTATS_EVENTS_URL = "http://ufcstats.com/statistics/events/completed"
 # late officials, bounded so a permanently unmatchable bout (name divergence)
 # can't re-qualify forever and grow the cron's work without limit.
 BACKFILL_WINDOW_DAYS = 60
+
+# How old an event must be before a no contest on UFCStats may ERASE a stored
+# winner [n-17]. Erasing is final: a no contest without a winner counts as
+# settled and is never read again. UFCStats edits its pages for hours after a
+# card (fight 21843 was a 'CNC' that night and a submission in the morning), so
+# until then the contradiction is only asked about again.
+NO_CONTEST_SETTLE_DAYS = 3
 
 
 def _is_decision(method: str | None) -> bool:
@@ -665,7 +673,7 @@ def _match_fight(bout: _Bout, fights: list[FightPageRecord]) -> FightPageRecord 
 
 def _fill_event(
     connection, client, settings, event_id, bouts, detail_url, counts, dry_run,
-    label_reason: bool = False,
+    label_reason: bool = False, event_date: date | None = None,
 ):
     page = client.fetch(detail_url)
     fights = parse_event_fights(page.soup, settings)
@@ -698,7 +706,7 @@ def _fill_event(
         # NULL is a no-op that re-qualifies the bout forever and inflates the count.
         if bout.no_contest_with_winner():
             _resolve_no_contest_with_winner(
-                connection, bout, fight, fight_page.soup, counts, dry_run
+                connection, bout, fight, fight_page.soup, counts, dry_run, event_date
             )
         elif needs_result and fight.method is not None:
             winner_name = _winner_name_from_soup(fight_page.soup)
@@ -759,24 +767,39 @@ def _fill_event(
             _fill_officials(connection, bout, fight_page.soup, counts, dry_run)
 
 
+def _no_contest_is_final(event_date: date | None) -> bool:
+    """Whether UFCStats has had time to correct a temporary no contest.
+
+    An unknown date is never old enough: the safe side is keeping the winner.
+    """
+    if event_date is None:
+        return False
+    return (datetime.now(timezone.utc).date() - event_date).days >= NO_CONTEST_SETTLE_DAYS
+
+
 def _resolve_no_contest_with_winner(
-    connection, bout: _Bout, fight: FightPageRecord, fight_page_soup, counts, dry_run
+    connection, bout: _Bout, fight: FightPageRecord, fight_page_soup, counts, dry_run,
+    event_date: date | None,
 ) -> None:
     """Second read of a bout stored as a no contest WITH a winner [n-17].
 
     Writes only when UFCStats settles the contradiction itself:
       - a real method and a winner -> the whole result is replaced;
-      - BOTH fighters flagged NC -> the stale winner is cleared. Only on those
-        two explicit flags: a page that failed to parse has none, and it must
-        never erase a winner.
-    Anything else (still CNC with a W/L, unreadable flags, no method) leaves the
-    row alone, so the next pass inside the window asks again.
+      - a no-contest method AND both fighters flagged NC, on an event at least
+        NO_CONTEST_SETTLE_DAYS old -> the stale winner is cleared. This one
+        cannot be undone, so it asks for all three: a page that failed to parse
+        has no flags, one still being edited may be a temporary CNC, and a real
+        method next to NC flags is UFCStats contradicting itself.
+    Anything else (still CNC with a W/L, unreadable flags, no method, too fresh)
+    leaves the row alone, so the next pass inside the window asks again.
     """
     winner_id = _winner_id_for(bout, _winner_name_from_soup(fight_page_soup))
-    if fight.method and _person_statuses(fight_page_soup) == ["nc", "nc"]:
-        outcome, winner_id = "no_contest_winner_cleared", None
-        # A finish method without a winner would read as a draw on the web.
-        method = fight.method if _is_no_contest(fight.method) else bout.method
+    if (
+        _is_no_contest(fight.method)
+        and _person_statuses(fight_page_soup) == ["nc", "nc"]
+        and _no_contest_is_final(event_date)
+    ):
+        outcome, method, winner_id = "no_contest_winner_cleared", fight.method, None
     elif fight.method and not _is_no_contest(fight.method) and winner_id is not None:
         outcome, method = "no_contest_winner_fixed", fight.method
     else:
@@ -1022,7 +1045,7 @@ def backfill(
                 try:
                     _fill_event(
                         connection, client, settings, event_id, bouts, detail_url,
-                        counts, dry_run, label_reason=with_label,
+                        counts, dry_run, label_reason=with_label, event_date=event_date,
                     )
                     if not dry_run:
                         connection.commit()

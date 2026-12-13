@@ -16,8 +16,10 @@ The SQL runs for real, on SQLite in memory. No network, no real DB.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections import Counter
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -26,6 +28,7 @@ from bs4 import BeautifulSoup
 from src.scrapers import backfill_results
 from src.scrapers.backfill_results import (
     BACKFILL_WINDOW_DAYS,
+    NO_CONTEST_SETTLE_DAYS,
     _Bout,
     _fill_event,
     _get_bouts,
@@ -56,14 +59,16 @@ CREATE TABLE fight_scorecards (fight_id INTEGER, judge TEXT);
 
 
 class _Cursor:
-    """psycopg2-like cursor over SQLite (%s -> ?)."""
+    """psycopg2-like cursor over SQLite (%s -> ?, = ANY(array) -> json_each)."""
 
     def __init__(self, cursor, log):
         self._cursor, self._log = cursor, log
 
     def execute(self, sql, params=None):
         self._log.append(" ".join(sql.split()))
-        self._cursor.execute(sql.replace("%s", "?"), tuple(params or ()))
+        sql = sql.replace("= ANY(%s)", "IN (SELECT value FROM json_each(%s))")
+        values = [json.dumps(p) if isinstance(p, list) else p for p in params or ()]
+        self._cursor.execute(sql.replace("%s", "?"), values)
 
     def fetchall(self):
         return self._cursor.fetchall()
@@ -114,6 +119,12 @@ class _Connection:
         return self.db.execute(
             "SELECT method, winner_id, end_round, end_time FROM fights WHERE id = ?", (FIGHT_ID,)
         ).fetchone()
+
+    def event_date(self):
+        """A date, as psycopg2 returns events.event_date."""
+        return date.fromisoformat(
+            self.db.execute("SELECT event_date FROM events WHERE id = ?", (EVENT_ID,)).fetchone()[0]
+        )
 
     def writes(self):
         return [sql for sql in self.log if sql.startswith(("UPDATE", "INSERT", "DELETE"))]
@@ -170,7 +181,10 @@ def _no_label_column(monkeypatch):
 def _run(connection, client, dry_run=False):
     counts: Counter = Counter()
     bouts = _get_bouts(connection, EVENT_ID)
-    _fill_event(connection, client, None, EVENT_ID, bouts, EVENT_URL, counts, dry_run)
+    _fill_event(
+        connection, client, None, EVENT_ID, bouts, EVENT_URL, counts, dry_run,
+        event_date=connection.event_date(),
+    )
     return counts
 
 
@@ -237,18 +251,58 @@ def test_the_corrected_result_can_change_the_winner():
 
 
 def test_an_explicit_nc_on_both_fighters_clears_the_stale_winner():
-    connection = _Connection()
+    connection = _Connection(days_ago=NO_CONTEST_SETTLE_DAYS)
     counts = _run(connection, _client("Overturned", ("NC", "NC")))
     assert connection.row() == ("Overturned", None, 2, "2:20")
     assert counts["no_contest_winner_cleared"] == 1
     assert connection.qualifying_events() == []
 
 
-def test_nc_flags_next_to_a_real_method_keep_the_no_contest_method():
-    # A finish method with no winner would read as a draw on the web.
-    connection = _Connection()
-    _run(connection, _client("SUB", ("NC", "NC"), detail="Kimura"))
-    assert connection.row()[:2] == ("CNC", None)
+def test_a_fresh_no_contest_never_clears_the_winner():
+    """UFCStats may still be editing the page: a cleared winner is never read
+    again, so the right one would be lost for good."""
+    connection = _Connection(days_ago=NO_CONTEST_SETTLE_DAYS - 1)
+    counts = _run(connection, _client("CNC", ("NC", "NC")))
+    assert connection.row() == ("CNC", MONTAGUE, 2, "2:08")
+    assert connection.writes() == []
+    assert counts["no_contest_winner_left"] == 1
+    assert connection.qualifying_events() == [EVENT_ID]
+
+
+def test_a_temporary_no_contest_recovers_when_the_page_is_corrected():
+    """The whole night, starting from ESPN's result: two passes read CNC with
+    NC/NC and the third one the corrected page. The winner is never lost."""
+    connection = _Connection(method="Submission")
+    temporary = _client("CNC", ("NC", "NC"))
+    for _ in range(2):
+        _run(connection, temporary)
+        assert connection.row() == ("CNC", MONTAGUE, 2, "2:20")
+        assert connection.qualifying_events() == [EVENT_ID]
+    _run(connection, _client("SUB", ("W", "L"), detail="Kimura"))
+    assert connection.row() == ("SUB - Kimura", MONTAGUE, 2, "2:20")
+
+
+def test_without_the_event_date_the_winner_is_never_cleared():
+    connection = _Connection(days_ago=NO_CONTEST_SETTLE_DAYS)
+    counts: Counter = Counter()
+    bouts = _get_bouts(connection, EVENT_ID)
+    _fill_event(
+        connection, _client("CNC", ("NC", "NC")), None, EVENT_ID, bouts, EVENT_URL, counts, False
+    )
+    assert connection.row()[:2] == ("CNC", MONTAGUE)
+    assert counts["no_contest_winner_left"] == 1
+
+
+def test_nc_flags_next_to_a_real_method_touch_nothing():
+    """UFCStats contradicts itself (half-edited page): it settles nothing, at any
+    age, and the next pass reads the corrected page."""
+    connection = _Connection(days_ago=NO_CONTEST_SETTLE_DAYS)
+    counts = _run(connection, _client("SUB", ("NC", "NC"), detail="Kimura"))
+    assert connection.row() == ("CNC", MONTAGUE, 2, "2:08")
+    assert connection.writes() == []
+    assert counts["no_contest_winner_left"] == 1
+    _run(connection, _client("SUB", ("W", "L"), detail="Kimura"))
+    assert connection.row() == ("SUB - Kimura", MONTAGUE, 2, "2:20")
 
 
 def test_a_cnc_that_still_flags_a_winner_is_left_as_it_is():
@@ -266,7 +320,7 @@ def test_a_cnc_that_still_flags_a_winner_is_left_as_it_is():
 )
 @pytest.mark.parametrize(("method", "detail"), [("CNC", ""), ("SUB", "Kimura")])
 def test_a_page_without_readable_flags_never_touches_the_row(method, detail, statuses):
-    connection = _Connection()
+    connection = _Connection(days_ago=NO_CONTEST_SETTLE_DAYS)
     counts = _run(connection, _client(method, statuses, detail=detail))
     assert connection.row() == ("CNC", MONTAGUE, 2, "2:08")
     assert connection.writes() == []
@@ -274,7 +328,7 @@ def test_a_page_without_readable_flags_never_touches_the_row(method, detail, sta
 
 
 def test_a_page_without_a_method_never_touches_the_row():
-    connection = _Connection()
+    connection = _Connection(days_ago=NO_CONTEST_SETTLE_DAYS)
     _run(connection, _client("", ("NC", "NC")))
     assert connection.row() == ("CNC", MONTAGUE, 2, "2:08")
     assert connection.writes() == []
@@ -286,7 +340,7 @@ def test_a_page_without_a_method_never_touches_the_row():
      ("CNC", "", ("NC", "NC"), "no_contest_winner_cleared")],
 )
 def test_dry_run_reports_and_writes_nothing(method, detail, statuses, counter):
-    connection = _Connection()
+    connection = _Connection(days_ago=NO_CONTEST_SETTLE_DAYS)
     counts = _run(connection, _client(method, statuses, detail=detail), dry_run=True)
     assert connection.row() == ("CNC", MONTAGUE, 2, "2:08")
     assert connection.writes() == []

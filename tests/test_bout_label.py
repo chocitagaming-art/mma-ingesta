@@ -617,3 +617,5 @@ def test_backfill_passes_the_label_to_get_bouts_and_fill_event(
     assert seen["get_bouts"] == ([(5, True)] if expected else [(5,)])
     assert len(seen["fill_event"]) == 1
     assert seen["fill_event"][0]["label_reason"] is expected
+    # Without the date a stale no-contest winner would never be cleared [n-17].
+    assert seen["fill_event"][0]["event_date"] == "2026-12-12"
