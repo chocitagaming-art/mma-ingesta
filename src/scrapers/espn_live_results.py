@@ -67,7 +67,7 @@ import logging
 import os
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -90,12 +90,14 @@ from .repositories.fighters import get_all_fighters, get_fighter_id_by_espn_id
 from .repositories.fights import fill_fight_result, find_fight_id_by_fighters
 from .repositories.service_heartbeats import SERVICIO_BUCLE, upsert_service_heartbeat
 from .repositories.live_stats import (
+    KEEP_PAUSE,
     delete_live_fight_stat_samples,
     delete_live_fight_stats,
     get_final_stats_fight_ids,
     insert_live_fight_stat_sample,
     last_in_progress_clock,
     prune_live_fight_stats,
+    update_live_judges,
     upsert_live_fight_stats,
 )
 
@@ -355,6 +357,14 @@ def is_suspended_status(status_name: str | None) -> bool:
 
 
 @dataclass(frozen=True)
+class LivePause:
+    # Id of the "Round Pause" entry: tells a new pause from an old one whose
+    # "Round Unpause" ESPN forgot (see current_pause).
+    detail_id: str | None
+    reason: str | None
+
+
+@dataclass(frozen=True)
 class LiveFight:
     competition_id: str
     red_espn_id: str | None
@@ -376,6 +386,10 @@ class LiveFight:
     # la velada, y es la unica fuente que sabe que un coestelar sin titulo va
     # a 5 (Garry-Amosov, 5-dic-2026) [n-6]. ufc.com no publica el dato.
     scheduled_rounds: int | None = None
+    # [n-20] Judges' cards (red, blue), same index = same judge, and the pause
+    # ESPN still has open. Both come in the scoreboard: no extra GETs.
+    judges: tuple[tuple[int, ...], tuple[int, ...]] | None = None
+    pause: LivePause | None = None
 
 
 @dataclass(frozen=True)
@@ -437,6 +451,13 @@ def _parse_competition(competition: dict[str, Any]) -> LiveFight | None:
     status = competition.get("status") or {}
     status_type = status.get("type") or {}
     winners = [c for c in competitors[:2] if c.get("winner") is True]
+    completed = bool(status_type.get("completed"))
+    # END_OF_FIGHT still says 'in', but nobody is waiting to fight on.
+    can_be_paused = (
+        status_type.get("state") == "in"
+        and not completed
+        and status_type.get("name") != "STATUS_END_OF_FIGHT"
+    )
     return LiveFight(
         competition_id=str(competition.get("id", "")),
         red_espn_id=_competitor_id(competitors[0]),
@@ -445,7 +466,7 @@ def _parse_competition(competition: dict[str, Any]) -> LiveFight | None:
         blue_name=_competitor_name(competitors[1]),
         # Exactly one flagged winner, or None (draw / NC / not yet scored).
         winner_espn_id=_competitor_id(winners[0]) if len(winners) == 1 else None,
-        completed=bool(status_type.get("completed")),
+        completed=completed,
         state=status_type.get("state"),
         method=method_from_details(competition.get("details") or []),
         end_round=status.get("period") if isinstance(status.get("period"), int) else None,
@@ -457,7 +478,54 @@ def _parse_competition(competition: dict[str, Any]) -> LiveFight | None:
             else None
         ),
         scheduled_rounds=regulation_periods(competition),
+        judges=judges_from_competitors(competitors[:2]) if completed else None,
+        pause=pause_from_details(competition.get("details") or []) if can_be_paused else None,
     )
+
+
+def judges_from_competitors(
+    competitors: list[dict[str, Any]],
+) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+    """Both fighters' cards, three whole numbers each, or None [n-20].
+
+    All or nothing: a side on its own, a missing judge or an odd value means
+    ESPN is still writing them, and the next pass reads them again.
+    """
+    sides = []
+    for competitor in competitors:
+        lines = (competitor.get("linescores") or [None])[0] or {}
+        values = [(card or {}).get("value") for card in lines.get("linescores") or []]
+        if len(values) != 3 or not all(
+            type(value) in (int, float) and value > 0 and float(value).is_integer()
+            for value in values
+        ):
+            return None
+        sides.append(tuple(int(value) for value in values))
+    return sides[0], sides[1]
+
+
+_PAUSE_REASON_PREFIX = "pause reason "
+# What closes or restarts a round: newer than the pause, the pause is over.
+_PAUSE_ENDED_BY = ("round unpause", "round start", "round end", "fight over", "results")
+
+
+def pause_from_details(details: list[dict[str, Any]]) -> LivePause | None:
+    """The pause on top of details[] (newest first), or None [n-20].
+
+    The reason is a separate entry that lands AFTER its "Round Pause", so a
+    pause without one is normal, and one below the pause belongs to another.
+    """
+    reason = None
+    for detail in details:
+        text = ((detail.get("type") or {}).get("text") or "").strip().lower()
+        if text.startswith(_PAUSE_REASON_PREFIX):
+            reason = reason or "_".join(text.removeprefix(_PAUSE_REASON_PREFIX).split())
+        elif text == "round pause":
+            detail_id = detail.get("id")
+            return LivePause(str(detail_id) if detail_id else None, reason)
+        elif text in _PAUSE_ENDED_BY or text.startswith(_UNOFFICIAL_WINNER_PREFIX):
+            return None
+    return None
 
 
 def method_from_details(details: list[dict[str, Any]]) -> str | None:
@@ -781,6 +849,91 @@ def _process_winnerless_fight(
         counts["fights_already_filled"] += 1
 
 
+# The scoreboard can show the "Round Pause" with a clock up to 45 s older than
+# the core API's (UFC 335: 4:15 against 3:31), so in a real pause it still drops
+# that much, ONCE, before standing still. A longer run, or a second drop, means
+# the bout went on.
+_PAUSE_CLOCK_LAG_SECONDS = 60
+
+
+@dataclass(frozen=True)
+class _SeenPause:
+    """A pause as this process has followed it, in fight seconds."""
+
+    detail_id: str | None
+    start: int
+    latest: int
+    caught_up: bool = False
+    over: bool = False
+
+
+# Per-process memo: fight_id -> the pause it was in on the last pass, or None if
+# it was not paused. Without it a forgotten "Round Unpause" would come back as a
+# new pause on every other pass. A missing key means this process has not looked
+# at the bout yet.
+_SEEN_PAUSES: dict[int, _SeenPause | None] = {}
+
+
+def forget_pauses() -> None:
+    """Clear the per-process memo (tests)."""
+    _SEEN_PAUSES.clear()
+
+
+def _fight_second(period: int | None, clock: str | None) -> int | None:
+    """Seconds fought so far, so that clocks of two rounds can be compared."""
+    seconds = _clock_seconds(clock)
+    return period * ROUND_SECONDS - seconds if period and seconds is not None else None
+
+
+def current_pause(fight: LiveFight, fight_id: int) -> dict[str, Any] | None:
+    """`stats.pause` for this pass: {"reason", "round", "clock"}, None or KEEP_PAUSE [n-20].
+
+    ESPN's clock stands still during a pause, once it catches up. If it runs on
+    with the pause still on top of details[], ESPN forgot the "Round Unpause",
+    and that pause (by its detail id) never counts again.
+
+    One reading cannot tell a pause from a forgotten one, so the first look of a
+    process leaves the stored pause alone. That is all the */10 cron ever does:
+    it cannot drop nor bring back what the loop writes meanwhile. With the loop
+    down the web drops the pause by itself as soon as the row's clock moves on.
+    """
+    if fight.completed or fight.state == "post":
+        _SEEN_PAUSES[fight_id] = None
+        return None
+    first_look = fight_id not in _SEEN_PAUSES
+    if fight.pause is None:
+        _SEEN_PAUSES[fight_id] = None
+        return KEEP_PAUSE if first_look else None
+    now = _fight_second(fight.end_round, fight.end_time)
+    if now is None:
+        return KEEP_PAUSE if first_look else None
+    seen = _SEEN_PAUSES.get(fight_id)
+    if seen is None or seen.detail_id != fight.pause.detail_id:
+        # Taken over halfway, its clock has nothing left to catch up.
+        seen = _SeenPause(fight.pause.detail_id, now, now, caught_up=first_look)
+    elif now > seen.latest:
+        ran_on = seen.caught_up or now - seen.start > _PAUSE_CLOCK_LAG_SECONDS
+        seen = replace(seen, latest=now, caught_up=True, over=seen.over or ran_on)
+    _SEEN_PAUSES[fight_id] = seen
+    if first_look:
+        return KEEP_PAUSE
+    if seen.over:
+        return None
+    return {"reason": fight.pause.reason, "round": fight.end_round, "clock": fight.end_time}
+
+
+def _write_judges(
+    connection, fight: LiveFight, red_id: int, blue_id: int, fight_id: int, counts
+) -> None:
+    """Cards by fighters.id, so the corner ESPN gives each one does not matter."""
+    if fight.judges is None:
+        return
+    red, blue = fight.judges
+    counts["live_judges_written"] += update_live_judges(
+        connection, fight_id, {str(red_id): list(red), str(blue_id): list(blue)}
+    )
+
+
 def _process_live_stats(
     connection, session, event: LiveEvent, event_id, exact_index, normalized_index,
     counts, *, dry_run: bool
@@ -830,6 +983,10 @@ def _process_live_stats(
             continue
         if fight_id in final_ids:
             counts["live_stats_skipped_final"] += 1
+            # The seal is about the figures: the cards arrive, or get
+            # reordered, later, and they already came in the scoreboard.
+            if not dry_run:
+                _write_judges(connection, fight, red_id, blue_id, fight_id, counts)
             continue
         is_post = fight.completed or fight.state == "post"
         state = "post" if is_post else "in"
@@ -858,8 +1015,10 @@ def _process_live_stats(
         upsert_live_fight_stats(
             connection, fight_id, state, fight.status_name, fight.status_detail,
             fight.end_round, fight.end_time, stats, is_final,
+            pause=current_pause(fight, fight_id),
         )
         counts["live_stats_written"] += 1
+        _write_judges(connection, fight, red_id, blue_id, fight_id, counts)
         # Timeline del directo (024): tras cada upsert, la fila FUSIONADA se
         # copia como muestra append-only (dedup + guardas en el propio SQL).
         counts["live_samples_written"] += insert_live_fight_stat_sample(
@@ -962,7 +1121,7 @@ SUMMARY_KEYS = [
     "fights_no_winner", "fights_draw_written", "fights_nc_written",
     "fights_unmatched", "fighters_unresolved", "event_errors",
     "live_stats_written", "live_stats_skipped_final", "live_stats_unresolved",
-    "live_stats_cancelled", "live_samples_written",
+    "live_stats_cancelled", "live_samples_written", "live_judges_written",
 ]
 
 

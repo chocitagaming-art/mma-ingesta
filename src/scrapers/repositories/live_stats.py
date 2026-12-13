@@ -15,6 +15,10 @@ ya mostrado. Una vez SELLADA (is_final), la fila es INMUTABLE: el DO UPDATE
 lleva `WHERE NOT is_final`, así que ningún escritor solapado rezagado puede
 pisar el total final bueno con números de mitad de pelea (hallazgo 4 y su
 re-revisión: el sello protege el DATO, no solo el flag).
+
+[n-20] Next to the two fighters, `stats` carries "pause" (bout stopped; written
+by the upserts of the loop) and "judges" (cards; update_live_judges, the only write a
+sealed row accepts). The samples of the film carry neither.
 """
 
 from __future__ import annotations
@@ -46,6 +50,9 @@ from psycopg2.extensions import connection as PgConnection
 # ufcstats, que es la fuente buena. Esto solo mejora el dato PROVISIONAL.
 RESEAL_AFTER_HOURS = 2
 
+# `pause` of a writer that cannot judge it: the stored one stays as it is [n-20].
+KEEP_PAUSE: dict[str, str | int | None] = {"keep": None}
+
 
 def upsert_live_fight_stats(
     connection: PgConnection,
@@ -58,8 +65,13 @@ def upsert_live_fight_stats(
     stats: dict[str, dict[str, int]] | None,
     is_final: bool = False,
     reseal_after_hours: int = RESEAL_AFTER_HOURS,
+    pause: dict[str, str | int | None] | None = None,
 ) -> None:
     """Escribe/pisa la fila viva de una pelea (una fila por fight_id).
+
+    pause [n-20]: {"reason", "round", "clock"} while the bout is stopped. It goes
+    inside `stats`, figures or not, because null is what erases the previous one.
+    Only KEEP_PAUSE leaves the stored value alone.
 
     is_final: solo TRUE cuando el llamador confirmó stats FRESCAS de ambos
     lados en 'post' (ver _process_live_stats). Se guarda con OR sobre el valor
@@ -109,11 +121,40 @@ def upsert_live_fight_stats(
                 status_detail,
                 period,
                 display_clock,
-                json.dumps(stats, ensure_ascii=False) if stats is not None else None,
+                json.dumps(
+                    {**(stats or {}), **({} if pause is KEEP_PAUSE else {"pause": pause})},
+                    ensure_ascii=False,
+                ),
                 is_final,
                 reseal_after_hours,
             ),
         )
+
+
+def update_live_judges(
+    connection: PgConnection, fight_id: int, judges: dict[str, list[int]]
+) -> int:
+    """Judges' cards, {"<fighter_id>": [29, 28, 28], ...}, into the live row [n-20].
+
+    Apart from the upsert because ESPN publishes and REORDERS them after the row
+    is sealed. Both fighters go in one value: ESPN reorders the two lists at
+    once, so one old side next to a new one would pair cards that never existed.
+    It leaves updated_at alone: that is the clock of the reseal window (and of
+    the pruning), and refreshing it here would cancel the cold re-read of the
+    figures. Returns the rows changed (0 when the cards are the stored ones)."""
+    payload = json.dumps(judges)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE live_fight_stats
+            SET stats = COALESCE(stats, '{}'::jsonb)
+                        || jsonb_build_object('judges', %s::jsonb)
+            WHERE fight_id = %s
+              AND (stats -> 'judges') IS DISTINCT FROM %s::jsonb
+            """,
+            (payload, fight_id, payload),
+        )
+        return cursor.rowcount
 
 
 def insert_live_fight_stat_sample(connection: PgConnection, fight_id: int) -> int:
@@ -148,9 +189,16 @@ def insert_live_fight_stat_sample(connection: PgConnection, fight_id: int) -> in
                  display_clock, stats, sampled_at)
             SELECT lfs.fight_id, lfs.state, lfs.status_name, lfs.status_detail,
                    lfs.period, lfs.display_clock, lfs.stats, clock_timestamp()
-            FROM live_fight_stats lfs
-            WHERE lfs.fight_id = %s
-              AND lfs.stats IS NOT NULL
+            FROM (
+                -- The series is the film of the FIGURES: cards and pause stay in
+                -- the live row, and neither the guards nor the dedup see them.
+                SELECT fight_id, state, status_name, status_detail, period,
+                       display_clock,
+                       stats - ARRAY['judges', 'pause'] AS stats
+                FROM live_fight_stats
+                WHERE fight_id = %s
+            ) lfs
+            WHERE lfs.stats IS NOT NULL
               AND lfs.stats <> '{}'::jsonb
               AND COALESCE(lfs.period, 0) >= 1
               AND NOT EXISTS (

@@ -1,0 +1,121 @@
+{
+  "cards_22:36:13": {
+    "id": "401936140",
+    "competitors": [
+      {"id": "5310567", "order": 1, "winner": true, "athlete": {"displayName": "Roque Conceição"},
+       "linescores": [{"value": 88.0, "displayValue": "88.0", "period": 0, "linescores": [
+         {"value": 29.0, "displayValue": "29", "period": 0},
+         {"value": 29.0, "displayValue": "29", "period": 0},
+         {"value": 30.0, "displayValue": "30", "period": 0}]}]},
+      {"id": "5399264", "order": 2, "winner": false, "athlete": {"displayName": "Nilson Rojas"},
+       "linescores": [{"value": 81.0, "displayValue": "81.0", "period": 0, "linescores": [
+         {"value": 27.0, "displayValue": "27", "period": 0},
+         {"value": 27.0, "displayValue": "27", "period": 0},
+         {"value": 27.0, "displayValue": "27", "period": 0}]}]}
+    ],
+    "details": [
+      {"id": "27736", "type": {"id": "22", "text": "Unofficial Winner Decision"}},
+      {"id": "27735", "type": {"id": "23", "text": "Results"}},
+      {"id": "27734", "type": {"id": "19", "text": "Fight Over"}},
+      {"id": "27733", "type": {"id": "18", "text": "Round End"}}
+    ],
+    "status": {"displayClock": "5:00", "period": 3, "type": {"name": "STATUS_FINAL", "state": "post", "completed": true, "shortDetail": "Final"}}
+  },
+  "cards_22:38:15": {
+    "id": "401936140",
+    "competitors": [
+      {"id": "5310567", "order": 1, "winner": true, "athlete": {"displayName": "Roque Conceição"},
+       "linescores": [{"value": 88.0, "displayValue": "88.0", "period": 0, "linescores": [
+         {"value": 30.0, "displayValue": "30", "period": 0},
+         {"value": 29.0, "displayValue": "29", "period": 0},
+         {"value": 29.0, "displayValue": "29", "period": 0}]}]},
+      {"id": "5399264", "order": 2, "winner": false, "athlete": {"displayName": "Nilson Rojas"},
+       "linescores": [{"value": 81.0, "displayValue": "81.0", "period": 0, "linescores": [
+         {"value": 27.0, "displayValue": "27", "period": 0},
+         {"value": 27.0, "displayValue": "27", "period": 0},
+         {"value": 27.0, "displayValue": "27", "period": 0}]}]}
+    ],
+    "details": [
+      {"id": "27736", "type": {"id": "22", "text": "Unofficial Winner Decision"}},
+      {"id": "27735", "type": {"id": "23", "text": "Results"}},
+      {"id": "27734", "type": {"id": "19", "text": "Fight Over"}},
+      {"id": "27733", "type": {"id": "18", "text": "Round End"}}
+    ],
+    "status": {"displayClock": "5:00", "period": 3, "type": {"name": "STATUS_FINAL", "state": "post", "completed": true, "shortDetail": "Final"}}
+  },
+  "pause_01:21:14": {
+    "id": "401937587",
+    "competitors": [
+      {"id": "3163772", "order": 2, "winner": false, "athlete": {"displayName": "Chris Padilla"}},
+      {"id": "4354421", "order": 1, "winner": false, "athlete": {"displayName": "Chase Hooper"}}
+    ],
+    "details": [
+      {"id": "27866", "type": {"id": "6", "text": "Round Pause"}},
+      {"id": "27865", "type": {"id": "5", "text": "Round Start"}},
+      {"id": "27864", "type": {"id": "18", "text": "Round End"}},
+      {"id": "27841", "type": {"id": "13", "text": "Takedown"}}
+    ],
+    "status": {"displayClock": "4:15", "period": 2, "type": {"name": "STATUS_IN_PROGRESS_2", "state": "in", "completed": false, "shortDetail": "R2, 4:15"}}
+  },
+  "pause_01:23:16": {
+    "id": "401937587",
+    "competitors": [
+      {"id": "3163772", "order": 2, "winner": false, "athlete": {"displayName": "Chris Padilla"}},
+      {"id": "4354421", "order": 1, "winner": false, "athlete": {"displayName": "Chase Hooper"}}
+    ],
+    "details": [
+      {"id": "27868", "type": {"id": "11", "text": "Round Unpause"}},
+      {"id": "27867", "type": {"id": "8", "text": "Pause Reason Low Blow"}},
+      {"id": "27866", "type": {"id": "6", "text": "Round Pause"}},
+      {"id": "27865", "type": {"id": "5", "text": "Round Start"}},
+      {"id": "27864", "type": {"id": "18", "text": "Round End"}}
+    ],
+    "status": {"displayClock": "3:31", "period": 2, "type": {"name": "STATUS_IN_PROGRESS_2", "state": "in", "completed": false, "shortDetail": "R2, 3:31"}}
+  },
+  "pause_01:27:21": {
+    "id": "401937587",
+    "competitors": [
+      {"id": "3163772", "order": 2, "winner": false, "athlete": {"displayName": "Chris Padilla"}},
+      {"id": "4354421", "order": 1, "winner": false, "athlete": {"displayName": "Chase Hooper"}}
+    ],
+    "details": [
+      {"id": "27870", "type": {"id": "8", "text": "Pause Reason Low Blow"}},
+      {"id": "27869", "type": {"id": "6", "text": "Round Pause"}},
+      {"id": "27868", "type": {"id": "11", "text": "Round Unpause"}},
+      {"id": "27867", "type": {"id": "8", "text": "Pause Reason Low Blow"}},
+      {"id": "27866", "type": {"id": "6", "text": "Round Pause"}},
+      {"id": "27865", "type": {"id": "5", "text": "Round Start"}}
+    ],
+    "status": {"displayClock": "3:31", "period": 2, "type": {"name": "STATUS_END_OF_ROUND", "state": "in", "completed": false, "shortDetail": "End R2"}}
+  },
+  "pause_01:29:23": {
+    "id": "401937587",
+    "competitors": [
+      {"id": "3163772", "order": 2, "winner": false, "athlete": {"displayName": "Chris Padilla"}},
+      {"id": "4354421", "order": 1, "winner": false, "athlete": {"displayName": "Chase Hooper"}}
+    ],
+    "details": [
+      {"id": "27873", "type": {"id": "23", "text": "Results"}},
+      {"id": "27872", "type": {"id": "19", "text": "Fight Over"}},
+      {"id": "27871", "type": {"id": "18", "text": "Round End"}},
+      {"id": "27870", "type": {"id": "8", "text": "Pause Reason Low Blow"}},
+      {"id": "27869", "type": {"id": "6", "text": "Round Pause"}},
+      {"id": "27868", "type": {"id": "11", "text": "Round Unpause"}}
+    ],
+    "status": {"displayClock": "1:28", "period": 2, "type": {"name": "STATUS_FINAL", "state": "post", "completed": true, "shortDetail": "Final"}}
+  },
+  "pause_02:55:47": {
+    "id": "401938585",
+    "competitors": [
+      {"id": "2502364", "order": 1, "winner": false, "athlete": {"displayName": "King Green"}},
+      {"id": "3894823", "order": 2, "winner": false, "athlete": {"displayName": "Jared Gordon"}}
+    ],
+    "details": [
+      {"id": "27904", "type": {"id": "7", "text": "Pause Reason Eye Poke"}},
+      {"id": "27903", "type": {"id": "6", "text": "Round Pause"}},
+      {"id": "27902", "type": {"id": "5", "text": "Round Start"}},
+      {"id": "27901", "type": {"id": "4", "text": "Staredown"}}
+    ],
+    "status": {"displayClock": "3:12", "period": 1, "type": {"name": "STATUS_IN_PROGRESS_2", "state": "in", "completed": false, "shortDetail": "R1, 3:12"}}
+  }
+}
