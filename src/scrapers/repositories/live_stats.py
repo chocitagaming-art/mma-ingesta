@@ -17,7 +17,7 @@ pisar el total final bueno con números de mitad de pelea (hallazgo 4 y su
 re-revisión: el sello protege el DATO, no solo el flag).
 
 [n-20] Next to the two fighters, `stats` carries "pause" (bout stopped; written
-by every upsert) and "judges" (cards; update_live_judges, the only write a
+by the upserts of the loop) and "judges" (cards; update_live_judges, the only write a
 sealed row accepts). The samples of the film carry neither.
 """
 
@@ -50,6 +50,9 @@ from psycopg2.extensions import connection as PgConnection
 # ufcstats, que es la fuente buena. Esto solo mejora el dato PROVISIONAL.
 RESEAL_AFTER_HOURS = 2
 
+# `pause` of a writer that cannot judge it: the stored one stays as it is [n-20].
+KEEP_PAUSE: dict[str, str | int | None] = {"keep": None}
+
 
 def upsert_live_fight_stats(
     connection: PgConnection,
@@ -67,8 +70,8 @@ def upsert_live_fight_stats(
     """Escribe/pisa la fila viva de una pelea (una fila por fight_id).
 
     pause [n-20]: {"reason", "round", "clock"} while the bout is stopped. It goes
-    inside `stats` on EVERY pass, figures or not, because null is what erases the
-    previous one.
+    inside `stats`, figures or not, because null is what erases the previous one.
+    Only KEEP_PAUSE leaves the stored value alone.
 
     is_final: solo TRUE cuando el llamador confirmó stats FRESCAS de ambos
     lados en 'post' (ver _process_live_stats). Se guarda con OR sobre el valor
@@ -118,7 +121,10 @@ def upsert_live_fight_stats(
                 status_detail,
                 period,
                 display_clock,
-                json.dumps({**(stats or {}), "pause": pause}, ensure_ascii=False),
+                json.dumps(
+                    {**(stats or {}), **({} if pause is KEEP_PAUSE else {"pause": pause})},
+                    ensure_ascii=False,
+                ),
                 is_final,
                 reseal_after_hours,
             ),
@@ -149,24 +155,6 @@ def update_live_judges(
             (payload, fight_id, payload),
         )
         return cursor.rowcount
-
-
-def get_live_clock(
-    connection: PgConnection, fight_id: int
-) -> tuple[int | None, str | None, bool] | None:
-    """(round, clock, paused) of the last live row written for the bout, or None."""
-    with connection.cursor() as cursor:
-        # ->> turns both a JSON null and a missing key into NULL.
-        cursor.execute(
-            """
-            SELECT period, display_clock, (stats ->> 'pause') IS NOT NULL
-            FROM live_fight_stats
-            WHERE fight_id = %s
-            """,
-            (fight_id,),
-        )
-        row = cursor.fetchone()
-    return (row[0], row[1], bool(row[2])) if row else None
 
 
 def insert_live_fight_stat_sample(connection: PgConnection, fight_id: int) -> int:

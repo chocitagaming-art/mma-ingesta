@@ -154,7 +154,7 @@ def test_whatever_closes_or_restarts_the_round_ends_the_pause(text):
 # ------------------------------------------------------------ what is written
 
 
-def _responder(sealed=(), stored_clock=None):
+def _responder(sealed=()):
     def responder(sql, params=None):
         flat = " ".join(sql.split())
         if "FROM fighters WHERE (source = 'espn'" in flat:
@@ -165,8 +165,6 @@ def _responder(sealed=(), stored_clock=None):
         if "FROM fights WHERE event_id" in flat:
             fight_id = FIGHT_BY_PAIR.get(frozenset({params[1], params[2]}))
             return [(fight_id,)] if fight_id else []
-        if flat.startswith("SELECT period, display_clock"):
-            return [stored_clock] if stored_clock else []
         if "FROM live_fight_stats" in flat:
             return [(fight_id,) for fight_id in sealed]
         if flat.startswith(("UPDATE", "INSERT")):
@@ -256,7 +254,15 @@ def test_dry_run_writes_no_cards(fakedb):
         assert _written_judges(conn) == []
 
 
+def _watching(fakedb, name="pause_01:21:14"):
+    """The loop already saw the bout, running, before the pause."""
+    running = _competition(name, displayClock="4:41")
+    running["details"] = []
+    _pass(fakedb, running)
+
+
 def test_pause_travels_with_the_live_row(fakedb):
+    _watching(fakedb)
     conn, _, _ = _pass(fakedb, _competition("pause_01:21:14"))
     row = _live_row(conn)
     assert row["pause"] == {"reason": None, "round": 2, "clock": "4:15"}
@@ -264,11 +270,13 @@ def test_pause_travels_with_the_live_row(fakedb):
 
 
 def test_pause_is_written_even_if_the_figures_fail(fakedb):
+    _watching(fakedb)
     conn, _, _ = _pass(fakedb, _competition("pause_01:27:21"), session=_Session(None))
     assert _live_row(conn) == {"pause": {"reason": "low_blow", "round": 2, "clock": "3:31"}}
 
 
 def test_the_whole_night_of_the_no_contest(fakedb):
+    _watching(fakedb)
     written = []
     for name in ("pause_01:21:14", "pause_01:23:16", "pause_01:27:21", "pause_01:29:23"):
         conn, _, _ = _pass(fakedb, _competition(name), session=_Session(None))
@@ -281,12 +289,17 @@ def test_the_whole_night_of_the_no_contest(fakedb):
     ]
 
 
-def _pauses(fakedb, passes, name="pause_01:21:14"):
+def _follow(fakedb, passes, name="pause_01:21:14"):
     out = []
     for status in passes:
         conn, _, _ = _pass(fakedb, _competition(name, **status))
-        out.append(_live_row(conn)["pause"])
+        out.append(_live_row(conn).get("pause", "keep"))
     return out
+
+
+def _pauses(fakedb, passes, name="pause_01:21:14"):
+    _watching(fakedb)
+    return _follow(fakedb, passes, name)
 
 
 def test_a_scoreboard_clock_that_arrives_late_is_not_a_restart(fakedb):
@@ -312,10 +325,18 @@ def test_a_forgotten_unpause_stays_forgotten(fakedb):
     assert [bool(p) for p in pauses] == [True, True, True, False, False, False]
 
 
+def test_a_clock_that_drops_twice_is_running(fakedb):
+    # Codex, 13-dic: within the 60 s of delay the notice stayed while the fight went on.
+    pauses = _pauses(
+        fakedb, [{"displayClock": c} for c in ("4:15", "3:31", "3:30", "3:29", "3:29")]
+    )
+    assert [bool(p) for p in pauses] == [True, True, False, False, False]
+
+
 def test_a_new_pause_after_a_forgotten_unpause_counts(fakedb):
-    forgotten = _pauses(fakedb, [{"displayClock": "4:50"}, {"displayClock": "3:45"}])
+    forgotten = _pauses(fakedb, [{"displayClock": "4:40"}, {"displayClock": "3:35"}])
     assert forgotten[1] is None
-    (pause,) = _pauses(fakedb, [{}], "pause_01:27:21")
+    (pause,) = _follow(fakedb, [{}], "pause_01:27:21")
     assert pause == {"reason": "low_blow", "round": 2, "clock": "3:31"}
 
 
@@ -331,14 +352,25 @@ def test_espn_settling_its_frozen_clock_is_not_a_restart(fakedb):
     assert [p["clock"] for p in pauses] == ["4:17", "4:15", "4:16", "4:15"]
 
 
+def test_the_cron_never_judges_a_pause(fakedb):
+    """Each run is a new process: neither with the mark nor without it."""
+    for name in ("pause_01:21:14", "pause_01:23:16", "pause_01:27:21"):
+        espn_live_results.forget_pauses()
+        assert _follow(fakedb, [{}], name) == ["keep"], name
+    # Over is over, whoever reads it.
+    espn_live_results.forget_pauses()
+    assert _follow(fakedb, [{}], "pause_01:29:23") == [None]
+
+
+def test_the_relief_of_the_loop_shows_a_pause_that_stands_still(fakedb):
+    still = _follow(fakedb, [{"displayClock": c} for c in ("3:31", "3:31", "3:31")])
+    assert [p and (p if p == "keep" else p["clock"]) for p in still] == ["keep", "3:31", "3:31"]
+    espn_live_results.forget_pauses()
+    running = _follow(fakedb, [{"displayClock": c} for c in ("3:31", "3:12", "3:12")])
+    assert running == ["keep", None, None]
+
+
 def test_a_pause_without_a_usable_clock_or_round_is_not_written(fakedb):
     for status in ({"displayClock": "-"}, {"displayClock": None}, {"period": 0}, {"period": None}):
         assert _pauses(fakedb, [status]) == [None], status
 
-
-def test_a_pause_seen_to_start_does_not_need_the_live_row(fakedb):
-    running = _competition("pause_01:21:14", displayClock="4:41")
-    running["details"].pop(0)
-    _pass(fakedb, running)
-    conn, _, _ = _pass(fakedb, _competition("pause_01:21:14"), stored_clock=(2, "4:41", False))
-    assert _live_row(conn)["pause"] == {"reason": None, "round": 2, "clock": "4:15"}
