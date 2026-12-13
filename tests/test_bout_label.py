@@ -506,7 +506,7 @@ def test_fill_event_without_the_label_reason_skips_a_complete_bout(fakedb):
 def _bout_row(*extra):
     return (
         11, 201, 202, "Ciryl Gane", "Josh Hokit", "KO/TKO - Punches",
-        True, True, "Herb Dean", False, None, None, None, None, None, None, *extra,
+        True, True, "Herb Dean", False, None, None, None, None, None, None, 201, *extra,
     )
 
 
