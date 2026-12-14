@@ -22,6 +22,8 @@ Solo hace SELECT; quien dispara es el workflow.
 
 from __future__ import annotations
 
+import pytest
+
 from scripts.live_watchdog import estado_de_velada
 
 # ------------------------------------------------------------ el diagnostico
@@ -270,6 +272,13 @@ def test_la_gracia_no_tapa_un_bucle_que_no_se_ha_lanzado():
     """El bucle late desde 13 min ANTES del ancla. Si al empezar no late, no es
     que falten muestras: es que no hay bucle, y eso no espera."""
     assert _al_empezar(5, latido_min=7 * 24 * 60.0) == "CAIDO"
+
+
+@pytest.mark.parametrize("minutos", [0, 1, 20, 24.9])
+def test_la_gracia_exige_un_latido_de_verdad(minutos):
+    """Sin fila de latido el bucle no ha arrancado nunca. A las 22:20Z de una
+    velada de las 22:00Z esto daba OK, y el rescate esperaba al :40."""
+    assert _al_empezar(minutos, latido_min=None) == "CAIDO"
 
 
 def test_la_gracia_se_mide_desde_el_ancla_de_la_velada(monkeypatch):

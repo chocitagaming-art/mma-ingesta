@@ -103,8 +103,9 @@ UMBRAL_LATIDO_MINUTOS = 15
 # 16 min 36 s despues del ancla (medido en 14 veladas, 14-dic-2026). Hasta
 # entonces «cero muestras» no dice nada. Va con el ancla y no con el minuto del
 # reloj: al :20 sigue pasando el cron de GitHub, y una velada que empieza a y
-# media recibe la pasada del :40 a los 10 min. Solo perdona la falta de muestras:
-# un latido rancio sigue siendo CAIDO desde el primer minuto.
+# media recibe la pasada del :40 a los 10 min. Solo perdona la falta de muestras,
+# y solo con un latido fresco: el bucle late desde 13 min antes del ancla, asi que
+# un latido rancio, o ninguno, es CAIDO desde el primer minuto.
 GRACIA_DE_ARRANQUE_MINUTOS = 25
 
 # Cuanto se estira la ventana de vigilancia tras el comienzo del estelar. Una
@@ -201,11 +202,13 @@ def estado_de_velada(
     #   latido fresco + 0 muestras -> CAIDO   (vive pero no graba), salvo en la
     #                                 gracia del arranque: aun no puede haberlas
     #   latido fresco + muestras   -> OK
-    # Y sin fila de latido se decide como toda la vida.
+    # Y sin fila de latido se decide como toda la vida, por las muestras y sin
+    # gracia: si no ha latido nunca, es que no ha arrancado.
     if latido_min is not None and latido_min > UMBRAL_LATIDO_MINUTOS:
         return "CAIDO"
     if (
-        minutos_desde_el_ancla is not None
+        latido_min is not None  # fresco: el rancio ya ha salido arriba
+        and minutos_desde_el_ancla is not None
         and minutos_desde_el_ancla < GRACIA_DE_ARRANQUE_MINUTOS
     ):
         return "OK"
