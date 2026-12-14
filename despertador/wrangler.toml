@@ -18,7 +18,9 @@
 #   `git push` NO despliega esto: tras cambiar worker.js, `npx wrangler deploy`.
 #   El centinela no se despliega hasta que `queue: max` este en main (worker.js).
 #   Desplegado el 9-dic-2026 (`npx wrangler deployments list`), token mma-despertador de
-#   chocitagaming-art: caduca el 9-mar-2027. Antes, otro token y `secret put`.
+#   chocitagaming-art: caduca el 9-mar-2027. Antes, otro token y `secret put`, y la
+#   fecha nueva en CADUCA_LLAVE (scripts/vigilar_despertador.py): monitor.yml avisa
+#   14 dias antes, y tambien si el Worker lleva mas de 3 h sin lanzar el centinela.
 #
 # VERIFICAR EJECUTANDO, NO MIRANDO (despues del deploy):
 #   - Cada dia: `gh run list -R chocitagaming-art/mma-ingesta -w refresh-upcoming.yml`
