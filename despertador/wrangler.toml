@@ -1,6 +1,7 @@
 # Despertador de los workflows que no pueden esperar al reloj de GitHub (x-i11 y,
 # desde el 14-dic-2026, sola-1). Que lanza y cuando: cabecera de worker.js.
-# (El centinela NO, de momento: ver el comentario de worker.js.)
+# Tambien el centinela y el vigilante del directo, cada hora (sola-2). Al bucle y a
+# la captura, nunca: esos los lanza el centinela.
 #
 # SIN SECRETOS AQUI: este repo es publico. El token va con `wrangler secret put`.
 #
@@ -17,10 +18,13 @@
 #   3. Un solo Cron Trigger (72 huecos al dia).
 #   `git push` NO despliega esto: tras cambiar worker.js, `npx wrangler deploy`.
 #   El centinela no se despliega hasta que `queue: max` este en main (worker.js).
+#   Al desplegarlo, la hora (UTC) en DESPLEGADO, en scripts/vigilar_despertador.py,
+#   y subirlo a main: sin eso la alarma de parada no vigila nada.
 #   Desplegado el 9-dic-2026 (`npx wrangler deployments list`), token mma-despertador de
 #   chocitagaming-art: caduca el 9-mar-2027. Antes, otro token y `secret put`, y la
 #   fecha nueva en CADUCA_LLAVE (scripts/vigilar_despertador.py): monitor.yml avisa
-#   14 dias antes, y tambien si el Worker lleva mas de 3 h sin lanzar el centinela.
+#   14 dias antes, y tambien si el Worker lleva mas de 3 h sin lanzar el centinela
+#   o el vigilante.
 #
 # VERIFICAR EJECUTANDO, NO MIRANDO (despues del deploy):
 #   - Cada dia: `gh run list -R chocitagaming-art/mma-ingesta -w refresh-upcoming.yml`
