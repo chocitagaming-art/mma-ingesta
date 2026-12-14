@@ -121,7 +121,8 @@ jobs:
   notify:
     # 'failure' NO es el unico final malo, y darlo por supuesto costo caro: el
     # 11-jul-2026 tres runs de live-event-loop acabaron en 'cancelled' (un
-    # dispatch de mas expulsa al relevo en cola) y no se abrio ni un Issue. Un
+    # dispatch de mas expulsaba al relevo en cola, hasta que el 14-dic-2026 el
+    # bucle paso a `queue: max`) y no se abrio ni un Issue. Un
     # 'timed_out' del bucle a mitad de main card es igual de grave.
     #
     # LA EXCEPCION DEL CENTINELA (anadida el 16-ago-2026, auditoria post-UFC

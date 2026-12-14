@@ -225,7 +225,8 @@ def test_el_latido_no_cambia_el_criterio_de_disparo():
 
     Y el caso que parecia el nudo —bucle A muerto con relevo B en cola— se cura
     solo: medido, B arranca 4 s despues de morir A, incluso cuando A muere de
-    forma anomala. Rescatar ahi EXPULSARIA a B, que es el fallo del 11-jul."""
+    forma anomala. Rescatar ahi EXPULSABA a B, que es el fallo del 11-jul; desde
+    el 14-dic-2026 (`queue: max`) solo dejaria un bucle de mas en la cola."""
     from pathlib import Path
 
     yaml = (

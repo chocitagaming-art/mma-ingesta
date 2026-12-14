@@ -11,8 +11,9 @@ name: Watchdog del directo
 #
 # Por eso este no vigila procesos, vigila que el BUCLE ESTE VIVO Y GRABANDO. La
 # pregunta se contesta igual si el bucle nunca se lanzo, si murio por timeout a
-# mitad del estelar o si un dispatch de mas lo cancelo, que son los tres modos
-# de fallo que han pasado de verdad.
+# mitad del estelar o si un dispatch de mas lo cancelo (ya no puede: el bucle
+# lleva `queue: max` desde el 14-dic-2026), que son los tres modos de fallo que
+# han pasado de verdad.
 #
 # HASTA EL 17-AGO-2026 LA PREGUNTA ERA SOLO "¿entran muestras en 45 min?", Y ERA
 # INSUFICIENTE: las muestras las escribe tambien el cron de respaldo
@@ -56,6 +57,8 @@ permissions:
   contents: read
 
 concurrency:
+  # Cola de uno A PROPOSITO, sin `queue: max`: dos vigilantes esperando no
+  # aportan nada, el ultimo mira lo mismo que miraria el primero.
   group: live-watchdog
   cancel-in-progress: false
 
@@ -111,11 +114,12 @@ jobs:
           echo "$DIAG" | jq -r '.veladas[] | "- **\(.nombre)** (id \(.event_id)): `\(.estado)` — latido hace \(.latido_min // "nunca") min · \(.muestras_recientes) muestras en 45 min, \(.combates_resueltos)/\(.combates_activos) resueltos"' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Ya hay un bucle corriendo?
-        # MISMO guard que live-sentinel.yml, y por el mismo motivo: GitHub solo
-        # mantiene UN run pendiente por grupo de concurrency, asi que un
-        # dispatch de mas no se encola — CANCELA el relevo que esperaba. Es
-        # exactamente el fallo del 11-jul-2026, y aqui el riesgo es mayor
-        # porque el watchdog corre cada hora DURANTE la velada.
+        # MISMO guard que live-sentinel.yml. Hasta el 14-dic-2026 el grupo del
+        # bucle guardaba UN solo run pendiente, asi que un dispatch de mas
+        # CANCELABA el relevo que esperaba: el fallo del 11-jul-2026. Con
+        # `queue: max` ya solo se pone a la cola, pero el watchdog corre cada
+        # hora DURANTE la velada: sin este recuento apilaria un bucle de 120 min
+        # por pasada, todos para despues del estelar.
         #
         # `.status != "completed"` Y NO `== "in_progress" or == "queued"`, que
         # es lo que ponia hasta el 16-ago-2026. El relevo que la concurrency
@@ -129,8 +133,8 @@ jobs:
         # A=31908915442 en curso y B=31908916644, que estuvo 3h36 en 'pending'
         # (creado 21:15:06Z, arranco 00:51:28Z). Se salvo por contar 1 y no 0.
         # Si el watchdog llega cuando A ya ha muerto y B sigue pendiente,
-        # cuenta cero, rescata, y ese disparo de mas EXPULSA a B: el 11-jul
-        # otra vez, con la velada ya empezada.
+        # cuenta cero, rescata, y ese disparo de mas EXPULSABA a B (antes de
+        # `queue: max`): el 11-jul otra vez, con la velada ya empezada.
         # Los cancelled/skipped no cuelan como vivos: llevan status
         # 'completed' y la palabra en `.conclusion` (comprobado con los tres
         # runs cancelados del 11-jul: 29168815058, 29168817072, 29166590537).
@@ -173,11 +177,11 @@ jobs:
         # EL RESCATE TAMBIEN DISPARA LA CAPTURA, asi que tambien tiene que
         # mirar antes. Hasta el 16-ago-2026 no lo hacia: comprobaba los bucles
         # y disparaba las dos cosas a ciegas. Y `capture-live-samples.yml`
-        # tiene su PROPIO grupo de concurrency (lineas 34-36 de ese fichero,
-        # `cancel-in-progress: false`), con la misma regla del unico pendiente.
+        # tiene su PROPIO grupo de concurrency, que hasta el 14-dic-2026 tenia la
+        # misma regla del unico pendiente (hoy, `queue: max`).
         # El centinela deja siempre captura A en curso + captura B en cola
         # (su paso "Lanzar la captura cruda"), asi que el disparo extra del rescate
-        # EXPULSA a la B. La noche del UFC 330 esas dos eran A=31908917812 y
+        # EXPULSABA a la B. La noche del UFC 330 esas dos eran A=31908917812 y
         # B=31908919300, que estuvo 3h26 en 'pending' (creada 21:15:10Z,
         # arranco 00:41:22Z).
         # Duele mas que con el bucle: la captura cruda es el unico plan B real.

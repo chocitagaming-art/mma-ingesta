@@ -17,7 +17,9 @@ LO QUE SE ROMPIO Y ESTO IMPIDE QUE VUELVA (noche del UFC 330, 15-ago-2026):
    terminar: A=31908915442 en curso y B=31908916644, que estuvo 3h36 en
    'pending' (creado 21:15:06Z, arranco 00:51:28Z). Contar 1 en vez de 0 fue lo
    unico que evito que el watchdog disparase un rescate y EXPULSARA al relevo —
-   que es exactamente como se perdio la velada del 11-jul-2026. De los seis
+   que es exactamente como se perdio la velada del 11-jul-2026 (desde el
+   14-dic-2026 el bucle y la captura llevan `queue: max` y un disparo de mas
+   espera su turno; seccion 7 de este fichero). De los seis
    status posibles solo 'completed' es terminal, asi que el guard correcto
    pregunta por lo terminal: `select(.status != "completed")`.
 
@@ -58,6 +60,7 @@ WATCHDOG = WORKFLOWS / "live-watchdog.yml"
 SENTINEL = WORKFLOWS / "live-sentinel.yml"
 NOTIFY = WORKFLOWS / "notify-on-failure.yml"
 CAPTURA = WORKFLOWS / "capture-live-samples.yml"
+BUCLE = WORKFLOWS / "live-event-loop.yml"
 
 # Los dos ficheros que deciden si se dispara un run del directo.
 CON_GUARD = [WATCHDOG, SENTINEL]
@@ -124,7 +127,8 @@ def test_ningun_guard_usa_el_recuento_ciego(fichero: Path):
     )
     assert JQ_CIEGO not in codigo, (
         f"{fichero.name} ha vuelto al recuento ciego. Un run 'pending' no se "
-        "cuenta como vivo y el siguiente dispatch lo EXPULSA (11-jul-2026)."
+        "cuenta como vivo y el siguiente dispatch lanza un bucle de mas, que "
+        "antes de `queue: max` ademas lo EXPULSABA (11-jul-2026)."
     )
 
 
@@ -194,7 +198,7 @@ def test_bucle_y_captura_se_disparan_en_pasos_distintos(fichero: Path):
 
     assert bucle["name"] != captura["name"], (
         "bucle y captura han vuelto al mismo paso: la captura se estaria "
-        "disparando con el recuento del bucle y expulsaria al relevo en cola."
+        "disparando con el recuento del bucle y habria capturas de mas."
     )
 
 
@@ -663,6 +667,44 @@ def test_nadie_cita_notify_on_failure_por_numero_de_linea():
         + "\nCitalo por nombre: el job `notify`, el job `cerrar`, el paso "
         "`Abrir o comentar Issue de fallo`, su `on: workflow_run: workflows:`..."
     )
+
+
+# ------------------------------- 7. la cola larga, y el ensayo que la prueba
+#
+# Desde el 14-dic-2026 el bucle y la captura llevan `queue: max`: hasta 100 runs
+# esperando en el grupo. Con la cola de siempre (uno solo) un disparo de mas
+# EXPULSABA al relevo B, que es como se perdio la velada del 11-jul-2026.
+
+
+@pytest.mark.parametrize("fichero", [BUCLE, CAPTURA], ids=lambda f: f.name)
+def test_la_cola_del_bucle_y_la_captura_es_larga(fichero: Path):
+    """`queue: max` con `cancel-in-progress: true` es un error de validacion en
+    GitHub: el workflow no arrancaria."""
+    concurrencia = _yaml(fichero)["concurrency"]
+    assert concurrencia.get("queue") == "max", (
+        f"{fichero.name} ha vuelto a la cola de uno: un tercer dispatch expulsa "
+        "al relevo que espera (11-jul-2026)."
+    )
+    assert concurrencia["cancel-in-progress"] is False
+
+
+@pytest.mark.parametrize("fichero", CON_GUARD, ids=lambda f: f.name)
+def test_centinela_y_vigilante_siguen_con_cola_de_uno(fichero: Path):
+    """Aqui sustituir al que espera es lo que se quiere: con cola larga, los
+    centinelas de cada hora se apilarian detras del que duerme."""
+    assert _yaml(fichero)["concurrency"].get("queue", "single") == "single"
+
+
+def test_un_ensayo_del_bucle_no_escribe_en_la_base():
+    """Los pasos de despues de la ventana (consolidacion y records) escriben en
+    Neon y corrian tambien con dry_run=true."""
+    con_base = [p for p in _pasos(BUCLE) if "DATABASE_URL" in (p.get("env") or {})]
+    assert len(con_base) == 3
+    ventana, *despues = con_base
+    assert "--dry-run" in ventana["run"]
+    for paso in despues:
+        assert "always()" in paso["if"], paso["name"]
+        assert "inputs.dry_run != true" in paso["if"], paso["name"]
 
 
 # ------------------------------- 8. lo que el despertador de Cloudflare dispara

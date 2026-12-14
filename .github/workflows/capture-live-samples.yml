@@ -42,9 +42,13 @@ permissions:
   contents: read
   issues: write
 
+# `queue: max` desde el 14-dic-2026 (sola-2), como live-event-loop.yml, donde
+# esta el porque largo: con la cola por defecto, un dispatch de mas cancelaba a
+# la captura B que esperaba. No se puede combinar con cancel-in-progress: true.
 concurrency:
   group: capture-live-samples
   cancel-in-progress: false
+  queue: max
 
 jobs:
   capture:

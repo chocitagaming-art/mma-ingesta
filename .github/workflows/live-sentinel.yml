@@ -14,7 +14,10 @@ name: Live sentinel (arranca el directo solo)
 #
 # ANTI-DUPLICADO, Y POR QUE VA DESPUES DEL SUENO: comprobar antes de dormir es
 # TOCTOU puro — entre la comprobacion y el disparo pasan horas. El 11-jul un
-# dispatch de mas canceló un relevo, que es el modo de fallo real que esto evita.
+# dispatch de mas canceló un relevo. Desde el 14-dic-2026 el bucle y la captura
+# llevan `queue: max` y ya no pasa: en los segundos que hay entre contar y lanzar
+# aun puede colarse otro, pero se pone a la cola. El recuento sigue haciendo
+# falta para no lanzar horas de bucle de mas en cada pasada.
 #
 # El 95 % de las ejecuciones salen verdes en segundos: no hay velada.
 
@@ -22,8 +25,9 @@ on:
   # ACTIVADO EL 1-AGO-2026, despues de que la velada del 1063 se perdiera entera
   # por no lanzarlo a mano. El motivo por el que estuvo apagado ya no existe: se
   # apago para que no coincidiera con el lanzamiento manual del 1-ago (un
-  # dispatch de mas no se encola, CANCELA el relevo — el fallo del 11-jul), y a
-  # partir de ahora NO habra lanzamiento manual. Es este o nada.
+  # dispatch de mas no se encolaba, CANCELABA el relevo — el fallo del 11-jul,
+  # cerrado el 14-dic-2026 con `queue: max`), y a partir de ahora NO habra
+  # lanzamiento manual. Es este o nada.
   #
   # HORARIO, no cada 2 h como decia el plan original. El motivo es aritmetico:
   # el `lookahead` es de 5 h y esta MEDIDO que el scheduler de GitHub sirve los
@@ -55,6 +59,9 @@ permissions:
 concurrency:
   # Grupo propio: si un centinela ya esta durmiendo, el siguiente espera en vez
   # de ponerse a dormir en paralelo y disparar por duplicado.
+  # SIN `queue: max` A PROPOSITO, al reves que el bucle: aqui se quiere la cola de
+  # uno. Mientras uno duerme, cada centinela nuevo sustituye al que espera, y ese
+  # sale en `cancelled`: es lo normal y notify-on-failure.yml no avisa de el.
   group: live-sentinel
   cancel-in-progress: false
 
@@ -127,9 +134,10 @@ jobs:
 
       - name: Ya hay un bucle corriendo?
         # DESPUES del sueno, nunca antes: entre la comprobacion y el disparo han
-        # pasado horas y el estado pudo cambiar. Ademas GitHub solo mantiene UN
-        # run pendiente por grupo de concurrency: un dispatch de mas no se
-        # encola, CANCELA el relevo. Paso el 11-jul.
+        # pasado horas y el estado pudo cambiar. Un dispatch de mas cancelaba el
+        # relevo (paso el 11-jul); desde el 14-dic-2026 el bucle lleva
+        # `queue: max` y solo se pondria a la cola, pero seria un A+B entero
+        # corriendo con la velada acabada.
         #
         # `.status != "completed"` Y NO `== "in_progress" or == "queued"`, que
         # es lo que ponia hasta el 16-ago-2026 (mismo cambio, mismo dia, en
@@ -168,11 +176,11 @@ jobs:
         # —2 bucles y 2 capturas— bajo un unico `if` que solo miraba el recuento
         # de BUCLES. La captura no se miraba nunca.
         #
-        # `capture-live-samples.yml` tiene su PROPIO grupo de concurrency
-        # (:45-47, `cancel-in-progress: false`), con la misma regla del unico
-        # pendiente: con captura A en curso y captura B en cola, el primer
-        # dispatch de mas EXPULSA a la B y el segundo expulsa al primero. Se
-        # pierde la captura del estelar, que es el unico plan B real — y no es
+        # `capture-live-samples.yml` tiene su PROPIO grupo de concurrency, y
+        # hasta el 14-dic-2026 con un unico pendiente: con captura A en curso y
+        # captura B en cola, el primer dispatch de mas EXPULSABA a la B y el
+        # segundo expulsaba al primero (con `queue: max` ya solo esperan). Se
+        # perdia la captura del estelar, que es el unico plan B real — y no es
         # teorico: el 15-ago la captura A murio a las 3h26 con "the hosted
         # runner lost communication", sin subir artifact.
         #
@@ -230,8 +238,8 @@ jobs:
           echo "Velada: $NOMBRE — job A $A min, job B $B min"
 
           # A y B al mismo grupo de concurrency: B queda EN COLA y arranca solo
-          # cuando A muere. Son exactamente 1 en curso + 1 pendiente, que es el
-          # maximo que GitHub admite. Un tercero cancelaria el relevo.
+          # cuando A muere. Un tercero esperaria detras de B (`queue: max` desde
+          # el 14-dic-2026; antes cancelaba el relevo).
           gh workflow run live-event-loop.yml -R "${{ github.repository }}" \
             -f duration_minutes="$A" -f interval_seconds=20 -f dates=""
           gh workflow run live-event-loop.yml -R "${{ github.repository }}" \
