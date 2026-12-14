@@ -730,6 +730,11 @@ LO_QUE_DESPIERTA = {
     "refresh-upcoming.yml": "refresh-upcoming",
     "refresh-faceoffs.yml": "match-faceoffs",
     "refresh-weighins.yml": "refresh-weighins",
+    "live-results.yml": "live-results",
+    "consolidate-results.yml": "consolidate-results",
+    "refresh-officials.yml": "refresh-officials",
+    "refresh-bonuses.yml": "refresh-bonuses",
+    "refresh-odds.yml": "refresh-odds",
 }
 
 
@@ -742,7 +747,7 @@ def _workflows_que_nombra_el_worker() -> set[str]:
     return set(re.findall(r"""["']([\w.-]+\.yml)["']""", codigo))
 
 
-def test_el_despertador_nombra_justo_sus_tres_workflows():
+def test_el_despertador_nombra_justo_sus_workflows():
     assert _workflows_que_nombra_el_worker() == set(LO_QUE_DESPIERTA)
 
 

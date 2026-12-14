@@ -1,4 +1,5 @@
-# Despertador de la cartelera diaria, el careo y el pesaje (x-i11). Ver worker.js.
+# Despertador de los workflows que no pueden esperar al reloj de GitHub (x-i11 y,
+# desde el 14-dic-2026, sola-1). Que lanza y cuando: cabecera de worker.js.
 # (El centinela NO, de momento: ver el comentario de worker.js.)
 #
 # SIN SECRETOS AQUI: este repo es publico. El token va con `wrangler secret put`.
@@ -13,7 +14,8 @@
 #      npx wrangler login                      (cuenta de Cloudflare del dueno)
 #      npx wrangler secret put GITHUB_DISPATCH_TOKEN   (pegar el token)
 #      npx wrangler deploy
-#   3. Un solo Cron Trigger (72 disparos al dia, casi todos sin nada que lanzar).
+#   3. Un solo Cron Trigger (72 huecos al dia).
+#   `git push` NO despliega esto: tras cambiar worker.js, `npx wrangler deploy`.
 #   Desplegado el 9-dic-2026 (`npx wrangler deployments list`), token mma-despertador de
 #   chocitagaming-art: caduca el 9-mar-2027. Antes, otro token y `secret put`.
 #
@@ -23,6 +25,9 @@
 #     `-w refresh-previews.yml` con event=workflow_run.
 #   - Viernes de velada desde las 16:00Z: refresh-faceoffs.yml cada 20 min y
 #     refresh-weighins.yml cada hora, event=workflow_dispatch.
+#   - Fin de semana: live-results.yml cada 20 min (sab 00:00Z a dom 08:40Z),
+#     consolidate-results.yml sab 08Z y dom 08/11/15Z, refresh-officials.yml dom
+#     09Z; refresh-bonuses.yml lun 08Z; refresh-odds.yml cada dia 12Z.
 #   - Un fallo de dispatch sale como ejecucion fallida del cron en el panel del
 #     Worker (Logs), con el workflow y el HTTP, nunca el token.
 #

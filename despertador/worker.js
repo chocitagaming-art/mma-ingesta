@@ -1,5 +1,5 @@
-// Despertador: a Cloudflare Worker with a Cron Trigger that wakes up three
-// GitHub Actions workflows of this repo on time, via workflow_dispatch.
+// Despertador: a Cloudflare Worker with a Cron Trigger that wakes up the GitHub
+// Actions workflows of this repo that must run on time, via workflow_dispatch.
 //
 // WHY: GitHub's scheduler serves our crons when it wants. refresh-upcoming.yml
 // (cron 06:00Z) has arrived 7 to 13 h late every day since November, and some
@@ -12,12 +12,19 @@
 //                           follows it by workflow_run, so it needs no dispatch.
 //   - refresh-faceoffs.yml  every 20 min from Friday 16:00Z to Saturday 04:00Z.
 //   - refresh-weighins.yml  every hour in that same window.
-// All three accept a dispatch without inputs and then behave like their cron.
-// All three have `concurrency` with cancel-in-progress: false, so a late GitHub
-// cron on top of a dispatch is one more idempotent pass. ACCEPTED (Codex,
-// 9-dic): GitHub keeps ONE pending run per group, so a manual refresh-upcoming
-// with `forzar_evento` that is still PENDING behind a running pass can be
-// replaced by a later automatic one. That run shows as "cancelled" in
+//   Since 14-dic-2026 (sola-1), at the hours of their own GitHub crons:
+//   - live-results.yml      every 20 min from Saturday 00:00Z to Sunday 08:40Z.
+//   - consolidate-results.yml  Saturday 08:00Z; Sunday 08:00, 11:00, 15:00Z.
+//   - refresh-officials.yml Sunday 09:00Z. Dispatched it looks back 30 days, not
+//                           the 60 of its cron, which still runs, late.
+//   - refresh-bonuses.yml   Monday 08:00Z.
+//   - refresh-odds.yml      every day 12:00Z.
+// They all accept a dispatch without inputs, and have `concurrency` with
+// cancel-in-progress: false, so a late GitHub cron on top of a dispatch is one
+// more idempotent pass. ACCEPTED (Codex, 9-dic): they keep GitHub's default of
+// ONE pending run per group, so a manual refresh-upcoming with `forzar_evento`
+// that is still PENDING behind a running pass can be replaced by a later
+// automatic one. That run shows as "cancelled" in
 // `gh run list -w refresh-upcoming.yml`: if so, launch the manual one again
 // once the group is idle. Never launch a forced one around 06:00Z.
 //
@@ -46,15 +53,36 @@ export const USER_AGENT = "MMAStatusBot/1.0 (+https://mmastatus.app)";
 const CARTELERA = "refresh-upcoming.yml";
 const CAREOS = "refresh-faceoffs.yml";
 const PESAJES = "refresh-weighins.yml";
+const RESULTADOS = "live-results.yml";
+const CONSOLIDAR = "consolidate-results.yml";
+const ARBITROS = "refresh-officials.yml";
+const BONUS = "refresh-bonuses.yml";
+const CUOTAS = "refresh-odds.yml";
 
 // Whitelist: dispararWorkflow refuses anything that is not here.
-export const PERMITIDOS = Object.freeze([CARTELERA, CAREOS, PESAJES]);
+export const PERMITIDOS = Object.freeze([
+  CARTELERA, CAREOS, PESAJES, RESULTADOS, CONSOLIDAR, ARBITROS, BONUS, CUOTAS,
+]);
 
+const DOMINGO = 0;
+const LUNES = 1;
 const VIERNES = 5;
 const SABADO = 6;
 const INICIO_VENTANA_VIERNES = 16; // Friday 16:00Z, inclusive
 const FIN_VENTANA_SABADO = 4; // Saturday 04:00Z, exclusive
+const FIN_RESULTADOS_DOMINGO = 9; // Sunday 09:00Z, exclusive
 const HORA_CARTELERA = 6; // the 06:00Z slot, like refresh-upcoming's own cron
+const HORA_CUOTAS = 12;
+
+// Weekly tasks, once each in the first slot of the hour: [workflow, day, hour UTC].
+const SEMANALES = [
+  [CONSOLIDAR, SABADO, 8], // Friday-night cards
+  [CONSOLIDAR, DOMINGO, 8],
+  [CONSOLIDAR, DOMINGO, 11],
+  [CONSOLIDAR, DOMINGO, 15],
+  [ARBITROS, DOMINGO, 9],
+  [BONUS, LUNES, 8],
+];
 
 const TIMEOUT_MS = 15_000;
 
@@ -68,6 +96,12 @@ function enVentanaDeVelada(fecha) {
   );
 }
 
+/** True in live-results' window: Saturday 00:00Z to Sunday 08:59Z. */
+function enVentanaDeResultados(fecha) {
+  const dia = fecha.getUTCDay();
+  return dia === SABADO || (dia === DOMINGO && fecha.getUTCHours() < FIN_RESULTADOS_DOMINGO);
+}
+
 /**
  * Pure: which workflows to dispatch at this instant. The cron fires every
  * 20 min, so "the first slot of the hour" is minute 0-19 (it tolerates a
@@ -77,11 +111,20 @@ function enVentanaDeVelada(fecha) {
  */
 export function planDeDisparos(fecha) {
   const primeraDeLaHora = fecha.getUTCMinutes() < 20;
+  const dia = fecha.getUTCDay();
+  const hora = fecha.getUTCHours();
   const plan = [];
-  if (primeraDeLaHora && fecha.getUTCHours() === HORA_CARTELERA) plan.push(CARTELERA);
+  if (primeraDeLaHora && hora === HORA_CARTELERA) plan.push(CARTELERA);
   if (enVentanaDeVelada(fecha)) {
     plan.push(CAREOS);
     if (primeraDeLaHora) plan.push(PESAJES);
+  }
+  if (enVentanaDeResultados(fecha)) plan.push(RESULTADOS);
+  if (primeraDeLaHora) {
+    for (const [workflow, d, h] of SEMANALES) {
+      if (d === dia && h === hora) plan.push(workflow);
+    }
+    if (hora === HORA_CUOTAS) plan.push(CUOTAS);
   }
   return plan;
 }

@@ -17,6 +17,11 @@ const CENTINELA = "live-sentinel.yml";
 const CARTELERA = "refresh-upcoming.yml";
 const CAREOS = "refresh-faceoffs.yml";
 const PESAJES = "refresh-weighins.yml";
+const RESULTADOS = "live-results.yml";
+const CONSOLIDAR = "consolidate-results.yml";
+const ARBITROS = "refresh-officials.yml";
+const BONUS = "refresh-bonuses.yml";
+const CUOTAS = "refresh-odds.yml";
 
 // 1-dic-2026 is a Tuesday; the fight week is Friday 4 and Saturday 5.
 const utc = (iso) => new Date(`${iso}Z`);
@@ -72,8 +77,8 @@ test("plan_cartelera_una_vez_al_dia_a_las_06Z", () => {
   assert.deepEqual(planDeDisparos(utc("2026-12-09T06:19:59")), [CARTELERA]);
   assert.deepEqual(planDeDisparos(utc("2026-12-09T06:20:00")), []);
   assert.deepEqual(planDeDisparos(utc("2026-12-09T07:00:00")), []);
-  // Saturday 06:00Z is outside the fight-week window: only the card.
-  assert.deepEqual(planDeDisparos(utc("2026-12-12T06:00:00")), [CARTELERA]);
+  // Saturday 06:00Z is outside the fight-week window: no face-offs.
+  assert.deepEqual(planDeDisparos(utc("2026-12-12T06:00:00")), [CARTELERA, RESULTADOS]);
 });
 
 test("plan_viernes_ventana", () => {
@@ -83,15 +88,47 @@ test("plan_viernes_ventana", () => {
   assert.deepEqual(planDeDisparos(utc("2026-12-04T16:40:00")), [CAREOS]);
   assert.deepEqual(planDeDisparos(utc("2026-12-04T17:00:00")), [CAREOS, PESAJES]);
   // The window crosses midnight into Saturday.
-  assert.deepEqual(planDeDisparos(utc("2026-12-05T00:00:00")), [CAREOS, PESAJES]);
-  assert.deepEqual(planDeDisparos(utc("2026-12-05T03:40:00")), [CAREOS]);
+  assert.deepEqual(planDeDisparos(utc("2026-12-05T00:00:00")), [CAREOS, PESAJES, RESULTADOS]);
+  assert.deepEqual(planDeDisparos(utc("2026-12-05T03:40:00")), [CAREOS, RESULTADOS]);
 });
 
 test("plan_sabado_0400Z_cierra_la_ventana", () => {
-  assert.deepEqual(planDeDisparos(utc("2026-12-05T04:00:00")), []);
-  assert.deepEqual(planDeDisparos(utc("2026-12-05T04:20:00")), []);
-  // Saturday evening (the fights themselves): nothing at all from outside.
-  assert.deepEqual(planDeDisparos(utc("2026-12-05T22:00:00")), []);
+  assert.deepEqual(planDeDisparos(utc("2026-12-05T04:00:00")), [RESULTADOS]);
+  assert.deepEqual(planDeDisparos(utc("2026-12-05T04:20:00")), [RESULTADOS]);
+  // Saturday evening (the fights themselves): only the results backup.
+  assert.deepEqual(planDeDisparos(utc("2026-12-05T22:00:00")), [RESULTADOS]);
+});
+
+test("live_results_de_sabado_0000Z_a_domingo_0840Z", () => {
+  assert.ok(!planDeDisparos(utc("2026-12-04T23:40:00")).includes(RESULTADOS));
+  assert.ok(planDeDisparos(utc("2026-12-05T00:00:00")).includes(RESULTADOS));
+  assert.ok(planDeDisparos(utc("2026-12-06T08:40:00")).includes(RESULTADOS));
+  assert.ok(!planDeDisparos(utc("2026-12-06T09:00:00")).includes(RESULTADOS));
+});
+
+test("sabado_0800Z_consolida_las_veladas_de_viernes", () => {
+  assert.deepEqual(planDeDisparos(utc("2026-12-05T08:00:00")), [RESULTADOS, CONSOLIDAR]);
+  assert.deepEqual(planDeDisparos(utc("2026-12-05T11:00:00")), [RESULTADOS]);
+});
+
+test("domingo_0800Z", () => {
+  assert.deepEqual(planDeDisparos(utc("2026-12-06T08:00:00")), [RESULTADOS, CONSOLIDAR]);
+  assert.deepEqual(planDeDisparos(utc("2026-12-06T08:20:00")), [RESULTADOS]);
+});
+
+test("domingo_0900Z_cierra_live_results", () => {
+  assert.deepEqual(planDeDisparos(utc("2026-12-06T09:00:00")), [ARBITROS]);
+  assert.deepEqual(planDeDisparos(utc("2026-12-06T11:00:00")), [CONSOLIDAR]);
+  assert.deepEqual(planDeDisparos(utc("2026-12-06T15:00:00")), [CONSOLIDAR]);
+});
+
+test("lunes_0800Z", () => {
+  assert.deepEqual(planDeDisparos(utc("2026-12-07T08:00:00")), [BONUS]);
+});
+
+test("martes_1200Z", () => {
+  assert.deepEqual(planDeDisparos(utc("2026-12-01T12:00:00")), [CUOTAS]);
+  assert.deepEqual(planDeDisparos(utc("2026-12-01T12:20:00")), []);
 });
 
 test("nunca_lanza_centinela_bucle_ni_captura", () => {
@@ -106,16 +143,26 @@ test("nunca_lanza_centinela_bucle_ni_captura", () => {
 });
 
 test("recuento_de_una_semana", () => {
-  const cuenta = { [CARTELERA]: 0, [CAREOS]: 0, [PESAJES]: 0 };
+  const cuenta = Object.fromEntries(PERMITIDOS.map((wf) => [wf, 0]));
   const horasCartelera = [];
+  let maximo = 0;
   for (const fecha of semana()) {
-    for (const wf of planDeDisparos(fecha)) {
+    const plan = planDeDisparos(fecha);
+    maximo = Math.max(maximo, plan.length);
+    assert.equal(new Set(plan).size, plan.length, `repetido: ${fecha.toISOString()}`);
+    for (const wf of plan) {
       cuenta[wf]++;
       if (wf === CARTELERA) horasCartelera.push(fecha.toISOString());
     }
   }
   // 7 cards; Friday 16Z-24Z + Saturday 0Z-4Z = 12 hours: 36 face-offs, 12 weigh-ins.
-  assert.deepEqual(cuenta, { [CARTELERA]: 7, [CAREOS]: 36, [PESAJES]: 12 });
+  // Results: 72 slots on Saturday + 27 on Sunday until 08:40Z.
+  assert.deepEqual(cuenta, {
+    [CARTELERA]: 7, [CAREOS]: 36, [PESAJES]: 12,
+    [RESULTADOS]: 99, [CONSOLIDAR]: 4, [ARBITROS]: 1, [BONUS]: 1, [CUOTAS]: 7,
+  });
+  assert.equal(Object.values(cuenta).reduce((a, b) => a + b), 167);
+  assert.equal(maximo, 3);
   for (const h of horasCartelera) assert.match(h, /T06:00:00\.000Z$/);
 });
 
@@ -170,6 +217,19 @@ test("un_fallo_de_github_no_corta_los_demas", async () => {
   );
   assert.equal(lineas.error.length, 1);
   assert.match(lineas.error[0], /refresh-faceoffs\.yml.*HTTP 502/);
+});
+
+test("un_fallo_no_frena_a_los_demas", async () => {
+  // Sunday 08:00Z, live-results answers 500: the rest goes out, the run is red.
+  const { fn, llamadas } = fetchFalso({ [RESULTADOS]: 500 });
+  await assert.rejects(
+    despertarOFallar(utc("2026-12-06T08:00:00"), ENV, fn, logFalso()),
+    /1 de 2 sin lanzar: live-results\.yml \(rechazado por GitHub \(HTTP 500\)\)/,
+  );
+  assert.deepEqual(
+    llamadas.map((l) => l.url.split("/workflows/")[1].split("/")[0]),
+    [RESULTADOS, CONSOLIDAR],
+  );
 });
 
 test("un_corte_de_red_tampoco_lanza_excepcion", async () => {
