@@ -21,6 +21,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from scripts.live_sentinel import SUENO_MAXIMO_MINUTOS
+
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 HOSTIL = "20261212; touch pwned"
 EXPRESION = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
@@ -79,10 +81,21 @@ def _expandir(texto: str, contexto: dict) -> str:
 # ------------------------------------------------------- correr un paso
 
 
+# GH_FALLA: que dispatches fallan (1 = el primero). GH_SIN_VER: cuantas veces dice
+# `gh run list` que no hay ningun run antes de ver uno; "error" = falla siempre.
 GH = """#!/bin/bash
-n=$(( $(cat gh_veces 2>/dev/null || echo 0) + 1 )); echo $n > gh_veces
 echo "$@" >> gh.log
+n=$(grep -c "^$1 $2 " gh.log)
+if [ "$1 $2" = "run list" ]; then
+  if [ "$GH_SIN_VER" = "error" ]; then echo "HTTP 502" >&2; exit 1; fi
+  if [ "$n" -gt "$GH_SIN_VER" ]; then echo 1; else echo 0; fi
+  exit 0
+fi
 case " $GH_FALLA " in *" $n "*) echo "HTTP 502" >&2; exit 1;; esac
+"""
+SLEEP = """#!/bin/bash
+echo "$1" >> sleep.log
+echo "sleep $1" >> gh.log
 """
 PYTHON = """#!/bin/bash
 if [ "$1" = "-c" ]; then exec "$PYTHON_DE_VERDAD" "$@"; fi
@@ -101,7 +114,9 @@ class Resultado:
         self.texto = proceso.stdout + proceso.stderr
         self.pwned = (carpeta / "pwned").exists()
         self.argumentos = self._lineas(carpeta / "argumentos")
+        # Los dispatches, los recuentos y las esperas, en orden.
         self.gh = self._lineas(carpeta / "gh.log")
+        self.esperas = [int(s) for s in self._lineas(carpeta / "sleep.log") or []]
 
     @staticmethod
     def _lineas(fichero: Path) -> list[str] | None:
@@ -110,7 +125,7 @@ class Resultado:
 
 @pytest.fixture
 def correr(tmp_path):
-    def _correr(workflow: str, nombre: str, contexto: dict | None = None, gh_falla=""):
+    def _correr(workflow: str, nombre: str, contexto: dict | None = None, gh_falla="", gh_sin_ver=0):
         contexto = {"github.repository": "x/y", **(contexto or {})}
         (job,) = yaml.safe_load(
             (WORKFLOWS / workflow).read_text(encoding="utf-8")
@@ -121,7 +136,7 @@ def correr(tmp_path):
         bin_.mkdir()
         for comando, guion in {
             "gh": GH, "python": PYTHON, "python3": PYTHON, "jq": JQ,
-            "sleep": "#!/bin/bash\n",
+            "sleep": SLEEP,
         }.items():
             (bin_ / comando).write_text(guion, encoding="utf-8", newline="\n")
             (bin_ / comando).chmod(0o755)
@@ -133,6 +148,7 @@ def correr(tmp_path):
             "PATH": os.pathsep.join([str(bin_), str(Path(BASH).parent), os.environ["PATH"]]),
             "PYTHON_DE_VERDAD": Path(sys.executable).as_posix(),
             "GH_FALLA": gh_falla,
+            "GH_SIN_VER": str(gh_sin_ver),
             "GITHUB_OUTPUT": "salida.txt",
             "GITHUB_STEP_SUMMARY": "resumen.txt",
             **{k: _expandir(str(v), contexto) for k, v in (paso.get("env") or {}).items()},
@@ -265,15 +281,50 @@ A_Y_B = {
 
 
 def _minutos(gh: list[str]) -> list[str]:
-    return [re.search(r"duration_minutes=(\d+)", linea).group(1) for linea in gh]
+    """Los minutos de cada dispatch: 245 es A, 235 es B."""
+    return [
+        re.search(r"duration_minutes=(\d+)", linea).group(1)
+        for linea in gh if linea.startswith("workflow run ")
+    ]
+
+
+def _antes_de_b(gh: list[str]) -> list[str]:
+    (primera_b, *_) = [i for i, linea in enumerate(gh) if "duration_minutes=235" in linea]
+    return gh[:primera_b]
 
 
 @pytest.mark.parametrize("nombre", LANZAR)
 def test_el_centinela_lanza_a_y_b_una_vez(correr, nombre):
     r = correr("live-sentinel.yml", nombre, A_Y_B)
     assert r.codigo == 0, r.texto
-    assert all(linea.startswith(f"workflow run {LANZAR[nombre]} -R x/y ") for linea in r.gh)
+    assert all(LANZAR[nombre] in linea and "-R x/y " in linea for linea in r.gh)
     assert _minutos(r.gh) == ["245", "235"]
+    assert r.esperas == []  # si A se ve a la primera, ni un segundo de mas
+
+
+@pytest.mark.parametrize("nombre", LANZAR)
+def test_b_no_se_lanza_hasta_que_a_tiene_el_grupo(correr, nombre):
+    """GitHub no garantiza el orden: si B entra primero, corre sus 235 min y el
+    relevo cae en pleno estelar."""
+    r = correr("live-sentinel.yml", nombre, A_Y_B, gh_sin_ver=3)
+    assert r.codigo == 0, r.texto
+    antes = _antes_de_b(r.gh)
+    assert _minutos(antes) == ["245"]
+    recuentos = [linea for linea in antes if linea.startswith("run list ")]
+    assert len(recuentos) == 4
+    assert all(f"-w {LANZAR[nombre]} " in linea for linea in recuentos)
+    # `pending` es un run que espera detras de otro: ese no tiene el grupo.
+    assert '"queued"' in recuentos[0] and '"in_progress"' in recuentos[0]
+
+
+@pytest.mark.parametrize("sin_ver", [999, "error"])
+@pytest.mark.parametrize("nombre", LANZAR)
+def test_si_a_no_aparece_se_avisa_y_b_sale_igual(correr, nombre, sin_ver):
+    r = correr("live-sentinel.yml", nombre, A_Y_B, gh_sin_ver=sin_ver)
+    assert r.codigo == 0, r.texto
+    assert _minutos(r.gh) == ["245", "235"]
+    assert "::warning" in r.texto
+    assert 60 <= sum(r.esperas) <= 90
 
 
 @pytest.mark.parametrize("nombre", LANZAR)
@@ -285,10 +336,24 @@ def test_si_falla_el_dispatch_de_b_se_reintenta(correr, nombre):
 
 @pytest.mark.parametrize("nombre", LANZAR)
 def test_si_b_no_entra_nunca_se_rinde_en_rojo(correr, nombre):
-    r = correr("live-sentinel.yml", nombre, A_Y_B, gh_falla="2 3 4 5 6 7 8 9")
+    """Insiste unos 5 min, y hasta en el peor caso cabe en el job detras del
+    sueno mas largo."""
+    r = correr(
+        "live-sentinel.yml", nombre, A_Y_B,
+        gh_falla=" ".join(str(n) for n in range(2, 100)), gh_sin_ver=999,
+    )
     assert r.codigo != 0
-    assert _minutos(r.gh) == ["245", "235", "235", "235", "235"]
+    minutos = _minutos(r.gh)
+    assert minutos[0] == "245" and set(minutos[1:]) == {"235"}
     assert "::error" in r.texto
+
+    tras_la_primera_b = r.gh[len(_antes_de_b(r.gh)):]
+    insistiendo = sum(int(x.split()[1]) for x in tras_la_primera_b if x.startswith("sleep "))
+    assert 270 <= insistiendo <= 330
+
+    job = yaml.safe_load((WORKFLOWS / "live-sentinel.yml").read_text(encoding="utf-8"))
+    libres = job["jobs"]["centinela"]["timeout-minutes"] - SUENO_MAXIMO_MINUTOS
+    assert 2 * sum(r.esperas) / 60 + 10 < libres  # bucle y captura, y 10 min de margen
 
 
 @pytest.mark.parametrize("nombre", LANZAR)

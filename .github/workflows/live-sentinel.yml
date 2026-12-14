@@ -78,7 +78,8 @@ concurrency:
 jobs:
   centinela:
     runs-on: ubuntu-latest
-    # Sueno maximo 300 min + margen para instalar y disparar. Tope duro: 360.
+    # Sueno maximo 300 min + margen para instalar y disparar: con GitHub fallando,
+    # los dos relevos pueden gastar unos 13 min. Tope duro: 360.
     timeout-minutes: 330
     steps:
       - uses: actions/checkout@v5
@@ -256,20 +257,39 @@ jobs:
           # el 14-dic-2026; antes cancelaba el relevo).
           gh workflow run live-event-loop.yml -R "${{ github.repository }}" \
             -f duration_minutes="$A" -f interval_seconds=20 -f dates=""
-          # B se reintenta: sin ella, A se queda sola, los centinelas siguientes la
-          # cuentan viva y no reponen nada hasta que muere. Si GitHub acepto el
-          # primer intento y aun asi dio error, sobra un bucle: espera su turno.
-          for INTENTO in 1 2 3 4; do
+          # B, SOLO CUANDO A YA TIENE EL GRUPO. GitHub no garantiza que entren por
+          # orden de disparo: si B llegase primero correria ella sus minutos, y el
+          # cambio de runner caeria en pleno estelar. Se espera como mucho 75 s; si
+          # A no aparece, B sale igual, que es peor quedarse sin relevo.
+          # El recuento de antes dio 0, asi que el primer run que se vea es A.
+          VISTA=no
+          for INTENTO in {1..16}; do
+            N=$(gh run list -R "${{ github.repository }}" -w live-event-loop.yml --limit 20 \
+              --json status --jq '[.[] | select(.status == "queued" or .status == "in_progress")] | length') || N=0
+            if [ "${N:-0}" != "0" ]; then VISTA=si; break; fi
+            if [ "$INTENTO" != 16 ]; then sleep 5; fi
+          done
+          if [ "$VISTA" = no ]; then
+            echo "::warning title=Centinela::Bucle A lanzada, pero no se ve en su grupo tras 75 s. Se lanza B igual: podria entrar antes que A."
+          fi
+
+          # B se reintenta unos 5 min. Si GitHub acepto un intento y aun asi dio
+          # error, sobra un bucle: espera su turno y se para con `gh run cancel`.
+          # RIESGO ACEPTADO (14-dic-2026): A y B no se identifican por velada. Si B
+          # no entra en esos 5 min, A se queda sola, los centinelas siguientes la
+          # cuentan viva y no reponen B hasta que muere: hueco de hasta una hora.
+          # El run sale en rojo, o sea que llega el correo con la velada por delante.
+          for INTENTO in {1..11}; do
             if gh workflow run live-event-loop.yml -R "${{ github.repository }}" \
               -f duration_minutes="$B" -f interval_seconds=20 -f dates=""; then
               break
             fi
-            if [ "$INTENTO" = 4 ]; then
-              echo "::error title=Centinela::Bucle A sola, sin relevo: GitHub ha rechazado B cuatro veces. Al morir A, la repone el centinela de la hora siguiente."
+            if [ "$INTENTO" = 11 ]; then
+              echo "::error title=Centinela::Bucle A sola, sin relevo: GitHub ha rechazado B durante 5 min. Nadie la repone hasta que muera A; puedes lanzarla a mano: gh workflow run live-event-loop.yml -R ${{ github.repository }} -f duration_minutes=$B"
               exit 1
             fi
-            echo "B no ha entrado (intento $INTENTO de 4). Otra vez en 15 s."
-            sleep 15
+            echo "B no ha entrado (intento $INTENTO de 11). Otra vez en 30 s."
+            sleep 30
           done
 
           {
@@ -293,20 +313,31 @@ jobs:
           # ella la serie de la velada se pierde para siempre.
           gh workflow run capture-live-samples.yml -R "${{ github.repository }}" \
             -f duration_minutes="$A" -f interval_seconds=120 -f dates=""
-          # B se reintenta: sin ella, A se queda sola, los centinelas siguientes la
-          # cuentan viva y no reponen nada hasta que muere. Si GitHub acepto el
-          # primer intento y aun asi dio error, sobra una captura: espera su turno.
-          for INTENTO in 1 2 3 4; do
+          # B, solo cuando A ya tiene el grupo: el porque, en "Lanzar el bucle".
+          VISTA=no
+          for INTENTO in {1..16}; do
+            N=$(gh run list -R "${{ github.repository }}" -w capture-live-samples.yml --limit 20 \
+              --json status --jq '[.[] | select(.status == "queued" or .status == "in_progress")] | length') || N=0
+            if [ "${N:-0}" != "0" ]; then VISTA=si; break; fi
+            if [ "$INTENTO" != 16 ]; then sleep 5; fi
+          done
+          if [ "$VISTA" = no ]; then
+            echo "::warning title=Centinela::Captura A lanzada, pero no se ve en su grupo tras 75 s. Se lanza B igual: podria entrar antes que A."
+          fi
+
+          # B se reintenta unos 5 min, con el mismo riesgo aceptado que en "Lanzar el
+          # bucle": si no entra, nadie la repone hasta que muera A.
+          for INTENTO in {1..11}; do
             if gh workflow run capture-live-samples.yml -R "${{ github.repository }}" \
               -f duration_minutes="$B" -f interval_seconds=120 -f dates=""; then
               break
             fi
-            if [ "$INTENTO" = 4 ]; then
-              echo "::error title=Centinela::Captura A sola, sin relevo: GitHub ha rechazado B cuatro veces. Al morir A, la repone el centinela de la hora siguiente."
+            if [ "$INTENTO" = 11 ]; then
+              echo "::error title=Centinela::Captura A sola, sin relevo: GitHub ha rechazado B durante 5 min. Nadie la repone hasta que muera A; puedes lanzarla a mano: gh workflow run capture-live-samples.yml -R ${{ github.repository }} -f duration_minutes=$B"
               exit 1
             fi
-            echo "B no ha entrado (intento $INTENTO de 4). Otra vez en 15 s."
-            sleep 15
+            echo "B no ha entrado (intento $INTENTO de 11). Otra vez en 30 s."
+            sleep 30
           done
 
           {
