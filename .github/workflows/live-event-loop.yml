@@ -11,6 +11,9 @@
 # Guard barato: si la primera pasada ve el scoreboard vacio (no hay evento en
 # la ventana), el job sale en verde en segundos.
 name: Live event loop (ESPN)
+# Los ensayos, marcados en el titulo: es lo unico por lo que notify-on-failure.yml
+# puede distinguirlos (los inputs no le llegan) y no abrir ni cerrar avisos.
+run-name: ${{ inputs.dry_run && '[ENSAYO] Live event loop (ESPN)' || 'Live event loop (ESPN)' }}
 
 on:
   # SIN CRONS, A PROPOSITO — cambiado el 1-ago-2026. Este bucle solo se lanza
@@ -20,13 +23,14 @@ on:
   # "45 0 * * 0"), que ademas era tentador AMPLIAR a cinco para cubrir las horas
   # reales de los 8 eventos futuros:
   #
-  # 1. UN CRON CIEGO AQUI CANCELA EL RELEVO. GitHub mantiene UN unico run
-  #    pendiente por grupo de concurrency. El centinela lanza A (en curso) + B
-  #    (en cola); un tercer disparo NO se encola: expulsa a B. Es literalmente
-  #    el fallo del 11-jul-2026, y con cinco crons de sabado pasaria casi cada
-  #    semana, justo en mitad del estelar. Los dos unicos que disparan ahora
-  #    comprueban antes que no haya ningun run vivo (guard 'vivos == 0'); un
-  #    cron no puede comprobar nada.
+  # 1. UN CRON CIEGO AQUI SOBRA. El centinela lanza A (en curso) + B (en cola),
+  #    y hasta el 14-dic-2026 un tercer disparo EXPULSABA a B, porque la cola
+  #    por defecto de GitHub guarda un unico run pendiente por grupo: es
+  #    literalmente el fallo del 11-jul-2026. Desde ese dia el grupo lleva
+  #    `queue: max` (ver `concurrency`, abajo) y el tercero espera su turno: ya
+  #    no se pierde el relevo, pero correria horas con la velada acabada. Los
+  #    dos unicos que disparan comprueban antes que no haya ningun run vivo
+  #    (guard 'vivos == 0'); un cron no puede comprobar nada.
   #
   # 2. NO APORTABAN COBERTURA. Medido contra la BD el 1-ago: de los 8 eventos
   #    futuros, los dos crons llegaban tarde a SIETE (405 min tarde al 1063,
@@ -67,9 +71,20 @@ permissions:
   contents: read
   issues: write
 
+# COLA LARGA DESDE EL 14-DIC-2026 (sola-2). Sin `queue`, GitHub guarda un unico
+# run pendiente por grupo y cada dispatch nuevo CANCELA al que esperaba: asi se
+# perdio el relevo el 11-jul-2026. Con `queue: max` esperan hasta 100, mas o
+# menos por orden de llegada (GitHub no garantiza el orden), y solo se cancela
+# el que llegue con la cola llena. Dos condiciones:
+#   - `queue: max` con `cancel-in-progress: true` es un error de validacion: el
+#     workflow no arrancaria. Se queda en false.
+#   - Un bucle de mas ya no hace dano, pero OCUPA: corre su ventana entera detras
+#     de B. Por eso el centinela y el watchdog siguen contando los vivos. Si se
+#     cuela uno, se para con `gh run cancel <id>`.
 concurrency:
   group: live-event-loop
   cancel-in-progress: false
+  queue: max
 
 jobs:
   live-loop:
@@ -91,26 +106,37 @@ jobs:
       - name: Run bounded live loop
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-        # En los eventos schedule los inputs llegan vacios: defaults defensivos
-        # con || (mismo patron que enrich-fullbody.yml).
+          # En los eventos schedule los inputs llegan vacios: defaults defensivos
+          # con || (mismo patron que enrich-fullbody.yml).
+          MINUTOS: ${{ inputs.duration_minutes || '235' }}
+          SEGUNDOS: ${{ inputs.interval_seconds || '20' }}
+          FECHAS: ${{ inputs.dates }}
+          ENSAYO: ${{ inputs.dry_run }}
+        # Las entradas, por `env:` y comprobadas, nunca dentro del guion: GitHub
+        # las pega en el texto antes de ejecutarlo, y `20261212; comando` se
+        # ejecutaba en un paso que tiene la llave de la base.
         run: |
-          ARGS="--duration-minutes ${{ inputs.duration_minutes || '235' }}"
-          ARGS="$ARGS --interval-seconds ${{ inputs.interval_seconds || '20' }}"
-          if [ -n "${{ inputs.dates }}" ]; then
-            ARGS="$ARGS --dates ${{ inputs.dates }}"
+          if ! [[ "$MINUTOS" =~ ^[0-9]+$ && "$SEGUNDOS" =~ ^[0-9]+$ ]]; then
+            echo "::error::duration_minutes e interval_seconds tienen que ser numeros enteros."
+            exit 1
           fi
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
-            ARGS="$ARGS --dry-run"
+          if ! [[ "$FECHAS" =~ ^([0-9]{8}(-[0-9]{8})?)?$ ]]; then
+            echo "::error::dates tiene que ser YYYYMMDD o YYYYMMDD-YYYYMMDD."
+            exit 1
           fi
-          echo "python -m src.scrapers.espn_live_results $ARGS"
-          python -m src.scrapers.espn_live_results $ARGS
+          ARGS=(--duration-minutes "$MINUTOS" --interval-seconds "$SEGUNDOS")
+          if [ -n "$FECHAS" ]; then ARGS+=(--dates "$FECHAS"); fi
+          if [ "$ENSAYO" = "true" ]; then ARGS+=(--dry-run); fi
+          echo "python -m src.scrapers.espn_live_results ${ARGS[*]}"
+          python -m src.scrapers.espn_live_results "${ARGS[@]}"
 
       - name: Consolidacion oportunista post-ventana (best-effort)
         # Primer tiro de backfill_results al cerrar la ventana del loop: si ufcstats
         # ya publico peleas tempranas del card, las consolida ~horas antes que el
         # cron consolidate-results. Idempotente y best-effort: si ufcstats aun esta
         # vacio o algo falla, no tumba el workflow (el cron escalonado lo cubre).
-        if: always()
+        # En un ensayo no corre: escribe en la base, y dry_run promete no escribir.
+        if: ${{ always() && inputs.dry_run != true }}
         continue-on-error: true
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -124,8 +150,9 @@ jobs:
         # ventana la espera baja a ~1 h, que es lo que pidio el dueno.
         # --days 3 es de sobra para la velada recien terminada y mantiene el
         # trabajo acotado (ayer fueron 24 luchadores). Best-effort igual que el
-        # paso de arriba: esto no puede tumbar la noche de directo.
-        if: always()
+        # paso de arriba: esto no puede tumbar la noche de directo. Y, como el,
+        # se salta en un ensayo.
+        if: ${{ always() && inputs.dry_run != true }}
         continue-on-error: true
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -171,7 +198,7 @@ jobs:
       # `always() && job.status != 'success'` Y NO `failure()`: 'failure' no es
       # el unico final malo, y darlo por supuesto ya costo caro. El 11-jul-2026
       # tres runs de ESTE bucle acabaron en `cancelled` (un dispatch de mas
-      # expulsa al relevo en cola) y no se entero nadie. Un `timed_out` a mitad
+      # expulsaba entonces al relevo en cola) y no se entero nadie. Un `timed_out` a mitad
       # del estelar es igual de grave. Ademas `always()` es lo unico que hace que
       # el paso llegue a ejecutarse cuando el job se cancela o agota su
       # `timeout-minutes`: un `if: failure()` seco se salta en esos dos casos.
@@ -180,7 +207,9 @@ jobs:
       # consolidacion y el refresco de records de arriba se intentan ANTES de
       # avisar. Primero se salva lo que se pueda, luego se molesta al dueno.
       - name: Avisar si el bucle no ha terminado bien
-        if: ${{ always() && job.status != 'success' }}
+        # Un ENSAYO (dry_run) no toca los Issues, ni aqui ni en el cierre de abajo:
+        # su fallo no es del directo, y su verde no demuestra que el directo vaya.
+        if: ${{ always() && job.status != 'success' && inputs.dry_run != true }}
         # NUNCA convierte un fallo en dos. Si el aviso no sale, se pierde el
         # correo; si ademas tumbara el paso, ensuciaria el diagnostico del fallo
         # de verdad, que es lo que hay que leer esa noche.
@@ -234,7 +263,7 @@ jobs:
       # ya se entero, y dejarlo abierto amordazaria el aviso de la semana que
       # viene. Si un aviso concreto no debe cerrarse, se le pone la etiqueta.
       - name: Cerrar el aviso si el bucle ha ido bien
-        if: ${{ success() }}
+        if: ${{ success() && inputs.dry_run != true }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}

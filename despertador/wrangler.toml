@@ -1,5 +1,7 @@
-# Despertador de la cartelera diaria, el careo y el pesaje (x-i11). Ver worker.js.
-# (El centinela NO, de momento: ver el comentario de worker.js.)
+# Despertador de los workflows que no pueden esperar al reloj de GitHub (x-i11 y,
+# desde el 14-dic-2026, sola-1). Que lanza y cuando: cabecera de worker.js.
+# Tambien el centinela y el vigilante del directo, cada hora (sola-2). Al bucle y a
+# la captura, nunca: esos los lanza el centinela.
 #
 # SIN SECRETOS AQUI: este repo es publico. El token va con `wrangler secret put`.
 #
@@ -13,16 +15,27 @@
 #      npx wrangler login                      (cuenta de Cloudflare del dueno)
 #      npx wrangler secret put GITHUB_DISPATCH_TOKEN   (pegar el token)
 #      npx wrangler deploy
-#   3. Un solo Cron Trigger (72 disparos al dia, casi todos sin nada que lanzar).
+#   3. Un solo Cron Trigger (72 huecos al dia).
+#   `git push` NO despliega esto: tras cambiar worker.js, `npx wrangler deploy`.
+#   El centinela no se despliega hasta que `queue: max` este en main (worker.js).
+#   Al desplegarlo, la hora (UTC) en DESPLEGADO, en scripts/vigilar_despertador.py,
+#   y subirlo a main: sin eso la alarma de parada no vigila nada.
 #   Desplegado el 9-dic-2026 (`npx wrangler deployments list`), token mma-despertador de
-#   chocitagaming-art: caduca el 9-mar-2027. Antes, otro token y `secret put`.
+#   chocitagaming-art: caduca el 9-mar-2027. Antes, otro token y `secret put`, y la
+#   fecha nueva en CADUCA_LLAVE (scripts/vigilar_despertador.py): monitor.yml avisa
+#   14 dias antes, y tambien si el Worker lleva mas de 3 h sin lanzar el centinela
+#   o el vigilante.
 #
 # VERIFICAR EJECUTANDO, NO MIRANDO (despues del deploy):
 #   - Cada dia: `gh run list -R chocitagaming-art/mma-ingesta -w refresh-upcoming.yml`
 #     con un run event=workflow_dispatch hacia las 06:00Z y, detras,
 #     `-w refresh-previews.yml` con event=workflow_run.
+#   - Cada hora: live-sentinel.yml en punto y live-watchdog.yml al :40.
 #   - Viernes de velada desde las 16:00Z: refresh-faceoffs.yml cada 20 min y
 #     refresh-weighins.yml cada hora, event=workflow_dispatch.
+#   - Fin de semana: live-results.yml cada 20 min (sab 00:00Z a dom 08:40Z),
+#     consolidate-results.yml sab 08Z y dom 08/11/15Z, refresh-officials.yml dom
+#     09Z; refresh-bonuses.yml lun 08Z; refresh-odds.yml cada dia 12Z.
 #   - Un fallo de dispatch sale como ejecucion fallida del cron en el panel del
 #     Worker (Logs), con el workflow y el HTTP, nunca el token.
 #

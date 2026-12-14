@@ -77,7 +77,29 @@ MINUTOS_A_MINIMO = 60
 MINUTOS_B = 235
 
 # Pasado esto desde el estelar, la velada esta muerta y no hay nada que grabar.
-HORAS_DE_GRACIA_TRAS_EL_ESTELAR = 4
+#
+# POR QUE 4 h 55 Y NO 4 h (14-dic-2026). A y B mueren a las 3 h 45 del estelar, y
+# el despertador lanza este centinela en punto. Con 4 h, el disparo de las +4 h
+# llegaba pasado por segundos y una velada larga se quedaba sin bucle hasta el
+# vigilante del :40. Caso real, UFC 334 (14-nov): estelar 02:00Z, ultima pasada a
+# las 05:47Z y un combate sin acabar. Con 4 h 55 siempre queda UN disparo en punto
+# despues de morir B, sea cual sea el minuto del estelar, y nunca dos.
+#
+# Alargarla no revive el fallo del 1-ago-2026 (dar por viva una velada acabada):
+# eso lo para el RESULTADO de los combates, en hay_algo_que_grabar, no el reloj.
+# Lo que queda es una velada acabada con un combate sin resultado en la base: se
+# relanza una vez. El bucle NO se para solo al ver en ESPN que todo ha acabado,
+# asi que quien lo acota es HORAS_TOPE_DEL_RELEVO.
+#
+# Siempre por debajo de live_watchdog.HORAS_TRAS_EL_ESTELAR: el vigilante es la
+# ultima red. Lo fija tests/test_live_sentinel.py.
+MINUTOS_DE_GRACIA_TRAS_EL_ESTELAR = 295
+
+# El relevo B se encoge para acabar como tarde aqui, contando desde el estelar
+# (con un suelo de MINUTOS_A_MINIMO). A una velada normal no le toca: A y B acaban
+# a las 3 h 45. Solo recorta lo que se relanza tarde, que con los 235 min fijos
+# seguiria grabando casi 9 h despues del estelar.
+HORAS_TOPE_DEL_RELEVO = 6
 
 # Los dos contadores del final son el guard de "esto ya se ha peleado": el reloj
 # solo no basta (ver hay_algo_que_grabar). Se filtra `status IS DISTINCT FROM
@@ -90,8 +112,8 @@ HORAS_DE_GRACIA_TRAS_EL_ESTELAR = 4
 # uno solo cambia un fallo por otro -- el vigilante veria "velada en marcha" sin
 # una sola muestra y gritaria CAIDO cada hora.
 #
-# ⚠️ Sigue siendo una plantilla de `%`: se usa como `EVENTOS_SQL % HORAS...` en
-# `_leer_eventos`. El f-string no toca el `%s` de `interval '%s hours'`, y el
+# ⚠️ Sigue siendo una plantilla de `%`: se usa como `EVENTOS_SQL % MINUTOS...` en
+# `_proximo_evento`. El f-string no toca el `%s` de `interval '%s minutes'`, y el
 # predicado que se inyecta no lleva ningun `%`. Hay un test que lo fija.
 EVENTOS_SQL = f"""
     SELECT e.id, e.name, e.early_prelims_time, e.prelims_time, e.start_time,
@@ -106,7 +128,7 @@ EVENTOS_SQL = f"""
     WHERE e.status = 'upcoming'
       AND COALESCE(e.start_time, e.prelims_time, e.early_prelims_time) IS NOT NULL
       AND COALESCE(e.start_time, e.prelims_time, e.early_prelims_time)
-          > now() - interval '%s hours'
+          > now() - interval '%s minutes'
       AND {evento_principal_sql('e')}
     GROUP BY e.id, e.name, e.early_prelims_time, e.prelims_time, e.start_time
     ORDER BY COALESCE(e.early_prelims_time, e.prelims_time, e.start_time)
@@ -152,10 +174,10 @@ def hay_algo_que_grabar(combates_activos: int, combates_resueltos: int) -> bool:
     `dormir_segundos = 0`. Habria disparado los cuatro workflows sobre una
     velada acabada.
 
-    Por que la hora no basta: la gracia se mide sobre `start_time + 4 h`, y el
+    Por que la hora no basta: la gracia se media sobre `start_time + 4 h`, y el
     estelar del 1063 empezaba a las 17:00Z, asi que hasta las 21:00Z el reloj
-    decia que seguia viva. Alargar la gracia no arregla nada — la acorta para
-    las veladas largas, que es justo cuando el relevo hace falta. El unico dato
+    decia que seguia viva. Acortar la gracia no arregla nada — deja sin relevo a
+    las veladas largas, que es justo cuando hace falta. El unico dato
     que sabe de verdad si la velada acabo es el resultado de los combates.
 
     Ante la duda, GRABAR: una cartelera sin combates cargados todavia no es una
@@ -184,7 +206,7 @@ def plan_de_arranque(
         return None
 
     referencia_final = start_time or ancla
-    if ahora > referencia_final + timedelta(hours=HORAS_DE_GRACIA_TRAS_EL_ESTELAR):
+    if ahora > referencia_final + timedelta(minutes=MINUTOS_DE_GRACIA_TRAS_EL_ESTELAR):
         return None  # velada terminada: no hay pelicula que grabar
 
     if ancla - ahora > timedelta(hours=lookahead_horas):
@@ -202,7 +224,17 @@ def plan_de_arranque(
         minutos_a = MINUTOS_A_MAXIMO
     minutos_a = max(MINUTOS_A_MINIMO, min(MINUTOS_A_MAXIMO, minutos_a))
 
-    return Plan(arranque=arranque, dormir_segundos=dormir, minutos_a=minutos_a)
+    minutos_b = MINUTOS_B
+    if start_time is not None:
+        fin_de_a = arranque + timedelta(minutes=minutos_a)
+        tope = start_time + timedelta(hours=HORAS_TOPE_DEL_RELEVO)
+        hasta_el_tope = int((tope - fin_de_a).total_seconds() // 60)
+        minutos_b = max(MINUTOS_A_MINIMO, min(MINUTOS_B, hasta_el_tope))
+
+    return Plan(
+        arranque=arranque, dormir_segundos=dormir,
+        minutos_a=minutos_a, minutos_b=minutos_b,
+    )
 
 
 def _proximo_evento(dsn: str, lookahead_horas: int) -> tuple[dict, Plan] | None:
@@ -210,7 +242,7 @@ def _proximo_evento(dsn: str, lookahead_horas: int) -> tuple[dict, Plan] | None:
     conn.set_session(readonly=True)
     try:
         with conn.cursor() as cur:
-            cur.execute(EVENTOS_SQL % HORAS_DE_GRACIA_TRAS_EL_ESTELAR)
+            cur.execute(EVENTOS_SQL % MINUTOS_DE_GRACIA_TRAS_EL_ESTELAR)
             filas = cur.fetchall()
     finally:
         conn.close()

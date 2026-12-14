@@ -17,7 +17,9 @@ LO QUE SE ROMPIO Y ESTO IMPIDE QUE VUELVA (noche del UFC 330, 15-ago-2026):
    terminar: A=31908915442 en curso y B=31908916644, que estuvo 3h36 en
    'pending' (creado 21:15:06Z, arranco 00:51:28Z). Contar 1 en vez de 0 fue lo
    unico que evito que el watchdog disparase un rescate y EXPULSARA al relevo —
-   que es exactamente como se perdio la velada del 11-jul-2026. De los seis
+   que es exactamente como se perdio la velada del 11-jul-2026 (desde el
+   14-dic-2026 el bucle y la captura llevan `queue: max` y un disparo de mas
+   espera su turno; seccion 7 de este fichero). De los seis
    status posibles solo 'completed' es terminal, asi que el guard correcto
    pregunta por lo terminal: `select(.status != "completed")`.
 
@@ -40,7 +42,8 @@ LO QUE SE ROMPIO Y ESTO IMPIDE QUE VUELVA (noche del UFC 330, 15-ago-2026):
    que este workflow esta vigilado, el arreglo deja de casar SIN QUE NADA
    FALLE. La seccion 4 es lo unico que ata ese cabo.
 
-Estos tests leen el YAML, no lo ejecutan. No tocan la red ni la base de datos.
+Estos tests leen el YAML, no lo ejecutan (eso, en test_workflow_pasos.py). No
+tocan la red ni la base de datos.
 """
 
 from __future__ import annotations
@@ -58,6 +61,7 @@ WATCHDOG = WORKFLOWS / "live-watchdog.yml"
 SENTINEL = WORKFLOWS / "live-sentinel.yml"
 NOTIFY = WORKFLOWS / "notify-on-failure.yml"
 CAPTURA = WORKFLOWS / "capture-live-samples.yml"
+BUCLE = WORKFLOWS / "live-event-loop.yml"
 
 # Los dos ficheros que deciden si se dispara un run del directo.
 CON_GUARD = [WATCHDOG, SENTINEL]
@@ -124,7 +128,8 @@ def test_ningun_guard_usa_el_recuento_ciego(fichero: Path):
     )
     assert JQ_CIEGO not in codigo, (
         f"{fichero.name} ha vuelto al recuento ciego. Un run 'pending' no se "
-        "cuenta como vivo y el siguiente dispatch lo EXPULSA (11-jul-2026)."
+        "cuenta como vivo y el siguiente dispatch lanza un bucle de mas, que "
+        "antes de `queue: max` ademas lo EXPULSABA (11-jul-2026)."
     )
 
 
@@ -194,7 +199,7 @@ def test_bucle_y_captura_se_disparan_en_pasos_distintos(fichero: Path):
 
     assert bucle["name"] != captura["name"], (
         "bucle y captura han vuelto al mismo paso: la captura se estaria "
-        "disparando con el recuento del bucle y expulsaria al relevo en cola."
+        "disparando con el recuento del bucle y habria capturas de mas."
     )
 
 
@@ -314,13 +319,12 @@ def test_el_estado_fingido_solo_se_obedece_en_ensayo():
 
 
 def test_un_caido_fingido_no_manda_email():
-    """Un simulacro no puede ser indistinguible de la alarma real. Al reves si:
-    un CAIDO de verdad sigue fallando en rojo aunque el run se haya lanzado
-    como ensayo."""
+    """Un simulacro no puede ser indistinguible de la alarma real. Y un ensayo
+    tampoco avisa de un CAIDO de verdad: eso es de la pasada de cada hora."""
     ultimo = _pasos(WATCHDOG)[-1]
     assert "exit 1" in ultimo["run"], "el paso que falla en rojo ya no es el ultimo"
     assert "steps.wd.outputs.estado == 'CAIDO'" in ultimo["if"]
-    assert "steps.wd.outputs.simulado != 'true'" in ultimo["if"]
+    assert "inputs.dry_run != true" in ultimo["if"]
 
 
 # ------------------ 4. la excepcion del centinela dentro de notify-on-failure
@@ -665,6 +669,75 @@ def test_nadie_cita_notify_on_failure_por_numero_de_linea():
     )
 
 
+# ------------------------------- 7. la cola larga, y el ensayo que la prueba
+#
+# Desde el 14-dic-2026 el bucle y la captura llevan `queue: max`: hasta 100 runs
+# esperando en el grupo. Con la cola de siempre (uno solo) un disparo de mas
+# EXPULSABA al relevo B, que es como se perdio la velada del 11-jul-2026.
+
+
+@pytest.mark.parametrize("fichero", [BUCLE, CAPTURA], ids=lambda f: f.name)
+def test_la_cola_del_bucle_y_la_captura_es_larga(fichero: Path):
+    """`queue: max` con `cancel-in-progress: true` es un error de validacion en
+    GitHub: el workflow no arrancaria."""
+    concurrencia = _yaml(fichero)["concurrency"]
+    assert concurrencia.get("queue") == "max", (
+        f"{fichero.name} ha vuelto a la cola de uno: un tercer dispatch expulsa "
+        "al relevo que espera (11-jul-2026)."
+    )
+    assert concurrencia["cancel-in-progress"] is False
+
+
+@pytest.mark.parametrize("fichero", CON_GUARD, ids=lambda f: f.name)
+def test_centinela_y_vigilante_siguen_con_cola_de_uno(fichero: Path):
+    """Aqui sustituir al que espera es lo que se quiere: con cola larga, los
+    centinelas de cada hora se apilarian detras del que duerme."""
+    assert _yaml(fichero)["concurrency"].get("queue", "single") == "single"
+
+
+def test_un_ensayo_del_bucle_no_escribe_en_la_base():
+    """Los pasos de despues de la ventana (consolidacion y records) escriben en
+    Neon y corrian tambien con dry_run=true."""
+    con_base = [p for p in _pasos(BUCLE) if "DATABASE_URL" in (p.get("env") or {})]
+    assert len(con_base) == 3
+    ventana, *despues = con_base
+    assert "--dry-run" in ventana["run"]
+    for paso in despues:
+        assert "always()" in paso["if"], paso["name"]
+        assert "inputs.dry_run != true" in paso["if"], paso["name"]
+
+
+def test_un_ensayo_del_bucle_no_toca_los_issues():
+    """Un ensayo en verde cerraba el aviso de un fallo de verdad, y uno en rojo
+    abria uno o comentaba en el suyo."""
+    con_issues = [p for p in _pasos(BUCLE) if "gh issue" in p.get("run", "")]
+    assert len(con_issues) == 2
+    for paso in con_issues:
+        assert "inputs.dry_run != true" in paso["if"], paso["name"]
+
+
+# A notify-on-failure no le llegan los inputs, pero si el titulo del run. Los
+# ensayos lo llevan marcado; los demas, el nombre de siempre.
+MARCA_DE_ENSAYO = "[ENSAYO]"
+TITULO = re.compile(r"^\$\{\{ inputs\.dry_run && '([^']*)' \|\| '([^']*)' \}\}$")
+
+
+@pytest.mark.parametrize("fichero", [BUCLE, WATCHDOG, SENTINEL], ids=lambda f: f.name)
+def test_un_ensayo_se_reconoce_por_el_titulo(fichero: Path):
+    datos = _yaml(fichero)
+    ensayo, normal = TITULO.match(datos["run-name"]).groups()
+    assert ensayo == f"{MARCA_DE_ENSAYO} {datos['name']}"
+    assert normal == datos["name"]
+
+
+@pytest.mark.parametrize("job", ["notify", "cerrar"])
+def test_notify_on_failure_no_reacciona_a_los_ensayos(job: str):
+    assert (
+        "&& !startsWith(github.event.workflow_run.display_title, "
+        f"'{MARCA_DE_ENSAYO}')"
+    ) in _condicion(NOTIFY, job)
+
+
 # ------------------------------- 8. lo que el despertador de Cloudflare dispara
 #
 # `despertador/worker.js` (x-i11) lanza workflows de este repo por
@@ -672,15 +745,15 @@ def test_nadie_cita_notify_on_failure_por_numero_de_linea():
 # renombra un workflow, o le pone un input obligatorio, el Worker empieza a
 # recibir 404 o 422 y nadie se entera hasta que falta una cartelera o un careo.
 # Y nunca puede nombrar al bucle ni a la captura: eso solo lo decide el
-# centinela, despues de mirar si ya hay uno vivo. El centinela tampoco, de
-# momento: su cuenta de vivos y su dispatch van en dos pasos (Codex, 9-dic) y
-# despertarlo cada hora multiplicaria esa carrera.
+# centinela, despues de mirar si ya hay uno vivo. Al centinela y al vigilante si
+# los lanza, cada hora, desde el 14-dic-2026: Codex lo veto el 9-dic porque
+# cuentan los vivos y lanzan en dos pasos, y con la cola de uno esa carrera podia
+# costar el relevo. Con `queue: max` (seccion 7) solo deja un bucle de mas.
 
 WORKER = RAIZ / "despertador" / "worker.js"
 NUNCA_DESDE_FUERA = {
     "live-event-loop.yml",
     "capture-live-samples.yml",
-    "live-sentinel.yml",
 }
 # Con su grupo de concurrencia FIJO: un grupo que dependa del evento (p. ej.
 # github.event_name) separaria el despertar de su cron y correrian a la vez.
@@ -688,6 +761,13 @@ LO_QUE_DESPIERTA = {
     "refresh-upcoming.yml": "refresh-upcoming",
     "refresh-faceoffs.yml": "match-faceoffs",
     "refresh-weighins.yml": "refresh-weighins",
+    "live-results.yml": "live-results",
+    "consolidate-results.yml": "consolidate-results",
+    "refresh-officials.yml": "refresh-officials",
+    "refresh-bonuses.yml": "refresh-bonuses",
+    "refresh-odds.yml": "refresh-odds",
+    "live-sentinel.yml": "live-sentinel",
+    "live-watchdog.yml": "live-watchdog",
 }
 
 
@@ -700,19 +780,39 @@ def _workflows_que_nombra_el_worker() -> set[str]:
     return set(re.findall(r"""["']([\w.-]+\.yml)["']""", codigo))
 
 
-def test_el_despertador_nombra_justo_sus_tres_workflows():
+def test_el_despertador_nombra_justo_sus_workflows():
     assert _workflows_que_nombra_el_worker() == set(LO_QUE_DESPIERTA)
 
 
-def test_el_despertador_nunca_nombra_al_bucle_la_captura_ni_el_centinela():
+def test_el_despertador_nunca_nombra_al_bucle_ni_la_captura():
     prohibidos = _workflows_que_nombra_el_worker() & NUNCA_DESDE_FUERA
     assert not prohibidos, (
         f"despertador/worker.js nombra {sorted(prohibidos)}. El bucle y la "
         "captura solo los lanza el centinela, tras contar los vivos: un "
-        "dispatch de fuera EXPULSA al relevo en cola (11-jul-2026). Y el "
-        "centinela cuenta y lanza en dos pasos: no se despierta desde fuera "
-        "hasta cerrar esa carrera."
+        "dispatch a ciegas dejaria horas de bucle de mas."
     )
+
+
+@pytest.mark.parametrize("fichero", CON_GUARD, ids=lambda f: f.name)
+def test_el_centinela_y_el_vigilante_hacen_lo_mismo_lanzados_que_por_cron(
+    fichero: Path,
+):
+    """El despertador los lanza cada hora de cada dia sin inputs. Si un paso
+    mirase el evento, o un valor por defecto fuera otro, se portarian distinto
+    que por su cron: p. ej. un lookahead mayor de 5 dormiria de mas."""
+    codigo = "\n".join(
+        linea
+        for linea in fichero.read_text(encoding="utf-8").splitlines()
+        if not linea.lstrip().startswith("#")
+    )
+    assert "github.event" not in codigo  # event_name included
+    datos = _yaml(fichero)
+    entradas = datos.get("on", datos.get(True))["workflow_dispatch"]["inputs"]
+    assert entradas["dry_run"]["default"] is False
+    if fichero == SENTINEL:
+        assert entradas["lookahead_hours"]["default"] == "5"
+    else:
+        assert entradas["simular_estado"]["default"] == ""
 
 
 @pytest.mark.parametrize("workflow", sorted(LO_QUE_DESPIERTA))
@@ -748,6 +848,44 @@ def test_lo_que_despierta_el_worker_acepta_un_dispatch_sin_inputs(workflow):
         f"{workflow} no fija cancel-in-progress: false; un despertar a la vez "
         "que su cron podria matar la pasada en curso."
     )
+
+
+# ------------------------------- 9. nada de fuera dentro de un guion [seg-4]
+#
+# GitHub sustituye `${{ }}` en el TEXTO del guion antes de ejecutarlo: un input
+# con `; comando` se ejecutaba en un job que tiene la llave de la base. Los
+# valores entran por `env:` y entre comillas. Que pasa al ejecutarlos, en
+# test_workflow_pasos.py.
+
+DE_FUERA = re.compile(
+    r"\$\{\{(?:(?!\}\}).)*\b(?:inputs|outputs|github\s*\.\s*event)\b", re.DOTALL
+)
+
+
+@pytest.mark.parametrize("nombre", [
+    "live-sentinel.yml", "live-event-loop.yml", "capture-live-samples.yml",
+    "live-watchdog.yml", "monitor.yml",
+])
+def test_ningun_guion_lleva_dentro_una_entrada_ni_una_salida(nombre: str):
+    culpables = [
+        (paso.get("name"), m.group(0))
+        for job in _yaml(WORKFLOWS / nombre)["jobs"].values()
+        for paso in job["steps"]
+        for m in DE_FUERA.finditer(paso.get("run", ""))
+    ]
+    assert not culpables, f"{nombre}: pasalo por `env:`: {culpables}"
+
+
+@pytest.mark.parametrize("texto, malo", [
+    ("${{ inputs.dates }}", True),
+    ("${{ inputs['dates'] }}", True),
+    ("${{ steps.plan.outputs.plan }}", True),
+    ("${{ github.event.inputs.dates }}", True),
+    ("${{ github.repository }} y luego inputs.dates }}", False),
+    ("${{ secrets.DATABASE_URL }}", False),
+])
+def test_el_detector_de_interpolaciones_detecta(texto: str, malo: bool):
+    assert bool(DE_FUERA.search(texto)) is malo
 
 
 def test_las_previas_siguen_a_la_cartelera_sin_despertador():
