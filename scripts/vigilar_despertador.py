@@ -47,7 +47,7 @@ ETIQUETA = "despertador"
 # Cuando se desplego el Worker que lanza el centinela y el vigilante, en UTC, p. ej.
 # datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc). None, o una hora que no ha
 # llegado = la parada no se vigila. SE PONE AL HACER `npx wrangler deploy`.
-DESPLEGADO: datetime | None = None
+DESPLEGADO: datetime | None = datetime(2026, 12, 14, 20, 20, tzinfo=timezone.utc)
 
 # El dia que caduca la llave GITHUB_DISPATCH_TOKEN. AL RENOVARLA, CAMBIAR ESTO.
 CADUCA_LLAVE = date(2027, 3, 9)
