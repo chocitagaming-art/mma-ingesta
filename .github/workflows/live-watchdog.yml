@@ -97,6 +97,15 @@ jobs:
           SIMULAR: ${{ inputs.simular_estado }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
+          # Un estado fingido mal escrito se saltaba los guards y el ensayo salia
+          # verde sin probar nada. Fuera de un ensayo ni se mira.
+          if [ -n "$SIMULAR" ] && [ "$DRY_RUN" = "true" ]; then
+            case "$SIMULAR" in
+              CAIDO|OK|TERMINADA|SIN_VELADA) ;;
+              *) echo "::error::simular_estado solo admite CAIDO, OK, TERMINADA o SIN_VELADA."; exit 1 ;;
+            esac
+          fi
+
           DIAG=$(python -m scripts.live_watchdog --json)
           echo "$DIAG"
           ESTADO=$(echo "$DIAG" | jq -r '.estado')

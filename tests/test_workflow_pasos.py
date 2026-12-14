@@ -22,6 +22,7 @@ import pytest
 import yaml
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+HOSTIL = "20261212; touch pwned"
 EXPRESION = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
 
 
@@ -145,6 +146,111 @@ def correr(tmp_path):
     return _correr
 
 
+# --------------------------------------------- el bucle y la captura
+
+
+BUCLE = ("live-event-loop.yml", "Run bounded live loop")
+CAPTURA = ("capture-live-samples.yml", "Capture samples")
+
+
+@pytest.mark.parametrize("contexto", [
+    {},  # sin inputs, como los manda un cron
+    {"inputs.duration_minutes": "235", "inputs.interval_seconds": "20",
+     "inputs.dates": "", "inputs.dry_run": False},
+], ids=["vacio", "por_defecto"])
+def test_el_bucle_por_defecto_hace_lo_de_siempre(correr, contexto):
+    r = correr(*BUCLE, contexto)
+    assert r.codigo == 0, r.texto
+    assert r.argumentos == [
+        "-m", "src.scrapers.espn_live_results",
+        "--duration-minutes", "235", "--interval-seconds", "20",
+    ]
+
+
+def test_el_ensayo_del_bucle(correr):
+    r = correr(*BUCLE, {
+        "inputs.duration_minutes": "2", "inputs.interval_seconds": "20",
+        "inputs.dates": "20261212", "inputs.dry_run": True,
+    })
+    assert r.codigo == 0, r.texto
+    assert r.argumentos[2:] == [
+        "--duration-minutes", "2", "--interval-seconds", "20",
+        "--dates", "20261212", "--dry-run",
+    ]
+
+
+def test_la_captura_sin_inputs_usa_los_del_script(correr):
+    r = correr(*CAPTURA)
+    assert r.codigo == 0, r.texto
+    assert r.argumentos == ["-m", "scripts.capture_live_samples", "--out", "samples"]
+
+
+def test_la_captura_que_lanza_el_centinela(correr):
+    r = correr(*CAPTURA, {
+        "inputs.duration_minutes": "245", "inputs.interval_seconds": "120", "inputs.dates": "",
+    })
+    assert r.codigo == 0, r.texto
+    assert r.argumentos[2:] == [
+        "--out", "samples", "--duration-minutes", "245", "--interval-seconds", "120",
+    ]
+
+
+@pytest.mark.parametrize("paso", [BUCLE, CAPTURA], ids=["bucle", "captura"])
+def test_una_ventana_de_fechas_vale(correr, paso):
+    r = correr(*paso, {"inputs.dates": "20261212-20261213"})
+    assert r.codigo == 0, r.texto
+    assert "20261212-20261213" in r.argumentos
+
+
+@pytest.mark.parametrize("valor", [HOSTIL, "$(touch pwned)", '"; touch pwned; "', "--once"])
+@pytest.mark.parametrize("entrada", ["duration_minutes", "interval_seconds", "dates"])
+@pytest.mark.parametrize("paso", [BUCLE, CAPTURA], ids=["bucle", "captura"])
+def test_una_entrada_hostil_se_rechaza(correr, paso, entrada, valor):
+    r = correr(*paso, {f"inputs.{entrada}": valor})
+    assert not r.pwned, "la entrada se ha ejecutado en la shell"
+    assert r.codigo != 0
+    assert r.argumentos is None, "el programa ha llegado a arrancar"
+
+
+# ------------------------------------------------------- el centinela
+
+
+PLAN = ("live-sentinel.yml", "Hay velada?")
+
+
+@pytest.mark.parametrize("horas, esperado", [("", "5"), ("5", "5"), ("800", "800")])
+def test_el_plan_del_centinela(correr, horas, esperado):
+    r = correr(*PLAN, {"inputs.lookahead_hours": horas})
+    assert r.codigo == 0, r.texto
+    assert r.argumentos == [
+        "-m", "scripts.live_sentinel", "--lookahead-hours", esperado, "--json",
+    ]
+
+
+@pytest.mark.parametrize("valor", ["5; touch pwned", "$(touch pwned)", '5"; touch pwned; "'])
+def test_un_lookahead_hostil_se_rechaza(correr, valor):
+    r = correr(*PLAN, {"inputs.lookahead_hours": valor})
+    assert not r.pwned
+    assert r.codigo != 0
+    assert r.argumentos is None
+
+
+def test_el_ensayo_del_centinela_no_ejecuta_el_nombre_de_la_velada(correr):
+    """El plan lleva el nombre de la velada, que viene de ufc.com."""
+    r = correr("live-sentinel.yml", "Ensayo — el plan y los dos recuentos, sin disparar", {
+        "inputs.dry_run": True,
+        "steps.plan.outputs.hay_evento": "true",
+        "steps.plan.outputs.plan": '{"nombre": "UFC $(touch pwned) O\'Malley"}',
+        "steps.guard.outputs.vivos": "0",
+        "steps.guard_cap.outputs.vivas": "2",
+    })
+    assert r.codigo == 0, r.texto
+    assert not r.pwned
+    assert "$(touch pwned) O'Malley" in r.texto
+    assert re.search(r"lanzaria el bucle:\s+true", r.texto)
+    assert re.search(r"lanzaria la captura:\s+false", r.texto)
+
+
 # El relevo B. Si su dispatch falla, A se queda sola y el recuento de los
 # centinelas siguientes la ve viva y no repone nada: cuando A muere, hay un hueco.
 
@@ -192,3 +298,42 @@ def test_si_falla_a_no_se_lanza_b_suelta(correr, nombre):
     r = correr("live-sentinel.yml", nombre, A_Y_B, gh_falla="1")
     assert r.codigo != 0
     assert _minutos(r.gh) == ["245"]
+
+
+# ------------------------------------------------- el vigilante y el monitor
+
+
+VIGILAR = ("live-watchdog.yml", "Esta vivo el bucle y entrando dato?")
+
+
+def test_el_vigilante_sin_inputs(correr):
+    r = correr(*VIGILAR)
+    assert r.codigo == 0, r.texto
+    assert r.argumentos == ["-m", "scripts.live_watchdog", "--json"]
+
+
+def test_el_estado_fingido_del_ensayo(correr, tmp_path):
+    r = correr(*VIGILAR, {"inputs.simular_estado": "CAIDO", "inputs.dry_run": True})
+    assert r.codigo == 0, r.texto
+    assert "estado=CAIDO\nsimulado=true" in (tmp_path / "salida.txt").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("valor", ["caido", "OK; touch pwned", "OK\nsimulado=false"])
+def test_un_estado_fingido_raro_se_rechaza(correr, valor):
+    r = correr(*VIGILAR, {"inputs.simular_estado": valor, "inputs.dry_run": True})
+    assert not r.pwned
+    assert r.codigo != 0
+
+
+def test_fuera_de_un_ensayo_el_estado_fingido_ni_se_mira(correr, tmp_path):
+    """Un despiste en el formulario no puede tumbar una pasada de verdad."""
+    r = correr(*VIGILAR, {"inputs.simular_estado": "caido", "inputs.dry_run": False})
+    assert r.codigo == 0, r.texto
+    assert "estado=SIN_VELADA" in (tmp_path / "salida.txt").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("ensayo, extra", [("", []), (False, []), (True, ["--fingir-parado"])])
+def test_el_monitor_vigila_el_despertador(correr, ensayo, extra):
+    r = correr("monitor.yml", "Vigilar el despertador", {"inputs.test_despertador": ensayo})
+    assert r.codigo == 0, r.texto
+    assert r.argumentos == ["scripts/vigilar_despertador.py", *extra]

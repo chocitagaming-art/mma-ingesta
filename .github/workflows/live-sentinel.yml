@@ -96,9 +96,13 @@ jobs:
         id: plan
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          HORAS: ${{ inputs.lookahead_hours || '5' }}
         run: |
-          PLAN=$(python -m scripts.live_sentinel \
-            --lookahead-hours "${{ inputs.lookahead_hours || '5' }}" --json)
+          if ! [[ "$HORAS" =~ ^[0-9]+$ ]]; then
+            echo "::error::lookahead_hours tiene que ser un numero entero."
+            exit 1
+          fi
+          PLAN=$(python -m scripts.live_sentinel --lookahead-hours "$HORAS" --json)
           echo "$PLAN"
           echo "plan=$PLAN" >> "$GITHUB_OUTPUT"
           echo "hay_evento=$(echo "$PLAN" | python -c 'import json,sys; print(str(json.load(sys.stdin)["hay_evento"]).lower())')" >> "$GITHUB_OUTPUT"
@@ -316,9 +320,17 @@ jobs:
         # corrieron y con que resultado. Si no, un error de comillas en el jq
         # nuevo pasaria el ensayo tan campante.
         if: inputs.dry_run == true
+        # Por `env:`: el plan lleva el nombre de la velada, que viene de ufc.com.
+        env:
+          HAY_EVENTO: ${{ steps.plan.outputs.hay_evento }}
+          PLAN: ${{ steps.plan.outputs.plan }}
+          VIVOS: ${{ steps.guard.outputs.vivos }}
+          VIVAS: ${{ steps.guard_cap.outputs.vivas }}
+          LANZA_BUCLE: ${{ steps.guard.outputs.vivos == '0' }}
+          LANZA_CAPTURA: ${{ steps.guard_cap.outputs.vivas == '0' }}
         run: |
           echo 'ENSAYO — no se ha disparado nada.'
-          echo "hay velada: ${{ steps.plan.outputs.hay_evento }}"
-          echo "el plan era: ${{ steps.plan.outputs.plan }}"
-          echo "runs del bucle vivos: '${{ steps.guard.outputs.vivos }}' -> lanzaria el bucle:   ${{ steps.guard.outputs.vivos == '0' }}"
-          echo "capturas vivas:       '${{ steps.guard_cap.outputs.vivas }}' -> lanzaria la captura: ${{ steps.guard_cap.outputs.vivas == '0' }}"
+          echo "hay velada: $HAY_EVENTO"
+          echo "el plan era: $PLAN"
+          echo "runs del bucle vivos: '$VIVOS' -> lanzaria el bucle:   $LANZA_BUCLE"
+          echo "capturas vivas:       '$VIVAS' -> lanzaria la captura: $LANZA_CAPTURA"

@@ -61,6 +61,8 @@ jobs:
       PROFUNDO: ${{ github.event.schedule == '10 * * * *' || github.event_name == 'workflow_dispatch' }}
     steps:
       - name: Comprobar endpoints
+        env:
+          PRUEBA: ${{ inputs.test_failure }}
         run: |
           : > /tmp/failures.md
           check() {
@@ -106,7 +108,7 @@ jobs:
               *) echo "- **Imagen de luchador rota** (HTTP $code) — $img" >> /tmp/failures.md ;;
             esac
           fi
-          if [ "${{ inputs.test_failure || false }}" = "true" ]; then
+          if [ "$PRUEBA" = "true" ]; then
             check "Fallo de PRUEBA (test_failure=true)" "$BASE/api/esta-ruta-no-existe" ""
           fi
 
@@ -138,4 +140,9 @@ jobs:
 
       - name: Vigilar el despertador
         if: ${{ !cancelled() }}
-        run: python3 scripts/vigilar_despertador.py ${{ inputs.test_despertador && '--fingir-parado' || '' }}
+        env:
+          ENSAYO: ${{ inputs.test_despertador }}
+        run: |
+          ARGS=()
+          if [ "$ENSAYO" = "true" ]; then ARGS+=(--fingir-parado); fi
+          python3 scripts/vigilar_despertador.py "${ARGS[@]}"

@@ -850,6 +850,44 @@ def test_lo_que_despierta_el_worker_acepta_un_dispatch_sin_inputs(workflow):
     )
 
 
+# ------------------------------- 9. nada de fuera dentro de un guion [seg-4]
+#
+# GitHub sustituye `${{ }}` en el TEXTO del guion antes de ejecutarlo: un input
+# con `; comando` se ejecutaba en un job que tiene la llave de la base. Los
+# valores entran por `env:` y entre comillas. Que pasa al ejecutarlos, en
+# test_workflow_pasos.py.
+
+DE_FUERA = re.compile(
+    r"\$\{\{(?:(?!\}\}).)*\b(?:inputs|outputs|github\s*\.\s*event)\b", re.DOTALL
+)
+
+
+@pytest.mark.parametrize("nombre", [
+    "live-sentinel.yml", "live-event-loop.yml", "capture-live-samples.yml",
+    "live-watchdog.yml", "monitor.yml",
+])
+def test_ningun_guion_lleva_dentro_una_entrada_ni_una_salida(nombre: str):
+    culpables = [
+        (paso.get("name"), m.group(0))
+        for job in _yaml(WORKFLOWS / nombre)["jobs"].values()
+        for paso in job["steps"]
+        for m in DE_FUERA.finditer(paso.get("run", ""))
+    ]
+    assert not culpables, f"{nombre}: pasalo por `env:`: {culpables}"
+
+
+@pytest.mark.parametrize("texto, malo", [
+    ("${{ inputs.dates }}", True),
+    ("${{ inputs['dates'] }}", True),
+    ("${{ steps.plan.outputs.plan }}", True),
+    ("${{ github.event.inputs.dates }}", True),
+    ("${{ github.repository }} y luego inputs.dates }}", False),
+    ("${{ secrets.DATABASE_URL }}", False),
+])
+def test_el_detector_de_interpolaciones_detecta(texto: str, malo: bool):
+    assert bool(DE_FUERA.search(texto)) is malo
+
+
 def test_las_previas_siguen_a_la_cartelera_sin_despertador():
     """refresh-previews va detras de refresh-upcoming por workflow_run: el
     despertador lanza la cartelera y las previas vienen solas, y solo cuando

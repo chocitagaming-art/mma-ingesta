@@ -106,19 +106,29 @@ jobs:
       - name: Run bounded live loop
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-        # En los eventos schedule los inputs llegan vacios: defaults defensivos
-        # con || (mismo patron que enrich-fullbody.yml).
+          # En los eventos schedule los inputs llegan vacios: defaults defensivos
+          # con || (mismo patron que enrich-fullbody.yml).
+          MINUTOS: ${{ inputs.duration_minutes || '235' }}
+          SEGUNDOS: ${{ inputs.interval_seconds || '20' }}
+          FECHAS: ${{ inputs.dates }}
+          ENSAYO: ${{ inputs.dry_run }}
+        # Las entradas, por `env:` y comprobadas, nunca dentro del guion: GitHub
+        # las pega en el texto antes de ejecutarlo, y `20261212; comando` se
+        # ejecutaba en un paso que tiene la llave de la base.
         run: |
-          ARGS="--duration-minutes ${{ inputs.duration_minutes || '235' }}"
-          ARGS="$ARGS --interval-seconds ${{ inputs.interval_seconds || '20' }}"
-          if [ -n "${{ inputs.dates }}" ]; then
-            ARGS="$ARGS --dates ${{ inputs.dates }}"
+          if ! [[ "$MINUTOS" =~ ^[0-9]+$ && "$SEGUNDOS" =~ ^[0-9]+$ ]]; then
+            echo "::error::duration_minutes e interval_seconds tienen que ser numeros enteros."
+            exit 1
           fi
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
-            ARGS="$ARGS --dry-run"
+          if ! [[ "$FECHAS" =~ ^([0-9]{8}(-[0-9]{8})?)?$ ]]; then
+            echo "::error::dates tiene que ser YYYYMMDD o YYYYMMDD-YYYYMMDD."
+            exit 1
           fi
-          echo "python -m src.scrapers.espn_live_results $ARGS"
-          python -m src.scrapers.espn_live_results $ARGS
+          ARGS=(--duration-minutes "$MINUTOS" --interval-seconds "$SEGUNDOS")
+          if [ -n "$FECHAS" ]; then ARGS+=(--dates "$FECHAS"); fi
+          if [ "$ENSAYO" = "true" ]; then ARGS+=(--dry-run); fi
+          echo "python -m src.scrapers.espn_live_results ${ARGS[*]}"
+          python -m src.scrapers.espn_live_results "${ARGS[@]}"
 
       - name: Consolidacion oportunista post-ventana (best-effort)
         # Primer tiro de backfill_results al cerrar la ventana del loop: si ufcstats
