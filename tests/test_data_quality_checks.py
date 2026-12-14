@@ -16,7 +16,7 @@ def _responder(dup_rank=(), no_bouts=(), dup_names=(), espejadas=()):
             return list(no_bouts)
         if "FROM fight_scorecards" in flat:
             return list(espejadas)
-        if "FROM fighters" in flat:
+        if "FROM fighters" in flat and "/players/stance/" not in flat:
             return list(dup_names)
         return []
 
@@ -234,3 +234,43 @@ def test_la_consulta_del_slug_mira_solo_ufc_com_y_el_numero_entero(fakedb):
     )
     assert "e.source = 'ufc.com'" in sql
     assert r"'\mUFC\s+' || substring(e.source_id from 5) || '\M'" in sql
+
+
+# ------------------------------------- foto de pie guardada como foto de cara
+
+
+_SPASIC = (
+    9104,
+    "Marina Spasić",
+    "https://a.espncdn.com/i/headshots/mma/players/stance/left/5364788.png",
+)
+
+
+def test_una_foto_de_pie_en_la_columna_de_la_cara_es_critica(fakedb):
+    """The owner saw it on 14-dic-2026: a tiny full-length Marina Spasic in a
+    card row. espn.py rejects stance shots since 28-ago-2026, but the 9 already
+    stored stayed: every enrichment only fills EMPTY photos.
+    """
+
+    def responder(sql, params=None):
+        flat = " ".join(sql.split())
+        return [_SPASIC] if "/players/stance/" in flat + str(params) else []
+
+    conn = fakedb.Connection(responder)
+    datos = dqc.collect(conn)
+
+    assert datos["cara_con_foto_de_pie"] == [
+        {"id": 9104, "name": "Marina Spasić", "headshot_url": _SPASIC[2]}
+    ]
+    assert dqc.has_critical(datos) is True
+    md = dqc._render_markdown(datos)
+    assert "Marina Spasić" in md and "9104" in md
+    assert fakedb.mutating_statements(conn) == []
+
+
+def test_sin_fotos_de_pie_no_alarma(fakedb):
+    conn = fakedb.Connection(_responder())
+    datos = dqc.collect(conn)
+    assert datos["cara_con_foto_de_pie"] == []
+    assert dqc.has_critical(datos) is False
+    assert "toda foto de cara es de cara" in dqc._render_markdown(datos)

@@ -15,6 +15,8 @@ something is actually wrong:
     the bonus run; the 1105 was still 'upcoming' the day after, 6-dic-2026).
   - CRITICAL: a ufc.com numbered slug ('ufc-N') whose name lacks "UFC N" — the
     phantom of Issue #155 (event 1102, slug 'ufc-176', «UFC: TBD vs. TBD»).
+  - CRITICAL: an ESPN standing pose stored as a fighter's headshot — a tiny
+    full-length figure where the face goes (Marina Spasic, 14-dic-2026).
   - INFO: fighter names shared by 2+ rows. Usually real homonyms, occasionally a
     dedup miss (merge_duplicate_fighters territory) — surfaced, not alarmed on.
 
@@ -304,8 +306,32 @@ def _mirrored_scorecards(connection) -> list[dict]:
         ]
 
 
+def _cara_con_foto_de_pie(connection) -> list[dict]:
+    """Fighters whose headshot_url is an ESPN standing pose, not a portrait.
+
+    espn.py rejects them since 28-ago-2026, but whatever was stored before (or
+    slips in through another path) stays for good: every enrichment only fills
+    EMPTY photos. On the site it is a tiny full-length figure among busts. The
+    fix is the same URL with /players/full/<id>.png, once ESPN publishes it.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT f.id, f.name, f.headshot_url
+            FROM fighters f
+            WHERE position('/players/stance/' in f.headshot_url) > 0
+            ORDER BY f.id
+            """
+        )
+        return [
+            {"id": int(r[0]), "name": str(r[1]), "headshot_url": str(r[2])}
+            for r in cursor.fetchall()
+        ]
+
+
 def _collect_raw(connection) -> dict:
     return {
+        "cara_con_foto_de_pie": _cara_con_foto_de_pie(connection),
         "duplicate_rank_positions": _duplicate_rank_positions(connection),
         "upcoming_without_bouts": _upcoming_without_bouts(connection),
         "upcoming_caducados": _upcoming_caducados(connection),
@@ -341,6 +367,8 @@ def has_critical(data: dict) -> bool:
         or bool(data.get("upcoming_caducados"))
         # Un evento fantasma como el 1102 del Issue #155.
         or bool(data.get("slug_numerado_incoherente"))
+        # Una figura entera diminuta donde va la cara (Spasic, 14-dic-2026).
+        or bool(data.get("cara_con_foto_de_pie"))
     )
 
 
@@ -465,6 +493,20 @@ def _render_markdown(data: dict) -> str:
             )
         if len(espejadas) > 50:
             lines.append(f"- … y {len(espejadas) - 50} más")
+    de_pie = data.get("cara_con_foto_de_pie", [])
+    lines += [
+        "",
+        f"## 🧍 Foto de pie guardada como foto de cara ({len(de_pie)}) — CRÍTICO",
+        "",
+        "> La web la encoge en el hueco de la cara. Si ESPN ya tiene la buena,",
+        "> es la misma dirección con `/players/full/<número>.png`.",
+        "",
+    ]
+    if not de_pie:
+        lines.append("_Ninguna: toda foto de cara es de cara._")
+    else:
+        for f in de_pie:
+            lines.append(f"- **{f['name']}** (id={f['id']}) {f['headshot_url']}")
     lines += [
         "",
         f"## 👥 Nombres de luchador duplicados ({len(dup_names)}) — informativo",
