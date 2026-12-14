@@ -26,6 +26,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from scripts.live_sentinel import (
     EVENTOS_SQL,
     HORAS_DE_GRACIA_TRAS_EL_ESTELAR,
@@ -184,6 +186,52 @@ def test_el_1087_no_se_planifica_por_event_date():
     )
     assert plan is not None
     assert plan.arranque == _t("2026-08-08T19:45")
+
+
+# ------------------ el centinela cada hora en punto, con reloj simulado (sola-2)
+#
+# Desde el 14-dic-2026 lo lanza el despertador en el minuto 0 de cada hora. La
+# velada es la 1104: estelar el 17-ene-2027 a las 01:00Z y sin prelims en la base.
+
+ESTELAR_1104 = _t("2027-01-17T01:00")
+
+
+def _centinela(ahora: str, prelims: datetime | None = None):
+    return plan_de_arranque(
+        ancla=ancla_de_evento(None, prelims, ESTELAR_1104),
+        start_time=ESTELAR_1104,
+        ahora=_t(ahora),
+        lookahead_horas=5,
+    )
+
+
+@pytest.mark.parametrize("hora", [16, 17, 18, 19, 20])
+def test_1104_sin_prelims_arranca_a_las_2045(hora):
+    plan = _centinela(f"2027-01-16T{hora}:00")
+    assert plan is not None
+    assert plan.arranque == _t("2027-01-16T20:45")
+    assert plan.minutos_a + plan.minutos_b == 480  # hasta las 04:45Z
+
+
+@pytest.mark.parametrize("hora", [17, 18, 19, 20, 21])
+def test_1104_prelims_22Z_arranca_a_las_2145(hora):
+    plan = _centinela(f"2027-01-16T{hora}:00", prelims=_t("2027-01-16T22:00"))
+    assert plan is not None
+    assert plan.arranque == _t("2027-01-16T21:45")
+    assert plan.minutos_a + plan.minutos_b == 420  # el mismo final
+
+
+def test_1104_a_las_15Z_nadie_duerme():
+    """Seis horas antes sale en verde: ningun centinela duerme de mas."""
+    assert _centinela("2027-01-16T15:00") is None
+    assert _centinela("2027-01-12T20:00") is None
+
+
+def test_1104_05Z_domingo_no_relanza():
+    """A y B acaban a las 04:45Z y el disparo de las 05:00Z llega pasado el
+    limite: aunque quedase un combate sin resultado, no hay segundo A+B. (12 s
+    es lo que tarda el job en leer el plan, medido el 12-dic.)"""
+    assert _centinela("2027-01-17T05:00:12") is None
 
 
 # ------------------------------------------- la velada que YA se ha peleado

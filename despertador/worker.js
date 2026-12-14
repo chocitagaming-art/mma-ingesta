@@ -19,6 +19,12 @@
 //                           the 60 of its cron, which still runs, late.
 //   - refresh-bonuses.yml   Monday 08:00Z.
 //   - refresh-odds.yml      every day 12:00Z.
+//   Since 14-dic-2026 (sola-2), every hour of every day:
+//   - live-sentinel.yml     at :00. It reads the DB and decides by itself: no
+//                           card within 5 h, it ends green in seconds.
+//   - live-watchdog.yml     at :40, never in the sentinel's slot. The first live
+//                           samples arrive up to 17 min after the card starts, so
+//                           at :20 it would raise false alarms.
 // They all accept a dispatch without inputs, and have `concurrency` with
 // cancel-in-progress: false, so a late GitHub cron on top of a dispatch is one
 // more idempotent pass. ACCEPTED (Codex, 9-dic): they keep GitHub's default of
@@ -28,14 +34,18 @@
 // `gh run list -w refresh-upcoming.yml`: if so, launch the manual one again
 // once the group is idle. Never launch a forced one around 06:00Z.
 //
-// NOT THE SENTINEL (yet): waking live-sentinel.yml every hour was the first
-// design (a0e8711). Codex (9-dic-2026) pointed at a race that already exists
-// with GitHub's own cron: the sentinel counts the live runs and dispatches the
-// loop in two separate steps, so a relay queued in between can be displaced
-// (the 11-jul-2026 trap). Waking it 24 times a day multiplies that window, so
-// it stays out until that race is closed (B90 territory). Until then, on fight
-// night the sentinel is launched by hand if none is running (OPERACIONES §5).
-// The Worker NEVER dispatches live-event-loop.yml or capture-live-samples.yml.
+// THE SENTINEL WAS VETOED UNTIL 14-DIC-2026. It counts the live runs and then
+// dispatches the loop, in two separate steps. With GitHub's default queue of one,
+// a relay queued in between was CANCELLED (the 11-jul-2026 trap), and waking the
+// sentinel 24 times a day multiplied that window (Codex, 9-dic-2026). Since that
+// day the loop and the capture have `queue: max`: an extra dispatch waits in line
+// and the race costs, at worst, a spare loop. DO NOT deploy the sentinel here
+// against a main without that `queue: max`.
+// While one sentinel sleeps, the hourly ones replace each other in its queue and
+// show as "cancelled". Normal: notify-on-failure.yml does not report those.
+//
+// The Worker does NOT compute when a card starts and NEVER dispatches
+// live-event-loop.yml or capture-live-samples.yml: that is the sentinel's job.
 //
 // SECRET: GITHUB_DISPATCH_TOKEN, a fine-grained token limited to the
 // mma-ingesta repo with "Actions: read and write" and nothing else, stored with
@@ -58,9 +68,12 @@ const CONSOLIDAR = "consolidate-results.yml";
 const ARBITROS = "refresh-officials.yml";
 const BONUS = "refresh-bonuses.yml";
 const CUOTAS = "refresh-odds.yml";
+const CENTINELA = "live-sentinel.yml";
+const VIGILANTE = "live-watchdog.yml";
 
 // Whitelist: dispararWorkflow refuses anything that is not here.
 export const PERMITIDOS = Object.freeze([
+  CENTINELA, VIGILANTE,
   CARTELERA, CAREOS, PESAJES, RESULTADOS, CONSOLIDAR, ARBITROS, BONUS, CUOTAS,
 ]);
 
@@ -114,6 +127,8 @@ export function planDeDisparos(fecha) {
   const dia = fecha.getUTCDay();
   const hora = fecha.getUTCHours();
   const plan = [];
+  if (primeraDeLaHora) plan.push(CENTINELA);
+  if (fecha.getUTCMinutes() >= 40) plan.push(VIGILANTE);
   if (primeraDeLaHora && hora === HORA_CARTELERA) plan.push(CARTELERA);
   if (enVentanaDeVelada(fecha)) {
     plan.push(CAREOS);

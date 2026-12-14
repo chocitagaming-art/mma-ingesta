@@ -714,15 +714,15 @@ def test_un_ensayo_del_bucle_no_escribe_en_la_base():
 # renombra un workflow, o le pone un input obligatorio, el Worker empieza a
 # recibir 404 o 422 y nadie se entera hasta que falta una cartelera o un careo.
 # Y nunca puede nombrar al bucle ni a la captura: eso solo lo decide el
-# centinela, despues de mirar si ya hay uno vivo. El centinela tampoco, de
-# momento: su cuenta de vivos y su dispatch van en dos pasos (Codex, 9-dic) y
-# despertarlo cada hora multiplicaria esa carrera.
+# centinela, despues de mirar si ya hay uno vivo. Al centinela y al vigilante si
+# los lanza, cada hora, desde el 14-dic-2026: Codex lo veto el 9-dic porque
+# cuentan los vivos y lanzan en dos pasos, y con la cola de uno esa carrera podia
+# costar el relevo. Con `queue: max` (seccion 7) solo deja un bucle de mas.
 
 WORKER = RAIZ / "despertador" / "worker.js"
 NUNCA_DESDE_FUERA = {
     "live-event-loop.yml",
     "capture-live-samples.yml",
-    "live-sentinel.yml",
 }
 # Con su grupo de concurrencia FIJO: un grupo que dependa del evento (p. ej.
 # github.event_name) separaria el despertar de su cron y correrian a la vez.
@@ -735,6 +735,8 @@ LO_QUE_DESPIERTA = {
     "refresh-officials.yml": "refresh-officials",
     "refresh-bonuses.yml": "refresh-bonuses",
     "refresh-odds.yml": "refresh-odds",
+    "live-sentinel.yml": "live-sentinel",
+    "live-watchdog.yml": "live-watchdog",
 }
 
 
@@ -751,15 +753,35 @@ def test_el_despertador_nombra_justo_sus_workflows():
     assert _workflows_que_nombra_el_worker() == set(LO_QUE_DESPIERTA)
 
 
-def test_el_despertador_nunca_nombra_al_bucle_la_captura_ni_el_centinela():
+def test_el_despertador_nunca_nombra_al_bucle_ni_la_captura():
     prohibidos = _workflows_que_nombra_el_worker() & NUNCA_DESDE_FUERA
     assert not prohibidos, (
         f"despertador/worker.js nombra {sorted(prohibidos)}. El bucle y la "
         "captura solo los lanza el centinela, tras contar los vivos: un "
-        "dispatch de fuera EXPULSA al relevo en cola (11-jul-2026). Y el "
-        "centinela cuenta y lanza en dos pasos: no se despierta desde fuera "
-        "hasta cerrar esa carrera."
+        "dispatch a ciegas dejaria horas de bucle de mas."
     )
+
+
+@pytest.mark.parametrize("fichero", CON_GUARD, ids=lambda f: f.name)
+def test_el_centinela_y_el_vigilante_hacen_lo_mismo_lanzados_que_por_cron(
+    fichero: Path,
+):
+    """El despertador los lanza cada hora de cada dia sin inputs. Si un paso
+    mirase el evento, o un valor por defecto fuera otro, se portarian distinto
+    que por su cron: p. ej. un lookahead mayor de 5 dormiria de mas."""
+    codigo = "\n".join(
+        linea
+        for linea in fichero.read_text(encoding="utf-8").splitlines()
+        if not linea.lstrip().startswith("#")
+    )
+    assert "github.event" not in codigo  # event_name included
+    datos = _yaml(fichero)
+    entradas = datos.get("on", datos.get(True))["workflow_dispatch"]["inputs"]
+    assert entradas["dry_run"]["default"] is False
+    if fichero == SENTINEL:
+        assert entradas["lookahead_hours"]["default"] == "5"
+    else:
+        assert entradas["simular_estado"]["default"] == ""
 
 
 @pytest.mark.parametrize("workflow", sorted(LO_QUE_DESPIERTA))

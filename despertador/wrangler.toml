@@ -16,6 +16,7 @@
 #      npx wrangler deploy
 #   3. Un solo Cron Trigger (72 huecos al dia).
 #   `git push` NO despliega esto: tras cambiar worker.js, `npx wrangler deploy`.
+#   El centinela no se despliega hasta que `queue: max` este en main (worker.js).
 #   Desplegado el 9-dic-2026 (`npx wrangler deployments list`), token mma-despertador de
 #   chocitagaming-art: caduca el 9-mar-2027. Antes, otro token y `secret put`.
 #
@@ -23,6 +24,7 @@
 #   - Cada dia: `gh run list -R chocitagaming-art/mma-ingesta -w refresh-upcoming.yml`
 #     con un run event=workflow_dispatch hacia las 06:00Z y, detras,
 #     `-w refresh-previews.yml` con event=workflow_run.
+#   - Cada hora: live-sentinel.yml en punto y live-watchdog.yml al :40.
 #   - Viernes de velada desde las 16:00Z: refresh-faceoffs.yml cada 20 min y
 #     refresh-weighins.yml cada hora, event=workflow_dispatch.
 #   - Fin de semana: live-results.yml cada 20 min (sab 00:00Z a dom 08:40Z),

@@ -37,6 +37,13 @@ on:
   # de 5 h y la velada se pierde. Pidiendo cada hora, el peor caso sigue
   # cayendo dentro. Sale gratis: sin velada el run muere en verde en segundos.
   #
+  # DESDE DICIEMBRE DE 2026 LO LANZA EL DESPERTADOR (despertador/worker.js, sola-2):
+  # un workflow_dispatch sin inputs en el minuto 0 de cada hora, porque GitHub
+  # sirve este cron de 1 a 3 veces al dia (medido en diciembre). El cron se queda
+  # de respaldo. Los dos hacen lo mismo: ningun paso mira el evento, y los
+  # valores por defecto de los inputs son los del cron. Lo fija
+  # tests/test_workflow_guards.py.
+  #
   # NO subir `lookahead_hours` de 5: live_sentinel.py acota el sueno a
   # SUENO_MAXIMO_MINUTOS = 300, asi que con mas lookahead el centinela
   # despertaria antes de tiempo y lanzaria el bucle demasiado pronto.

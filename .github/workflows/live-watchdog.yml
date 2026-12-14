@@ -30,6 +30,13 @@ name: Watchdog del directo
 # POR QUE AL MINUTO 20: para no coincidir con el centinela (en punto). Si los
 # dos miraran a la vez, el guard anti-duplicado del watchdog podria no ver aun
 # el run que el centinela acaba de encolar.
+#
+# DESDE DICIEMBRE DE 2026 LO LANZA EL DESPERTADOR AL :40 DE CADA HORA
+# (despertador/worker.js, sola-2), porque GitHub sirve este cron pocas veces al
+# dia; el cron se queda de respaldo. Al :40 y no al :20 porque las primeras
+# muestras llegan hasta 17 min despues del primer combate (medido en 14 veladas):
+# al :20 daria un CAIDO falso. Uno falso no relanza nada (el guard ve el bucle
+# vivo), pero manda un correo.
 
 on:
   schedule:
