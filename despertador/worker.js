@@ -22,9 +22,9 @@
 //   Since 14-dic-2026 (sola-2), every hour of every day:
 //   - live-sentinel.yml     at :00. It reads the DB and decides by itself: no
 //                           card within 5 h, it ends green in seconds.
-//   - live-watchdog.yml     at :40, never in the sentinel's slot. The first live
-//                           samples arrive up to 17 min after the card starts, so
-//                           at :20 it would raise false alarms.
+//   - live-watchdog.yml     at :40, never in the sentinel's slot. A card that has
+//                           just started has no live samples yet: the watchdog
+//                           itself allows for that, whatever the minute.
 // They all accept a dispatch without inputs, and have `concurrency` with
 // cancel-in-progress: false, so a late GitHub cron on top of a dispatch is one
 // more idempotent pass. ACCEPTED (Codex, 9-dic): they keep GitHub's default of

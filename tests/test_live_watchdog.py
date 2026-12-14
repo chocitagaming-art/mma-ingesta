@@ -129,13 +129,12 @@ def test_un_bucle_vivo_que_no_graba_sigue_siendo_un_caido():
     con eso ganaba un efecto secundario que parecia un regalo: el unico CAIDO de
     la historia del watchdog (run 31909928211, siete minutos despues del ancla,
     cuando el escritor tiene PROHIBIDO guardar muestras hasta la campana del
-    asalto 1) pasaba a OK.
+    asalto 1) pasaba a OK. (Desde el 14-dic-2026 ese caso es OK por la gracia de
+    arranque, que se acaba a los 25 min y no abre el agujero de abajo.)
 
     El precio era perder la deteccion de "el bucle vive pero no graba": un bucle
     sano al que ESPN deja de listarle el evento late cada minuto con cero
-    muestras, y hasta entonces eso era CAIDO. Se prefiere el falso positivo de
-    los paseillos —que cuesta UN correo, porque el guard bloquea el disparo con
-    el bucle vivo— antes que un agujero de deteccion la noche de la velada."""
+    muestras, y hasta entonces eso era CAIDO."""
     assert estado_de_velada(
         muestras_recientes=0, combates_activos=12, combates_resueltos=0, latido_min=0.7
     ) == "CAIDO"
@@ -240,6 +239,78 @@ def test_el_latido_no_cambia_el_criterio_de_disparo():
                 "el latido se ha colado en la condicion de un disparo: "
                 f"{linea.strip()}"
             )
+
+
+# ------------------------------------------------- la gracia del arranque
+#
+# Las primeras muestras llegan hasta 16 min 36 s despues del ancla (medido en 14
+# veladas). Un CAIDO antes de eso es un correo falso.
+
+
+def _al_empezar(minutos: float, **cambios) -> str:
+    datos = dict(
+        muestras_recientes=0, combates_activos=13, combates_resueltos=0,
+        latido_min=0.7, minutos_desde_el_ancla=minutos,
+    )
+    return estado_de_velada(**{**datos, **cambios})
+
+
+def test_al_empezar_sin_muestras_pero_con_latido_no_es_un_caido():
+    assert _al_empezar(7) == "OK"  # el falso de la noche del UFC 330
+    assert _al_empezar(10) == "OK"  # velada a y media, pasada del :40
+    assert _al_empezar(20) == "OK"  # velada en punto, cron de GitHub del :20
+
+
+def test_la_gracia_se_acaba():
+    assert _al_empezar(26) == "CAIDO"
+    assert _al_empezar(40) == "CAIDO"  # velada en punto, pasada del :40
+
+
+def test_la_gracia_no_tapa_un_bucle_que_no_se_ha_lanzado():
+    """El bucle late desde 13 min ANTES del ancla. Si al empezar no late, no es
+    que falten muestras: es que no hay bucle, y eso no espera."""
+    assert _al_empezar(5, latido_min=7 * 24 * 60.0) == "CAIDO"
+
+
+def test_la_gracia_se_mide_desde_el_ancla_de_la_velada(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from scripts import live_watchdog
+
+    def estado(hace: timedelta) -> str:
+        ancla = datetime.now(timezone.utc) - hace
+
+        class Base:
+            def cursor(self):
+                return self
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def execute(self, *_):
+                pass
+
+            def fetchall(self):
+                return [(1104, "UFC", ancla, 13, 0, 0)]
+
+            def fetchone(self):
+                return (0.7,)
+
+            def set_session(self, **_):
+                pass
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(live_watchdog.psycopg2, "connect", lambda _dsn: Base())
+        (velada,) = live_watchdog._veladas_en_marcha("dsn")
+        return velada["estado"]
+
+    assert estado(timedelta(minutes=10)) == "OK"
+    assert estado(timedelta(minutes=40)) == "CAIDO"
 
 
 # --------------------------------- que veladas se vigilan (migracion 028)

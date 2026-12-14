@@ -57,6 +57,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from datetime import datetime, timezone
 
 import psycopg2
 
@@ -97,9 +98,19 @@ VENTANA_MINUTOS = 45
 # cron se sirve con 88 min de media— y si compra falsos positivos.
 UMBRAL_LATIDO_MINUTOS = 15
 
+# LA GRACIA DEL ARRANQUE, contada desde el ancla de la velada. El bucle no guarda
+# muestras hasta la campana del primer asalto, y la primera ha llegado hasta
+# 16 min 36 s despues del ancla (medido en 14 veladas, 14-dic-2026). Hasta
+# entonces «cero muestras» no dice nada. Va con el ancla y no con el minuto del
+# reloj: al :20 sigue pasando el cron de GitHub, y una velada que empieza a y
+# media recibe la pasada del :40 a los 10 min. Solo perdona la falta de muestras:
+# un latido rancio sigue siendo CAIDO desde el primer minuto.
+GRACIA_DE_ARRANQUE_MINUTOS = 25
+
 # Cuanto se estira la ventana de vigilancia tras el comienzo del estelar. Una
 # cartelera numerada larga ronda las 4 h desde el estelar; con 5 se cubre la
-# sobremesa de las entrevistas sin quedarse vigilando toda la noche.
+# sobremesa de las entrevistas sin quedarse vigilando toda la noche. Por encima
+# de live_sentinel.MINUTOS_DE_GRACIA_TRAS_EL_ESTELAR: este es la ultima red.
 HORAS_TRAS_EL_ESTELAR = 5
 
 # Misma ancla que el centinela (live_sentinel.ancla_de_evento): el principio de
@@ -142,6 +153,7 @@ def estado_de_velada(
     combates_activos: int,
     combates_resueltos: int,
     latido_min: float | None = None,
+    minutos_desde_el_ancla: float | None = None,
 ) -> str:
     """'OK' | 'CAIDO' | 'TERMINADA' para una velada que ya ha empezado.
 
@@ -186,11 +198,17 @@ def estado_de_velada(
     #
     # Asi, cada criterio tapa lo que el otro no ve:
     #   latido rancio + muestras   -> CAIDO   (bucle muerto, escribe el respaldo)
-    #   latido fresco + 0 muestras -> CAIDO   (vive pero no graba)
+    #   latido fresco + 0 muestras -> CAIDO   (vive pero no graba), salvo en la
+    #                                 gracia del arranque: aun no puede haberlas
     #   latido fresco + muestras   -> OK
     # Y sin fila de latido se decide como toda la vida.
     if latido_min is not None and latido_min > UMBRAL_LATIDO_MINUTOS:
         return "CAIDO"
+    if (
+        minutos_desde_el_ancla is not None
+        and minutos_desde_el_ancla < GRACIA_DE_ARRANQUE_MINUTOS
+    ):
+        return "OK"
     return "OK" if muestras_recientes > 0 else "CAIDO"
 
 
@@ -218,8 +236,10 @@ def _veladas_en_marcha(dsn: str) -> list[dict]:
 
     latido_min = float(fila_latido[0]) if fila_latido and fila_latido[0] is not None else None
 
+    ahora = datetime.now(timezone.utc)
     veladas = []
     for id_, nombre, ancla, activos, resueltos, muestras in filas:
+        desde_el_ancla = (ahora - ancla).total_seconds() / 60
         veladas.append(
             {
                 "event_id": id_,
@@ -232,7 +252,9 @@ def _veladas_en_marcha(dsn: str) -> list[dict]:
                 # manana tiene que dejar distinguir de un vistazo "el bucle no
                 # late" de "late pero no entra dato".
                 "latido_min": round(latido_min, 1) if latido_min is not None else None,
-                "estado": estado_de_velada(muestras, activos, resueltos, latido_min),
+                "estado": estado_de_velada(
+                    muestras, activos, resueltos, latido_min, desde_el_ancla
+                ),
             }
         )
     return veladas

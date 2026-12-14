@@ -28,9 +28,10 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from scripts import live_sentinel
 from scripts.live_sentinel import (
     EVENTOS_SQL,
-    HORAS_DE_GRACIA_TRAS_EL_ESTELAR,
+    MINUTOS_DE_GRACIA_TRAS_EL_ESTELAR,
     ancla_de_evento,
     hay_algo_que_grabar,
     plan_de_arranque,
@@ -145,11 +146,11 @@ def test_si_el_ancla_ya_paso_se_dispara_YA_sin_dormir():
 
 
 def test_no_se_despierta_por_una_velada_ya_terminada():
-    # 4 h despues del estelar la velada esta muerta: no tiene sentido grabar.
+    # 5 h despues del estelar la velada esta muerta: no tiene sentido grabar.
     plan = plan_de_arranque(
         ancla=_t("2026-08-01T14:00"),
         start_time=_t("2026-08-01T17:00"),
-        ahora=_t("2026-08-01T21:30"),
+        ahora=_t("2026-08-01T22:00"),
         lookahead_horas=5,
     )
     assert plan is None
@@ -227,11 +228,109 @@ def test_1104_a_las_15Z_nadie_duerme():
     assert _centinela("2027-01-12T20:00") is None
 
 
-def test_1104_05Z_domingo_no_relanza():
-    """A y B acaban a las 04:45Z y el disparo de las 05:00Z llega pasado el
-    limite: aunque quedase un combate sin resultado, no hay segundo A+B. (12 s
-    es lo que tarda el job en leer el plan, medido el 12-dic.)"""
-    assert _centinela("2027-01-17T05:00:12") is None
+class _Base:
+    """Una conexion de mentira que devuelve una sola velada."""
+
+    def __init__(self, fila):
+        self.fila, self.consulta = fila, ""
+
+    def cursor(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def execute(self, sql, *_):
+        self.consulta = sql
+
+    def fetchall(self):
+        return [self.fila]
+
+    def set_session(self, **_):
+        pass
+
+    def close(self):
+        pass
+
+
+def _centinela_con_base(monkeypatch, ahora, *, estelar, activos, resueltos):
+    """`_proximo_evento` entero, con su SQL y su filtro de combates."""
+
+    class Reloj(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return ahora
+
+    base = _Base((1104, "UFC", None, None, estelar, activos, resueltos))
+    monkeypatch.setattr(live_sentinel, "datetime", Reloj)
+    monkeypatch.setattr(live_sentinel.psycopg2, "connect", lambda _dsn: base)
+    encontrado = live_sentinel._proximo_evento("dsn", 5)
+    # El limite tambien esta en el SQL: si fuese mas corto, la base no
+    # devolveria la velada aunque Python la quisiera.
+    assert f"'{MINUTOS_DE_GRACIA_TRAS_EL_ESTELAR} minutes'" in base.consulta
+    return encontrado[1] if encontrado else None
+
+
+# A y B acaban 3 h 45 despues del estelar. 12 s es lo que tarda el job en leer el
+# plan, medido el 12-dic.
+
+
+def test_1104_05Z_domingo_todo_resuelto_no_relanza(monkeypatch):
+    assert _centinela_con_base(
+        monkeypatch, _t("2027-01-17T05:00:12"),
+        estelar=ESTELAR_1104, activos=13, resueltos=13,
+    ) is None
+
+
+def test_1104_05Z_domingo_con_un_combate_pendiente_relanza(monkeypatch):
+    plan = _centinela_con_base(
+        monkeypatch, _t("2027-01-17T05:00:12"),
+        estelar=ESTELAR_1104, activos=13, resueltos=12,
+    )
+    assert plan is not None
+    assert plan.dormir_segundos == 0
+
+
+def test_ufc_334_el_disparo_de_las_06Z_relanza(monkeypatch):
+    """EL CASO REAL del 14-nov-2026: estelar 02:00Z, ultima pasada del bucle a las
+    05:47Z y un combate aun sin resultado."""
+    assert _centinela_con_base(
+        monkeypatch, _t("2026-11-15T06:00:12"),
+        estelar=_t("2026-11-15T02:00"), activos=13, resueltos=12,
+    ) is not None
+
+
+@pytest.mark.parametrize("minuto", range(0, 60, 5))
+def test_una_velada_larga_se_relanza_una_vez_y_no_toda_la_noche(monkeypatch, minuto):
+    """Sea cual sea el minuto del estelar, tras morir B hay UN disparo en punto
+    que relanza, y lo relanzado acaba antes de 7 h. B muere a las 3 h 45 y pico:
+    el 14-nov la ultima pasada fue a las 3 h 47."""
+    estelar = ESTELAR_1104 + timedelta(minutes=minuto)
+    vivo_hasta = estelar + timedelta(hours=3, minutes=50)
+    planes = []
+    for hora in range(4, 16):
+        ahora = _t(f"2027-01-17T{hora:02d}:00:56")
+        if ahora <= vivo_hasta:
+            continue  # hay un bucle vivo: lo para el recuento, no el plan
+        plan = _centinela_con_base(
+            monkeypatch, ahora, estelar=estelar, activos=13, resueltos=12,
+        )
+        if plan is not None:
+            planes.append(plan)
+            vivo_hasta = ahora + timedelta(minutes=plan.minutos_a + plan.minutos_b)
+    assert len(planes) == 1
+    assert vivo_hasta <= estelar + timedelta(hours=7)
+
+
+def test_el_vigilante_mira_hasta_mas_tarde_que_el_centinela():
+    """Es la ultima red: si el limite del centinela lo pasara, un relanzamiento
+    que fallase no lo veria nadie."""
+    from scripts.live_watchdog import HORAS_TRAS_EL_ESTELAR
+
+    assert HORAS_TRAS_EL_ESTELAR * 60 > MINUTOS_DE_GRACIA_TRAS_EL_ESTELAR
 
 
 # ------------------------------------------- la velada que YA se ha peleado
@@ -243,7 +342,7 @@ def test_una_velada_con_todos_los_resultados_no_se_graba():
     El 1063 termino a las ~19:40Z y seguia en status 'upcoming' (el flip a
     'completed' lo hace refresh-upcoming al dia siguiente, y con razon: guarda
     en `event_date < CURRENT_DATE` para no cerrar un evento que aun no ha
-    ocurrido). Como el guard de gracia mira `start_time + 4 h` = 21:00Z, el
+    ocurrido). Como el guard de gracia miraba `start_time + 4 h` = 21:00Z, el
     centinela daba la velada por viva y planeaba arrancar el bucle con
     `dormir_segundos = 0`: cuatro workflows disparados sobre una velada
     terminada, escribiendo sobre resultados ya cerrados.
@@ -251,6 +350,15 @@ def test_una_velada_con_todos_los_resultados_no_se_graba():
     La hora no basta para saber si una velada sigue viva. El dato, si.
     """
     assert hay_algo_que_grabar(combates_activos=14, combates_resueltos=14) is False
+
+
+def test_alargar_la_gracia_no_revive_el_fallo_del_1_ago(monkeypatch):
+    """El mismo caso, a su hora, con la gracia de hoy (que es mas larga)."""
+    for hora in ("20:36", "21:00", "21:40"):
+        assert _centinela_con_base(
+            monkeypatch, _t(f"2026-08-01T{hora}"),
+            estelar=_t("2026-08-01T17:00"), activos=14, resueltos=14,
+        ) is None
 
 
 def test_una_velada_a_medias_si_se_graba():
@@ -304,7 +412,7 @@ def test_la_plantilla_de_porcentaje_sigue_entera():
 
     Al meter el predicado, EVENTOS_SQL dejo de ser un string normal y paso a ser
     un f-string — pero SIGUE usandose como plantilla de `%`:
-    `EVENTOS_SQL % HORAS_DE_GRACIA_TRAS_EL_ESTELAR` en `_leer_eventos`. Los dos
+    `EVENTOS_SQL % MINUTOS_DE_GRACIA_TRAS_EL_ESTELAR` en `_proximo_evento`. Los dos
     mecanismos conviven mientras nadie meta un `%` literal en lo que se
     interpola; en cuanto alguien lo haga, el `%` de aqui abajo lanza ValueError
     y el centinela muere ANTES de mirar si hay velada. Un `%s` de mas tampoco
@@ -313,11 +421,11 @@ def test_la_plantilla_de_porcentaje_sigue_entera():
     Que el test consiga formatear ya es media prueba. Lo demas es comprobar que
     el hueco se ha rellenado de verdad y que no ha quedado ninguno suelto.
     """
-    sql = EVENTOS_SQL % HORAS_DE_GRACIA_TRAS_EL_ESTELAR
+    sql = EVENTOS_SQL % MINUTOS_DE_GRACIA_TRAS_EL_ESTELAR
 
     assert "%s" not in sql, "ha quedado un hueco de plantilla sin rellenar"
     assert "%" not in sql, f"queda un % suelto en la consulta:\n{sql}"
-    assert f"interval '{HORAS_DE_GRACIA_TRAS_EL_ESTELAR} hours'" in sql
+    assert f"interval '{MINUTOS_DE_GRACIA_TRAS_EL_ESTELAR} minutes'" in sql
     # Y el predicado tiene que sobrevivir al formateo, no solo estar en la
     # plantilla: si alguien lo escribiera con un `%` dentro, aqui se veria.
     assert "tier NOT IN" in sql

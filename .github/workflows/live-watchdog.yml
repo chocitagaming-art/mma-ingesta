@@ -33,10 +33,11 @@ name: Watchdog del directo
 #
 # DESDE DICIEMBRE DE 2026 LO LANZA EL DESPERTADOR AL :40 DE CADA HORA
 # (despertador/worker.js, sola-2), porque GitHub sirve este cron pocas veces al
-# dia; el cron se queda de respaldo. Al :40 y no al :20 porque las primeras
-# muestras llegan hasta 17 min despues del primer combate (medido en 14 veladas):
-# al :20 daria un CAIDO falso. Uno falso no relanza nada (el guard ve el bucle
-# vivo), pero manda un correo.
+# dia; el cron se queda de respaldo. Las primeras muestras llegan hasta 17 min
+# despues del ancla (medido en 14 veladas): mirar antes daba un CAIDO falso, que
+# no relanza nada pero manda un correo. Lo evita GRACIA_DE_ARRANQUE_MINUTOS, en
+# scripts/live_watchdog.py, y no el minuto: este cron sigue pasando al :20 y hay
+# veladas que empiezan a y media.
 
 on:
   schedule:
