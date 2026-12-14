@@ -8,7 +8,7 @@ challenge page.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
@@ -69,20 +69,30 @@ def test_events_index_parses(index_records):
     )
 
 
+def latest_fought_event(records, today: date):
+    """The newest index row whose card is surely over, or None.
+
+    Neither today's nor yesterday's: Friday's run can arrive on Saturday, before
+    the card (Issue #162), and at 01:00Z on Sunday Saturday's is being fought.
+    """
+    return next(
+        (
+            r for r in records
+            if r.event.event_date is not None
+            and r.event.event_date < today - timedelta(days=1)
+        ),
+        None,
+    )
+
+
 @pytest.fixture(scope="module")
 def recent_event(index_records, ufcstats_client, retry_fetch):
     _, records = index_records
-    # The index's first row can be the NEXT (not yet fought) event; pick the
-    # most recent event that has already happened so results/corners exist.
-    completed = [
-        r for r in records
-        if r.event.event_date is not None and r.event.event_date <= date.today()
-    ]
-    if not completed:
+    recent = latest_fought_event(records, date.today())
+    if recent is None:
         pytest.skip(
             "index parsed no completed event; test_events_index_parses reports it"
         )
-    recent = completed[0]
     detail = retry_fetch(
         f"GET {recent.detail_url}",
         lambda: ufcstats_client.fetch(recent.detail_url),
