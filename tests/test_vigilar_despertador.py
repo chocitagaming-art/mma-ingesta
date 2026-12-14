@@ -225,6 +225,7 @@ class _Gh:
 
     def __init__(self, runs: dict, abiertos: dict[str, int]):
         self.runs, self.abiertos = runs, abiertos
+        self.titulo = lambda _d: "Live sentinel (arranca el directo solo)"
         self.creados: dict[str, str] = {}
         self.cerrados: list[int] = []
 
@@ -234,7 +235,8 @@ class _Gh:
             if self.runs[workflow] is None:
                 raise subprocess.CalledProcessError(1, "gh", stderr="HTTP 502")
             return json.dumps({"workflow_runs": [
-                {"created_at": f"{d:%Y-%m-%dT%H:%M:%SZ}"} for d in self.runs[workflow]
+                {"created_at": f"{d:%Y-%m-%dT%H:%M:%SZ}", "display_title": self.titulo(d)}
+                for d in self.runs[workflow]
             ]})
         if args[:2] == ("issue", "list"):
             return json.dumps([{"title": t, "number": n} for t, n in self.abiertos.items()])
@@ -246,8 +248,12 @@ class _Gh:
         return ""
 
 
-def _pasada(monkeypatch, runs, abiertos=None, *args, desplegado=HACE_DIAS) -> tuple[_Gh, int]:
+def _pasada(
+    monkeypatch, runs, abiertos=None, *args, desplegado=HACE_DIAS, titulo=None
+) -> tuple[_Gh, int]:
     gh = _Gh(runs, abiertos or {})
+    if titulo:
+        gh.titulo = titulo
 
     class Reloj(datetime):
         @classmethod
@@ -281,6 +287,20 @@ def test_el_ensayo_abre_el_suyo_y_no_toca_los_de_verdad(monkeypatch):
     sano = _lanzados()
     gh, codigo = _pasada(monkeypatch, sano, {CENTINELA_PARADO: 7, RENOVAR: 8}, "--fingir-parado")
     assert list(gh.creados) == [ENSAYO]
+    assert gh.cerrados == []
+    assert codigo == 1
+
+
+def test_un_ensayo_del_centinela_no_cuenta_como_latido(monkeypatch):
+    """Lanzado a las y cinco cae en los minutos del Worker, pero el titulo lo
+    delata: ni cierra el aviso de verdad ni lo retrasa."""
+    ensayo = AHORA.replace(minute=5)
+    runs = _lanzados(centinela=AHORA - timedelta(hours=9))
+    runs[CENTINELA].insert(0, ensayo)
+    gh, codigo = _pasada(
+        monkeypatch, runs, {CENTINELA_PARADO: 7},
+        titulo=lambda d: "[ENSAYO] Live sentinel" if d == ensayo else "Live sentinel",
+    )
     assert gh.cerrados == []
     assert codigo == 1
 

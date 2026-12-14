@@ -13,7 +13,8 @@ Da igual como acabara el run: mientras un centinela duerme los demas salen en
 
 COMO DISTINGUE LOS DEL WORKER de los lanzados a mano: por el minuto. Los dos son
 `workflow_dispatch` de la misma cuenta, pero el Worker siempre lanza a la misma
-hora (llegan a los 56 s). Uno a mano solo cuenta si cae en esos diez minutos.
+hora (llegan a los 56 s). Uno a mano solo cuenta si cae en esos diez minutos, y
+un ensayo (`[ENSAYO]` en el titulo del run) nunca: el Worker no lanza ensayos.
 
 SI LA API NO CONTESTA abre su propio aviso, «no se ha podido comprobar», que no
 dice «parado» ni cierra los de parado.
@@ -146,7 +147,10 @@ def leer_lanzamientos(repo: str, workflow: str) -> list[datetime] | None:
             time.sleep(10)
         try:
             runs = json.loads(_gh("api", ruta))["workflow_runs"]
-            return [datetime.fromisoformat(r["created_at"]) for r in runs]
+            return [
+                datetime.fromisoformat(r["created_at"]) for r in runs
+                if not (r.get("display_title") or "").startswith("[ENSAYO]")
+            ]
         except subprocess.CalledProcessError as e:
             print(f"{workflow}, intento {intento + 1}: {e.stderr.strip()}", file=sys.stderr)
         except (ValueError, KeyError, TypeError) as e:
