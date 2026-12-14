@@ -1,4 +1,7 @@
 name: Watchdog del directo
+# Los ensayos, marcados en el titulo: es lo unico por lo que notify-on-failure.yml
+# puede distinguirlos (los inputs no le llegan) y no abrir ni cerrar avisos.
+run-name: ${{ inputs.dry_run && '[ENSAYO] Watchdog del directo' || 'Watchdog del directo' }}
 
 # LA TERCERA RED, y la unica que se entera de un fallo MIENTRAS pasa.
 #
@@ -320,11 +323,10 @@ jobs:
         # tiene que enterarse de que su directo se cayo AUNQUE se haya
         # rescatado solo, o el fallo se vuelve invisible otra vez.
         #
-        # Un CAIDO FINGIDO no manda email: seria un simulacro indistinguible de
-        # una alarma real a las 3 de la manana. Un CAIDO de verdad si lo manda
-        # aunque el run se haya lanzado como ensayo — el `simulado` solo tapa
-        # el simulacro, nunca la alarma real.
-        if: steps.wd.outputs.estado == 'CAIDO' && steps.wd.outputs.simulado != 'true'
+        # Un ENSAYO no manda email nunca, ni con un CAIDO de verdad: tampoco
+        # rescata, asi que no es quien tiene que avisar. Eso es de la pasada de
+        # cada hora. El estado que ha visto queda en el paso de arriba.
+        if: steps.wd.outputs.estado == 'CAIDO' && inputs.dry_run != true
         run: |
           echo "Velada en marcha sin muestras en los ultimos 45 min."
           exit 1

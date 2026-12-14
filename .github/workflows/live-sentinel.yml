@@ -1,4 +1,7 @@
 name: Live sentinel (arranca el directo solo)
+# Los ensayos, marcados en el titulo: es lo unico por lo que notify-on-failure.yml
+# puede distinguirlos (los inputs no le llegan) y no abrir ni cerrar avisos.
+run-name: ${{ inputs.dry_run && '[ENSAYO] Live sentinel (arranca el directo solo)' || 'Live sentinel (arranca el directo solo)' }}
 
 # EL AGUJERO: `live-event-loop.yml` solo tiene dos crons de sabado (20:45 y
 # 00:45 UTC). De los 8 eventos futuros con hora, esos slots no cubren ni el 1063
@@ -249,8 +252,21 @@ jobs:
           # el 14-dic-2026; antes cancelaba el relevo).
           gh workflow run live-event-loop.yml -R "${{ github.repository }}" \
             -f duration_minutes="$A" -f interval_seconds=20 -f dates=""
-          gh workflow run live-event-loop.yml -R "${{ github.repository }}" \
-            -f duration_minutes="$B" -f interval_seconds=20 -f dates=""
+          # B se reintenta: sin ella, A se queda sola, los centinelas siguientes la
+          # cuentan viva y no reponen nada hasta que muere. Si GitHub acepto el
+          # primer intento y aun asi dio error, sobra un bucle: espera su turno.
+          for INTENTO in 1 2 3 4; do
+            if gh workflow run live-event-loop.yml -R "${{ github.repository }}" \
+              -f duration_minutes="$B" -f interval_seconds=20 -f dates=""; then
+              break
+            fi
+            if [ "$INTENTO" = 4 ]; then
+              echo "::error title=Centinela::Bucle A sola, sin relevo: GitHub ha rechazado B cuatro veces. Al morir A, la repone el centinela de la hora siguiente."
+              exit 1
+            fi
+            echo "B no ha entrado (intento $INTENTO de 4). Otra vez en 15 s."
+            sleep 15
+          done
 
           {
             echo "### Directo lanzado — bucle"
@@ -273,8 +289,21 @@ jobs:
           # ella la serie de la velada se pierde para siempre.
           gh workflow run capture-live-samples.yml -R "${{ github.repository }}" \
             -f duration_minutes="$A" -f interval_seconds=120 -f dates=""
-          gh workflow run capture-live-samples.yml -R "${{ github.repository }}" \
-            -f duration_minutes="$B" -f interval_seconds=120 -f dates=""
+          # B se reintenta: sin ella, A se queda sola, los centinelas siguientes la
+          # cuentan viva y no reponen nada hasta que muere. Si GitHub acepto el
+          # primer intento y aun asi dio error, sobra una captura: espera su turno.
+          for INTENTO in 1 2 3 4; do
+            if gh workflow run capture-live-samples.yml -R "${{ github.repository }}" \
+              -f duration_minutes="$B" -f interval_seconds=120 -f dates=""; then
+              break
+            fi
+            if [ "$INTENTO" = 4 ]; then
+              echo "::error title=Centinela::Captura A sola, sin relevo: GitHub ha rechazado B cuatro veces. Al morir A, la repone el centinela de la hora siguiente."
+              exit 1
+            fi
+            echo "B no ha entrado (intento $INTENTO de 4). Otra vez en 15 s."
+            sleep 15
+          done
 
           {
             echo "### Directo lanzado — captura cruda"

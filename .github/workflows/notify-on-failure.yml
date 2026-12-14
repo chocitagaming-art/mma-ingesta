@@ -164,6 +164,11 @@ jobs:
     # cancelados, y 5 son estas autocancelaciones; el sexto (30203744406,
     # 26-jul) lo paro el dueno a mano sabiendo lo que hacia.
     #
+    # LOS ENSAYOS (dry_run) TAMPOCO, ni aqui ni en `cerrar`: un ensayo en rojo no
+    # es una averia, y uno en verde cerraria el aviso de una de verdad. Los inputs
+    # no llegan a este evento, pero el titulo si: los tres workflows del directo
+    # ponen `[ENSAYO]` delante en su `run-name` (tests/test_workflow_guards.py).
+    #
     # Ojo con la sintaxis: el `!` solo es seguro porque el escalar empieza por
     # `${{`. Si una linea de un `if:` empieza por `!`, YAML lo lee como etiqueta
     # y revienta con ConstructorError.
@@ -171,7 +176,8 @@ jobs:
       ${{ contains(fromJSON('["failure","timed_out","cancelled"]'),
                    github.event.workflow_run.conclusion)
           && !(github.event.workflow_run.conclusion == 'cancelled'
-               && github.event.workflow_run.path == '.github/workflows/live-sentinel.yml') }}
+               && github.event.workflow_run.path == '.github/workflows/live-sentinel.yml')
+          && !startsWith(github.event.workflow_run.display_title, '[ENSAYO]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -306,7 +312,9 @@ jobs:
   #
   # No hace falta que nadie se acuerde de cerrarlos a mano. Ese era el fallo.
   cerrar:
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    if: >-
+      ${{ github.event.workflow_run.conclusion == 'success'
+          && !startsWith(github.event.workflow_run.display_title, '[ENSAYO]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # NUNCA hace fallar el run. Si el cierre no sale, se pierde una comodidad;

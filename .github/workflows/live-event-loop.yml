@@ -11,6 +11,9 @@
 # Guard barato: si la primera pasada ve el scoreboard vacio (no hay evento en
 # la ventana), el job sale en verde en segundos.
 name: Live event loop (ESPN)
+# Los ensayos, marcados en el titulo: es lo unico por lo que notify-on-failure.yml
+# puede distinguirlos (los inputs no le llegan) y no abrir ni cerrar avisos.
+run-name: ${{ inputs.dry_run && '[ENSAYO] Live event loop (ESPN)' || 'Live event loop (ESPN)' }}
 
 on:
   # SIN CRONS, A PROPOSITO — cambiado el 1-ago-2026. Este bucle solo se lanza
@@ -194,7 +197,9 @@ jobs:
       # consolidacion y el refresco de records de arriba se intentan ANTES de
       # avisar. Primero se salva lo que se pueda, luego se molesta al dueno.
       - name: Avisar si el bucle no ha terminado bien
-        if: ${{ always() && job.status != 'success' }}
+        # Un ENSAYO (dry_run) no toca los Issues, ni aqui ni en el cierre de abajo:
+        # su fallo no es del directo, y su verde no demuestra que el directo vaya.
+        if: ${{ always() && job.status != 'success' && inputs.dry_run != true }}
         # NUNCA convierte un fallo en dos. Si el aviso no sale, se pierde el
         # correo; si ademas tumbara el paso, ensuciaria el diagnostico del fallo
         # de verdad, que es lo que hay que leer esa noche.
@@ -248,7 +253,7 @@ jobs:
       # ya se entero, y dejarlo abierto amordazaria el aviso de la semana que
       # viene. Si un aviso concreto no debe cerrarse, se le pone la etiqueta.
       - name: Cerrar el aviso si el bucle ha ido bien
-        if: ${{ success() }}
+        if: ${{ success() && inputs.dry_run != true }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}

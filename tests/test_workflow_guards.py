@@ -42,7 +42,8 @@ LO QUE SE ROMPIO Y ESTO IMPIDE QUE VUELVA (noche del UFC 330, 15-ago-2026):
    que este workflow esta vigilado, el arreglo deja de casar SIN QUE NADA
    FALLE. La seccion 4 es lo unico que ata ese cabo.
 
-Estos tests leen el YAML, no lo ejecutan. No tocan la red ni la base de datos.
+Estos tests leen el YAML, no lo ejecutan (eso, en test_workflow_pasos.py). No
+tocan la red ni la base de datos.
 """
 
 from __future__ import annotations
@@ -318,13 +319,12 @@ def test_el_estado_fingido_solo_se_obedece_en_ensayo():
 
 
 def test_un_caido_fingido_no_manda_email():
-    """Un simulacro no puede ser indistinguible de la alarma real. Al reves si:
-    un CAIDO de verdad sigue fallando en rojo aunque el run se haya lanzado
-    como ensayo."""
+    """Un simulacro no puede ser indistinguible de la alarma real. Y un ensayo
+    tampoco avisa de un CAIDO de verdad: eso es de la pasada de cada hora."""
     ultimo = _pasos(WATCHDOG)[-1]
     assert "exit 1" in ultimo["run"], "el paso que falla en rojo ya no es el ultimo"
     assert "steps.wd.outputs.estado == 'CAIDO'" in ultimo["if"]
-    assert "steps.wd.outputs.simulado != 'true'" in ultimo["if"]
+    assert "inputs.dry_run != true" in ultimo["if"]
 
 
 # ------------------ 4. la excepcion del centinela dentro de notify-on-failure
@@ -705,6 +705,37 @@ def test_un_ensayo_del_bucle_no_escribe_en_la_base():
     for paso in despues:
         assert "always()" in paso["if"], paso["name"]
         assert "inputs.dry_run != true" in paso["if"], paso["name"]
+
+
+def test_un_ensayo_del_bucle_no_toca_los_issues():
+    """Un ensayo en verde cerraba el aviso de un fallo de verdad, y uno en rojo
+    abria uno o comentaba en el suyo."""
+    con_issues = [p for p in _pasos(BUCLE) if "gh issue" in p.get("run", "")]
+    assert len(con_issues) == 2
+    for paso in con_issues:
+        assert "inputs.dry_run != true" in paso["if"], paso["name"]
+
+
+# A notify-on-failure no le llegan los inputs, pero si el titulo del run. Los
+# ensayos lo llevan marcado; los demas, el nombre de siempre.
+MARCA_DE_ENSAYO = "[ENSAYO]"
+TITULO = re.compile(r"^\$\{\{ inputs\.dry_run && '([^']*)' \|\| '([^']*)' \}\}$")
+
+
+@pytest.mark.parametrize("fichero", [BUCLE, WATCHDOG, SENTINEL], ids=lambda f: f.name)
+def test_un_ensayo_se_reconoce_por_el_titulo(fichero: Path):
+    datos = _yaml(fichero)
+    ensayo, normal = TITULO.match(datos["run-name"]).groups()
+    assert ensayo == f"{MARCA_DE_ENSAYO} {datos['name']}"
+    assert normal == datos["name"]
+
+
+@pytest.mark.parametrize("job", ["notify", "cerrar"])
+def test_notify_on_failure_no_reacciona_a_los_ensayos(job: str):
+    assert (
+        "&& !startsWith(github.event.workflow_run.display_title, "
+        f"'{MARCA_DE_ENSAYO}')"
+    ) in _condicion(NOTIFY, job)
 
 
 # ------------------------------- 8. lo que el despertador de Cloudflare dispara
