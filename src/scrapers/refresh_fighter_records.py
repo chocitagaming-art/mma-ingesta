@@ -407,8 +407,11 @@ def _settle_with_ufc(
       bump over the stored record (_name_change_is_safe, the same rule as the
       name fallback) -> written. Farman Hasanov: stored 6-0-0, ESPN 5-1-0,
       ufc.com 6-1-0 -> 6-1-0.
-    - ufc.com == stored and ESPN at most `max_delta` bouts behind -> confirmed,
-      ESPN is just lagging: quiet.
+    - ufc.com == stored and ESPN only lagging (_espn_only_lags: at most
+      `max_delta` bouts behind AND no component above ours) -> confirmed, quiet.
+    - ufc.com == stored but ESPN with a component above ours (stored 6-0-0,
+      ESPN 5-2-0: MORE bouts, "behind" -1) contradicts it, it is not lag -> a
+      DISCREPANCY unless known (review Codex 15-dic, 2nd round).
     - ufc.com == stored but ESPN further behind than that (Daniel Santos 15-3-0
       vs ESPN 0-1-0): that is not lag, the espn_id is another person's, and it
       stays a DISCREPANCY until somebody fixes the espn_id.
@@ -471,7 +474,7 @@ def _settle_with_ufc(
             "espn_overall": list(espn), "fuente": "ufc.com",
         }
     espn_behind = sum(stored) - sum(espn)
-    if ufc == stored and espn_behind <= max_delta:
+    if ufc == stored and _espn_only_lags(stored, espn, max_delta):
         counts["ufc_confirmed"] += 1
         LOGGER.info(
             "ufc.com confirms %s: stored %s == ufc.com, ESPN %s is the odd one out",
@@ -483,10 +486,15 @@ def _settle_with_ufc(
         seen = "unreachable tonight (ESPN contradicts the stored record anyway)"
     elif ufc is None:
         seen = "not available"
-    elif ufc == stored:
+    elif ufc == stored and espn_behind > max_delta:
         seen = (
             f"{_fmt_rec(ufc)} confirms the stored record, but ESPN is {espn_behind} "
             "bouts behind: the espn_id is probably another person's"
+        )
+    elif ufc == stored:
+        seen = (
+            f"{_fmt_rec(ufc)} confirms the stored record, but ESPN contradicts it "
+            "(a component above ours, not just lagging)"
         )
     else:
         seen = _fmt_rec(ufc)
