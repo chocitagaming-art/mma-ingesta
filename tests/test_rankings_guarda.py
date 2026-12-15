@@ -120,6 +120,7 @@ def run(monkeypatch):
     )
     monkeypatch.setattr(rankings, "connect", fake_connect)
     monkeypatch.setattr(rankings, "ensure_ufc_promotion", lambda _c: 1)
+    monkeypatch.setattr(rankings, "get_ufc_promotion_id", lambda _c: 1)
     monkeypatch.setattr(rankings, "get_all_fighters", lambda _c: [])
     monkeypatch.setattr(rankings, "delete_rankings_for_snapshot", fake_delete)
     monkeypatch.setattr(rankings, "insert_ranking", fake_insert)

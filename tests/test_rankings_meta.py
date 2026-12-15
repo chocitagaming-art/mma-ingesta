@@ -209,6 +209,103 @@ def test_both_blocks_in_one_container_keep_media_out_of_rankings_meta():
     assert counts["duplicate_groupings"] == 0
 
 
+# The three independent signals that tell a Meta grouping from a media one:
+# its cells, the Drupal view it sits in (view-display-id-meta_rankings) and the
+# titled heading it comes after. With both tabs in one wrapper, losing ANY TWO
+# of them must still keep each table out of the other.
+META_CELL = "views-field-meta-weight-class-rank"
+MEDIA_CELL = "views-field-weight-class-rank"
+
+
+def _rename_meta_cells(wrapper) -> None:
+    for td in wrapper.select(f"td.{META_CELL}, td.{META_CELL}-change"):
+        td["class"] = [c.replace(META_CELL, "views-field-renamed-rank") for c in td["class"]]
+
+
+def _rename_media_cells(wrapper) -> None:
+    for td in wrapper.select(f"td.{MEDIA_CELL}, td.{MEDIA_CELL}-change"):
+        td["class"] = [c.replace(MEDIA_CELL, "views-field-renamed-rank") for c in td["class"]]
+
+
+def _rename_meta_view(wrapper) -> None:
+    for view in wrapper.select("div.view-display-id-meta_rankings"):
+        view["class"] = [
+            "view-display-id-block_2" if c == "view-display-id-meta_rankings" else c
+            for c in view["class"]
+        ]
+
+
+def _rename_meta_heading(wrapper) -> None:
+    heading = wrapper.find("h2", string=lambda s: s and s.strip() == META_TITLE)
+    heading.string = "Rankings by the Numbers"
+
+
+def _shared_wrapper_lightweights(soup):
+    """(media lightweight, meta lightweight) inside one wrapper, told apart by
+    document order: the media tab comes first."""
+    wrapper = _both_blocks_in_one_container(soup)
+    lightweights = [
+        g for g in wrapper.select("div.view-grouping")
+        if g.select_one("div.view-grouping-header").get_text(strip=True) == "Lightweight"
+    ]
+    assert len(lightweights) == 2
+    return wrapper, lightweights[0], lightweights[1]
+
+
+@pytest.mark.parametrize(
+    "lost_signals",
+    [
+        pytest.param((_rename_meta_cells,), id="meta-cells-renamed"),
+        pytest.param((_rename_meta_cells, _rename_meta_view), id="cells-and-view-renamed"),
+        pytest.param((_rename_meta_cells, _rename_meta_heading), id="cells-and-heading-renamed"),
+    ],
+)
+def test_shared_wrapper_media_read_does_not_hang_on_the_meta_cell_class(lost_signals):
+    """Codex, 15-dic: with both tabs under one parent, the media read only
+    skipped groupings with the Meta CELL class. Rename it and a Meta lightweight
+    with one row more than the media one replaced it in `rankings` (guard green)."""
+    soup = BeautifulSoup(_fixture_html(), "lxml")
+    wrapper, media_lw, _meta_lw = _shared_wrapper_lightweights(soup)
+    media_names = [td.get_text(strip=True) for td in media_lw.select("td.views-field-title")]
+    media_lw.select("table tbody tr")[-1].decompose()
+    for lose in lost_signals:
+        lose(wrapper)
+
+    counts: Counter = Counter()
+    divisions = rankings._parse_rankings(str(soup), counts)
+
+    assert len(divisions) == 13
+    assert _names(_division(divisions, "lightweight")) == media_names[:14]
+    assert counts["duplicate_groupings"] == 0
+
+
+@pytest.mark.parametrize(
+    "lost_signals",
+    [
+        pytest.param((_rename_media_cells,), id="media-cells-renamed"),
+        pytest.param((_rename_media_cells, _rename_meta_cells), id="all-cells-renamed"),
+    ],
+)
+def test_shared_wrapper_meta_read_does_not_hang_on_the_media_cell_class(lost_signals):
+    """The mirror image: rename the media cell class and the media groupings
+    (P4P included) must still stay out of `rankings_meta`."""
+    from src.scrapers.rankings import _parse_meta_rankings
+
+    soup = BeautifulSoup(_fixture_html(), "lxml")
+    wrapper, _media_lw, meta_lw = _shared_wrapper_lightweights(soup)
+    meta_lw.select("table tbody tr")[-1].decompose()
+    for lose in lost_signals:
+        lose(wrapper)
+
+    counts: Counter = Counter()
+    divisions = _parse_meta_rankings(str(soup), counts)
+
+    assert {d.slug for d in divisions} == WEIGHT_SLUGS
+    ligero = _division(divisions, "lightweight")
+    assert len(ligero.entries) == 14 and ligero.entries[0].fighter_name == "Diego Lopes"
+    assert counts["duplicate_groupings"] == 0
+
+
 def test_a_page_without_the_media_title_gives_no_media_divisions():
     """Strict on purpose: if «All Rankings» is renamed, nothing is read (the
     guard trips and the cron goes red) instead of guessing which block is which."""
@@ -335,6 +432,7 @@ def run(monkeypatch):
     )
     monkeypatch.setattr(rankings, "connect", fake_connect)
     monkeypatch.setattr(rankings, "ensure_ufc_promotion", lambda _c: 1)
+    monkeypatch.setattr(rankings, "get_ufc_promotion_id", lambda _c: 1)
     monkeypatch.setattr(rankings, "get_all_fighters", lambda _c: [])
     monkeypatch.setattr(rankings, "delete_rankings_for_snapshot", fake_delete)
     monkeypatch.setattr(rankings, "insert_ranking", fake_insert)
@@ -523,6 +621,64 @@ def test_an_unchanged_meta_table_does_not_leave_the_new_media_rows_uncommitted(r
     assert counts["meta_sin_cambios"] == 1 and db.meta == []
     assert counts["written"] == len(db.media) == 206, "media rows lost on close"
     assert db.discarded_on_close == 0
+
+
+@pytest.fixture
+def promotion_spy(monkeypatch):
+    """Records every upsert of the UFC promotion (a WRITE: INSERT .. ON CONFLICT
+    DO UPDATE) and lets the test say whether the row already exists."""
+    state = SimpleNamespace(upserts=0, existing_id=1)
+
+    def fake_ensure(_conn):
+        state.upserts += 1
+        return 1
+
+    monkeypatch.setattr(rankings, "ensure_ufc_promotion", fake_ensure)
+    monkeypatch.setattr(rankings, "get_ufc_promotion_id", lambda _c: state.existing_id)
+    return state
+
+
+def test_a_dry_run_writes_nothing_not_even_the_promotion(run, promotion_spy):
+    """Codex, 15-dic: --dry-run upserted and COMMITTED the promotions row
+    before looking at dry_run."""
+    go, db = run
+    counts = go(_fixture_html(), dry_run=True)
+
+    assert promotion_spy.upserts == 0
+    assert db.commits == 0
+    assert counts["written"] == 0 and counts["meta_written"] == 0
+
+
+def test_a_dry_run_without_the_promotion_row_still_writes_nothing(run, promotion_spy):
+    go, db = run
+    promotion_spy.existing_id = None
+    counts = go(_fixture_html(), dry_run=True)
+
+    assert promotion_spy.upserts == 0
+    assert db.commits == 0
+    assert counts["total_rows"] == 206 and counts["meta_total_rows"] == 176
+
+
+def test_sin_cambios_in_both_tables_writes_nothing_not_even_the_promotion(run, promotion_spy):
+    go, db = run
+    go(_fixture_html())
+    db.latest_media, db.latest_meta = _media_rows(db.media), _meta_rows(db.meta)
+    promotion_spy.upserts, db.commits = 0, 0
+
+    counts = go(_fixture_html())
+
+    assert counts["sin_cambios"] == 1 and counts["meta_sin_cambios"] == 1
+    assert promotion_spy.upserts == 0
+    assert db.commits == 0
+
+
+def test_a_real_run_on_an_empty_database_still_creates_the_promotion(run, promotion_spy):
+    go, db = run
+    promotion_spy.existing_id = None
+    counts = go(_fixture_html())
+
+    assert promotion_spy.upserts == 1
+    assert counts["written"] == 206 and counts["meta_written"] == 176
 
 
 def test_the_media_guard_still_stops_before_the_database(run):

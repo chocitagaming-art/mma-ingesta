@@ -18,6 +18,16 @@ class RankingRecord:
     rank_change: int | None
 
 
+def get_ufc_promotion_id(connection: PgConnection) -> int | None:
+    """The UFC promotion id, or None if the row does not exist. Read only: a
+    dry run or an unchanged snapshot must not write (ensure_ufc_promotion's
+    upsert is a write even when the row is already there)."""
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT id FROM promotions WHERE name = 'UFC'")
+        row = cursor.fetchone()
+    return None if row is None else int(row[0])
+
+
 def ensure_ufc_promotion(connection: PgConnection) -> int:
     """Return the UFC promotion id, creating the row if it does not exist."""
     with connection.cursor() as cursor:

@@ -71,8 +71,21 @@ def conn():
 def _with_meta_table(connection):
     with connection.cursor() as cursor:
         cursor.execute(_temp_ddl())
-        cursor.execute("SELECT to_regclass('rankings_meta')::text")
-        assert cursor.fetchone()[0].startswith("pg_temp"), "must write a TEMP table"
+    _assert_session_temp(connection, "rankings_meta")
+
+
+def _assert_session_temp(connection, table: str) -> None:
+    """`table`, as the code under test resolves it, is THIS session's temp table.
+
+    Not by the text of to_regclass(): a temp table visible in the search path
+    prints without its pg_temp_N prefix. pg_class says it directly."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT c.relpersistence, c.relnamespace = pg_my_temp_schema() "
+            "FROM pg_class c WHERE c.oid = to_regclass(%s)",
+            (table,),
+        )
+        assert cursor.fetchone() == ("t", True), f"{table} must be a TEMP table of this session"
 
 
 def _rec(division, position, name, *, fighter_id=None, champion=False, change=None, day=DIC_15):
@@ -168,8 +181,7 @@ def test_media_latest_snapshot_reads_the_last_one_of_the_promotion(conn):
             )
             """
         )
-        cursor.execute("SELECT to_regclass('rankings')::text")
-        assert cursor.fetchone()[0].startswith("pg_temp")
+    _assert_session_temp(conn, "rankings")
     for record in SNAPSHOT:
         insert_ranking(conn, record)
     insert_ranking(conn, _rec("flyweight", 1, "Older", fighter_id=33, day=DIC_8))
@@ -182,3 +194,23 @@ def test_media_latest_snapshot_reads_the_last_one_of_the_promotion(conn):
         ("flyweight", 1, False, "Older", 33, None)
     ]
     assert latest_rankings_snapshot(conn, 1, date(2026, 12, 1)) is None
+
+
+def test_reading_the_ufc_promotion_never_writes_it(conn):
+    """get_ufc_promotion_id is a plain SELECT (dry run / sin cambios write
+    nothing); only ensure_ufc_promotion creates the row."""
+    from src.scrapers.repositories.rankings import ensure_ufc_promotion, get_ufc_promotion_id
+
+    with conn.cursor() as cursor:
+        cursor.execute(
+            "CREATE TEMP TABLE promotions (id SERIAL PRIMARY KEY, name TEXT UNIQUE NOT NULL, slug TEXT)"
+        )
+    _assert_session_temp(conn, "promotions")
+
+    assert get_ufc_promotion_id(conn) is None
+    with conn.cursor() as cursor:
+        cursor.execute("SELECT count(*) FROM promotions")
+        assert cursor.fetchone()[0] == 0
+
+    created = ensure_ufc_promotion(conn)
+    assert get_ufc_promotion_id(conn) == created

@@ -68,6 +68,7 @@ from .repositories.rankings import (
     RankingRecord,
     delete_rankings_for_snapshot,
     ensure_ufc_promotion,
+    get_ufc_promotion_id,
     insert_ranking,
     latest_rankings_snapshot,
 )
@@ -293,18 +294,45 @@ RANK_CHANGE_CELL_SELECTOR = (
 )
 
 
+# Which table a grouping belongs to is told by THREE independent signals, so a
+# rename on ufc.com of any one of them never lets one table into the other
+# (Codex, 15-dic: with both tabs under one parent, the cell class alone was
+# the only thing keeping the Meta table out of `rankings`):
+#   1. its cells (views-field-meta-weight-class-rank vs views-field-weight-class-rank);
+#   2. the Drupal view it sits in (view-display-id-meta_rankings);
+#   3. the titled heading it comes after in the document.
+# A grouping is read for one table only if NO signal points at the other one.
+
+
+def _heading_before(grouping) -> str | None:
+    """The table title («All Rankings» / «All Meta Rankings») of the nearest
+    titled heading before the grouping, in document order, or None."""
+    titles = {_normalize_title(MEDIA_BLOCK_TITLE), _normalize_title(META_BLOCK_TITLE)}
+    heading = grouping.find_previous(
+        lambda tag: tag.name in ("h2", "h3")
+        and _normalize_title(tag.get_text(" ", strip=True)) in titles
+    )
+    return None if heading is None else _normalize_title(heading.get_text(" ", strip=True))
+
+
 def _is_meta_grouping(grouping, meta_block) -> bool:
+    """Any signal says Meta."""
     if meta_block is not None and any(parent is meta_block for parent in grouping.parents):
         return True
-    return grouping.select_one("td.views-field-meta-weight-class-rank") is not None
+    return (
+        grouping.select_one("td.views-field-meta-weight-class-rank") is not None
+        or grouping.find_parent(class_="view-display-id-meta_rankings") is not None
+        or _heading_before(grouping) == _normalize_title(META_BLOCK_TITLE)
+    )
 
 
 def _is_media_grouping(grouping) -> bool:
-    """A grouping whose cells are the media ones (and none of the Meta ones)."""
+    """Any signal says media: media cells (and no Meta ones), or it comes after
+    the «All Rankings» heading."""
     return (
         grouping.select_one("td.views-field-weight-class-rank") is not None
         and grouping.select_one("td.views-field-meta-weight-class-rank") is None
-    )
+    ) or _heading_before(grouping) == _normalize_title(MEDIA_BLOCK_TITLE)
 
 
 def _parse_rankings(
@@ -322,8 +350,9 @@ def _parse_rankings(
     block = _find_titled_block(soup, MEDIA_BLOCK_TITLE)
     if block is not None:
         # The heading's parent may also hold the Meta tab (both tabs in one
-        # wrapper): its groupings are told apart by their cells, so «the one
-        # with more rows» can never pick the Meta table.
+        # wrapper): its groupings are told apart by cells, view and heading
+        # (see _is_meta_grouping), so «the one with more rows» can never pick
+        # the Meta table.
         groupings = [
             g for g in block.select("div.view-grouping") if not _is_meta_grouping(g, None)
         ]
@@ -351,7 +380,7 @@ def _parse_meta_rankings(html: str, counts: Counter) -> list[ParsedDivision]:
     if block is None:
         counts["block_missing"] += 1
         return []
-    # Same defence as the media side: skip groupings with media cells.
+    # Same defence as the media side: skip any grouping a signal calls media.
     groupings = [g for g in block.select("div.view-grouping") if not _is_media_grouping(g)]
     return _parse_groupings(groupings, counts)
 
@@ -704,15 +733,23 @@ def scrape_rankings(snapshot_date: date | None = None, dry_run: bool = False) ->
         return counts
 
     with connect(settings.database_url) as connection:
-        promotion_id = ensure_ufc_promotion(connection)
-        connection.commit()
+        # Read first: the upsert is a write, and a dry run or an unchanged
+        # snapshot must write nothing (Codex, 15-dic). Only a real run on a
+        # database without the UFC row creates it.
+        promotion_id = get_ufc_promotion_id(connection)
+        if promotion_id is None and not dry_run:
+            promotion_id = ensure_ufc_promotion(connection)
+            connection.commit()
         fighters = get_all_fighters(connection)
         counts["fighters_in_db"] = len(fighters)
 
         if media_ok:
             records = _build_records(divisions, promotion_id, snapshot, fighters, counts)
             counts["total_rows"] = len(records)
-            latest = latest_rankings_snapshot(connection, promotion_id, snapshot)
+            latest = (
+                None if promotion_id is None  # dry run, no UFC row yet: nothing to compare
+                else latest_rankings_snapshot(connection, promotion_id, snapshot)
+            )
             if _same_snapshot([_record_row(r) for r in records], latest):
                 counts["sin_cambios"] = 1
                 LOGGER.info(
