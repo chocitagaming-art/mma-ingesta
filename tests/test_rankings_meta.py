@@ -146,6 +146,69 @@ def test_a_meta_table_with_more_rows_than_the_media_one_never_enters_rankings():
     assert "Diego Lopes" not in _names(ligero)
 
 
+def _both_blocks_in_one_container(soup: BeautifulSoup):
+    """Markup variant: both tabs (headings included) inside ONE wrapper, so
+    each heading's parent holds the 24 groupings."""
+    media, meta = _block(soup, MEDIA_TITLE), _block(soup, META_TITLE)
+    wrapper = soup.new_tag("div", attrs={"class": "tabs"})
+    media.insert_before(wrapper)
+    for child in list(media.children) + list(meta.children):
+        wrapper.append(child.extract())
+    media.decompose()
+    meta.decompose()
+    return wrapper
+
+
+def _lightweight(container):
+    return next(
+        g for g in container.select("div.view-grouping")
+        if g.select_one("div.view-grouping-header").get_text(strip=True) == "Lightweight"
+        and g.select_one("td.views-field-weight-class-rank") is not None
+    )
+
+
+def test_both_blocks_in_one_container_still_keep_meta_out_of_rankings():
+    """If ufc.com wraps both tabs in one element, «the heading's parent» holds
+    both tables. The Meta groupings are told apart by their cells
+    (views-field-meta-weight-class-rank) and never enter `rankings`, even
+    when the Meta division has more rows."""
+    soup = BeautifulSoup(_fixture_html(), "lxml")
+    wrapper = _both_blocks_in_one_container(soup)
+    lightweight = _lightweight(wrapper)
+    media_names = [td.get_text(strip=True) for td in lightweight.select("td.views-field-title")]
+    lightweight.select("table tbody tr")[-1].decompose()
+
+    counts: Counter = Counter()
+    divisions = rankings._parse_rankings(str(soup), counts)
+
+    assert len(divisions) == 13
+    assert _names(_division(divisions, "lightweight")) == media_names[:14]
+    assert counts["duplicate_groupings"] == 0
+
+
+def test_both_blocks_in_one_container_keep_media_out_of_rankings_meta():
+    """The same wrapper, read for the Meta table: no media grouping (P4P
+    included) gets in, even when the media division has more rows."""
+    from src.scrapers.rankings import _parse_meta_rankings
+
+    soup = BeautifulSoup(_fixture_html(), "lxml")
+    wrapper = _both_blocks_in_one_container(soup)
+    meta_lightweight = next(
+        g for g in wrapper.select("div.view-grouping")
+        if g.select_one("div.view-grouping-header").get_text(strip=True) == "Lightweight"
+        and g.select_one("td.views-field-meta-weight-class-rank") is not None
+    )
+    meta_lightweight.select("table tbody tr")[-1].decompose()
+
+    counts: Counter = Counter()
+    divisions = _parse_meta_rankings(str(soup), counts)
+
+    assert {d.slug for d in divisions} == WEIGHT_SLUGS
+    ligero = _division(divisions, "lightweight")
+    assert len(ligero.entries) == 14 and ligero.entries[0].fighter_name == "Diego Lopes"
+    assert counts["duplicate_groupings"] == 0
+
+
 def test_a_page_without_the_media_title_gives_no_media_divisions():
     """Strict on purpose: if «All Rankings» is renamed, nothing is read (the
     guard trips and the cron goes red) instead of guessing which block is which."""
@@ -190,7 +253,13 @@ def test_the_untitled_fallback_still_skips_a_meta_block():
 
 
 class _Db:
-    """What the run wrote to each table, and the last snapshot each one has."""
+    """What the run COMMITTED to each table, and the last snapshot each one has.
+
+    Transactional like psycopg2: inserts and deletes stay pending until
+    commit(); rollback() drops them, and so does leaving the connection
+    without a commit (connect() closes it). `media` / `meta` hold only
+    committed rows, so a lost commit shows up as missing rows.
+    """
 
     def __init__(self) -> None:
         self.connected = False
@@ -203,6 +272,32 @@ class _Db:
         self.meta_table_missing = False
         self.commits = 0
         self.rollbacks = 0
+        self.discarded_on_close = 0
+        self._reset_pending()
+
+    def _reset_pending(self) -> None:
+        self.pending = {"media": [], "meta": [], "media_deleted": 0, "meta_deleted": 0}
+
+    def _pending_count(self) -> int:
+        return len(self.pending["media"]) + len(self.pending["meta"]) + \
+            self.pending["media_deleted"] + self.pending["meta_deleted"]
+
+    def commit(self) -> None:
+        self.commits += 1
+        self.media.extend(self.pending["media"])
+        self.meta.extend(self.pending["meta"])
+        self.media_deleted += self.pending["media_deleted"]
+        self.meta_deleted += self.pending["meta_deleted"]
+        self._reset_pending()
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
+        self._reset_pending()
+
+    def close(self) -> None:
+        # psycopg2: closing with an open transaction throws it away.
+        self.discarded_on_close += self._pending_count()
+        self._reset_pending()
 
 
 @pytest.fixture
@@ -212,31 +307,27 @@ def run(monkeypatch):
     @contextmanager
     def fake_connect(_url):
         db.connected = True
-
-        def commit():
-            db.commits += 1
-
-        def rollback():
-            db.rollbacks += 1
-
-        yield SimpleNamespace(commit=commit, rollback=rollback)
+        try:
+            yield SimpleNamespace(commit=db.commit, rollback=db.rollback)
+        finally:
+            db.close()
 
     def fake_insert(_conn, record):
-        db.media.append(record)
+        db.pending["media"].append(record)
 
     def fake_delete(_conn, _promotion_id, _snapshot):
-        db.media_deleted += 1
+        db.pending["media_deleted"] += 1
         return 0
 
     def fake_insert_meta(_conn, record, updated_text):
         if db.meta_table_missing:
             raise rankings.MetaTableMissing("relation \"rankings_meta\" does not exist")
-        db.meta.append((record, updated_text))
+        db.pending["meta"].append((record, updated_text))
 
     def fake_delete_meta(_conn, _snapshot):
         if db.meta_table_missing:
             raise rankings.MetaTableMissing("relation \"rankings_meta\" does not exist")
-        db.meta_deleted += 1
+        db.pending["meta_deleted"] += 1
         return 0
 
     monkeypatch.setattr(
@@ -398,6 +489,40 @@ def test_without_migration_040_media_is_kept_and_the_cron_goes_red(run, monkeypa
     assert counts["written"] == len(db.media) == 206
     assert counts["meta_tabla_ausente"] == 1 and counts["meta_written"] == 0
     assert _exit_code(monkeypatch, counts) not in (0, None)
+
+
+def test_without_migration_040_the_media_rows_are_committed_before_the_meta_rollback(run):
+    """The Meta rollback (040 missing) must not take the media snapshot with
+    it: the media rows are COMMITTED before the Meta table is touched."""
+    go, db = run
+    db.meta_table_missing = True
+
+    counts = go(_fixture_html())
+
+    assert len(db.media) == 206 and db.media_deleted == 1, "media rows lost"
+    assert db.rollbacks >= 1 and db.meta == []
+    assert db.discarded_on_close == 0
+    assert counts["written"] == 206
+
+
+def test_an_unchanged_meta_table_does_not_leave_the_new_media_rows_uncommitted(run):
+    """Meta «sin cambios» means nobody commits after it: the media rows of a
+    new snapshot must already be committed when the connection closes."""
+    go, db = run
+    go(_fixture_html())
+    db.latest_meta = _meta_rows(db.meta)
+    # The last media snapshot had another name at lightweight #1.
+    db.latest_media = [
+        (*row[:3], "Someone Else" if row[:2] == ("lightweight", 1) else row[3], *row[4:])
+        for row in _media_rows(db.media)
+    ]
+    db.media, db.meta, db.media_deleted, db.meta_deleted = [], [], 0, 0
+
+    counts = go(_fixture_html())
+
+    assert counts["meta_sin_cambios"] == 1 and db.meta == []
+    assert counts["written"] == len(db.media) == 206, "media rows lost on close"
+    assert db.discarded_on_close == 0
 
 
 def test_the_media_guard_still_stops_before_the_database(run):

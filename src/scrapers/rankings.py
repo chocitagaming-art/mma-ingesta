@@ -299,6 +299,14 @@ def _is_meta_grouping(grouping, meta_block) -> bool:
     return grouping.select_one("td.views-field-meta-weight-class-rank") is not None
 
 
+def _is_media_grouping(grouping) -> bool:
+    """A grouping whose cells are the media ones (and none of the Meta ones)."""
+    return (
+        grouping.select_one("td.views-field-weight-class-rank") is not None
+        and grouping.select_one("td.views-field-meta-weight-class-rank") is None
+    )
+
+
 def _parse_rankings(
     html: str, counts: Counter, *, allow_untitled: bool = False
 ) -> list[ParsedDivision]:
@@ -313,7 +321,12 @@ def _parse_rankings(
     soup = BeautifulSoup(html, "lxml")
     block = _find_titled_block(soup, MEDIA_BLOCK_TITLE)
     if block is not None:
-        groupings = block.select("div.view-grouping")
+        # The heading's parent may also hold the Meta tab (both tabs in one
+        # wrapper): its groupings are told apart by their cells, so «the one
+        # with more rows» can never pick the Meta table.
+        groupings = [
+            g for g in block.select("div.view-grouping") if not _is_meta_grouping(g, None)
+        ]
     elif allow_untitled:
         meta_block = _find_titled_block(soup, META_BLOCK_TITLE)
         groupings = [
@@ -338,7 +351,9 @@ def _parse_meta_rankings(html: str, counts: Counter) -> list[ParsedDivision]:
     if block is None:
         counts["block_missing"] += 1
         return []
-    return _parse_groupings(block.select("div.view-grouping"), counts)
+    # Same defence as the media side: skip groupings with media cells.
+    groupings = [g for g in block.select("div.view-grouping") if not _is_media_grouping(g)]
+    return _parse_groupings(groupings, counts)
 
 
 def _parse_updated_text(html: str, which: str) -> str | None:
