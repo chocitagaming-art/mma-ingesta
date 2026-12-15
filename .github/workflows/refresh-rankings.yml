@@ -2,8 +2,14 @@ name: Refresh rankings
 
 # Re-scrapes ufc.com/rankings (P4P + divisions + champions) into a fresh dated
 # snapshot. Weekly is enough — UFC updates rankings once a week. Writes to Neon.
-# Each run is a NEW snapshot_date, which also builds the historical series the
-# prediction model needs (see roadmap #12).
+# Each run with NEW content is a new snapshot_date, which also builds the
+# historical series the prediction model needs (see roadmap #12). [R1] A run
+# whose content equals the last snapshot writes nothing ("sin cambios" in the
+# log), so running it more often does not pile up copies.
+# [R1] The page has two tables, read by their headings: «All Rankings» (media
+# panel) -> `rankings`, «All Meta Rankings» -> `rankings_meta` (migration 040,
+# apply it BEFORE this code reaches main). Red if a table's guard trips or
+# rankings_meta is missing; a page without the Meta block only warns.
 on:
   schedule:
     - cron: "0 14 * * 3" # Wednesdays at 14:00 UTC (after UFC's weekly update)
