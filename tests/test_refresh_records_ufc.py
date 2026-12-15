@@ -51,11 +51,35 @@ ESPN = {
 }
 
 
-def _page(name: str, record: tuple[int, int, int] | None) -> AthleteData:
+# First completed bout of each target in our `fights`, and the ufc.com "Octagon
+# Debut" that proves a page is his (review 15-dic: the hero name alone does not
+# tell two namesakes apart). Real values, read on 15-dic-2026.
+FIRST_FIGHT = {
+    101: date(2026, 6, 27),   # Farman Hasanov
+    102: date(2021, 8, 28),   # Andre Petroski
+    103: date(2021, 11, 6),   # Alex Pereira
+    104: date(2022, 4, 9),    # Daniel Santos
+    105: date(2020, 1, 11),   # Stale Fighter
+    9143: date(2026, 10, 3),  # Anthony Romero
+}
+DEBUT = {
+    "Farman Hasanov": FIRST_FIGHT[101],
+    "Andre Petroski": FIRST_FIGHT[102],
+    "Alex Pereira": FIRST_FIGHT[103],
+    "Daniel Santos": FIRST_FIGHT[104],
+    "Stale Fighter": FIRST_FIGHT[105],
+}
+_HIS = object()
+
+
+def _page(
+    name: str, record: tuple[int, int, int] | None, debut=_HIS
+) -> AthleteData:
+    debut = DEBUT.get(name) if debut is _HIS else debut
     if record is None:
-        return AthleteData(page_name=name)
+        return AthleteData(page_name=name, octagon_debut=debut)
     w, l, d = record
-    return AthleteData(wins=w, losses=l, draws=d, page_name=name)
+    return AthleteData(wins=w, losses=l, draws=d, page_name=name, octagon_debut=debut)
 
 
 UFC = {
@@ -72,6 +96,8 @@ def _responder(targets):
         flat = " ".join(sql.split())
         if flat.startswith("SELECT") and "FROM fighters" in flat:
             return list(targets)
+        if flat.startswith("SELECT") and "MIN(e.event_date)" in flat:
+            return [(fid, FIRST_FIGHT[fid]) for fid in params[0] if fid in FIRST_FIGHT]
         if "UPDATE fighters" in flat:
             return [(1,)]
         return []
@@ -113,7 +139,7 @@ def _run(fakedb, targets, *, ufc=None, conocidas=(), dry_run=False, calls=None):
 def test_hasanov_takes_the_ufc_record_when_espn_lost_a_win(fakedb):
     """ESPN 5-1-0, stored 6-0-0, ufc.com 6-1-0 -> writes 6-1-0."""
     conn, counts = _run(fakedb, [HASANOV])
-    assert _updates(conn) == [(6, 1, 0, 101, 6, 1, 0)]
+    assert _updates(conn) == [(6, 1, 0, 101, 6, 1, 0, 6, 1, 0)]
     assert counts["updated"] == 1
     assert counts["ufc_written"] == 1
     assert counts["discrepancias"] == 0
@@ -122,7 +148,7 @@ def test_hasanov_takes_the_ufc_record_when_espn_lost_a_win(fakedb):
 def test_petroski_takes_the_ufc_record_when_espn_split_differs(fakedb):
     """ESPN 14-6-0, stored 13-7-0, ufc.com 14-7-0 -> writes 14-7-0."""
     conn, counts = _run(fakedb, [PETROSKI])
-    assert _updates(conn) == [(14, 7, 0, 102, 14, 7, 0)]
+    assert _updates(conn) == [(14, 7, 0, 102, 14, 7, 0, 14, 7, 0)]
     assert counts["ufc_written"] == 1
     assert counts["discrepancias"] == 0
 
@@ -193,7 +219,7 @@ def test_a_ufc_fetch_error_is_a_discrepancy_not_a_crash(fakedb):
         days=14, delay=0,
     )
     assert counts["discrepancias"] == 1
-    assert _updates(conn) == [(5, 3, 0, 105, 5, 3, 0)]
+    assert _updates(conn) == [(5, 3, 0, 105, 5, 3, 0, 5, 3, 0)]
 
 
 # ---------------------------------------------- discrepancies go red, at the end
@@ -205,7 +231,7 @@ def test_espn_id_of_another_person_is_a_discrepancy_after_applying_the_rest(fake
     conn, counts = _run(fakedb, [SANTOS, STALE])
     assert counts["discrepancias"] == 1
     assert counts["not_greater_skipped"] == 1
-    assert _updates(conn) == [(5, 3, 0, 105, 5, 3, 0)]
+    assert _updates(conn) == [(5, 3, 0, 105, 5, 3, 0, 5, 3, 0)]
     assert conn.commits == 1
 
 
@@ -263,7 +289,7 @@ def test_a_known_discrepancy_still_lets_ufc_com_fix_it(fakedb):
     """The list only silences the alarm; if ufc.com resolves it, it is written."""
     known = _known(fighter_id=101, guardado=(6, 0, 0), espn=(5, 1, 0))
     conn, counts = _run(fakedb, [HASANOV], conocidas=[known])
-    assert _updates(conn) == [(6, 1, 0, 101, 6, 1, 0)]
+    assert _updates(conn) == [(6, 1, 0, 101, 6, 1, 0, 6, 1, 0)]
     assert counts["discrepancias_conocidas"] == 0
 
 
@@ -401,7 +427,7 @@ def test_a_ufc_outage_is_retried_once_and_the_retry_settles_it(fakedb):
         [UfcUnavailable("timeout"), _page("Farman Hasanov", (6, 1, 0))],
     )
     assert calls == ["Farman Hasanov", "Farman Hasanov"]
-    assert _updates(conn) == [(6, 1, 0, 101, 6, 1, 0)]
+    assert _updates(conn) == [(6, 1, 0, 101, 6, 1, 0, 6, 1, 0)]
     assert counts["discrepancias"] == 0
     assert counts["ufc_unavailable"] == 0
 
@@ -418,7 +444,7 @@ def test_a_persistent_ufc_outage_is_a_warning_not_a_discrepancy(fakedb, caplog):
     assert len(calls) == 2
     assert counts["discrepancias"] == 0
     assert counts["ufc_unavailable"] == 1
-    assert _updates(conn) == [(5, 3, 0, 105, 5, 3, 0)]
+    assert _updates(conn) == [(5, 3, 0, 105, 5, 3, 0, 5, 3, 0)]
     assert "ufc.com unreachable" in caplog.text
 
 
@@ -492,3 +518,160 @@ def test_resolve_athlete_strict_raises_on_a_transport_failure(answer):
 )
 def test_resolve_athlete_strict_keeps_a_missing_page_as_none(answer):
     assert resolve_athlete(_Sess(answer), "Farman Hasanov", strict=True) is None
+
+
+# ---------------- review Codex 15-dic (1): a namesake with a compatible record
+
+
+ROMERO = (9143, "Anthony Romero", "5143", 7, 3, 0)
+
+
+def _run_romero(fakedb, page):
+    conn = fakedb.Connection(_responder([ROMERO]))
+    counts = rfr.refresh_records(
+        connection=conn,
+        fetch_record=lambda espn_id: (7, 2, 0),
+        fetch_ufc=lambda name: page,
+        discrepancias_conocidas=[],
+        days=14, delay=0,
+    )
+    return conn, counts
+
+
+def test_a_namesake_page_with_a_compatible_record_is_never_written(fakedb):
+    """Stored 7-3-0, ESPN 7-2-0, and ufc.com/athlete/anthony-romero is ANOTHER
+    Anthony Romero whose record happens to be 8-3-0: same hero name, a +1
+    non-decreasing bump. The hero name cannot tell them apart; his Octagon Debut
+    (not our first bout, 3-oct-2026) does."""
+    page = _page("Anthony Romero", (8, 3, 0), debut=date(2019, 3, 2))
+    conn, counts = _run_romero(fakedb, page)
+    assert _updates(conn) == []
+    assert counts["ufc_written"] == 0
+    assert counts["discrepancias"] == 1
+
+
+def test_a_page_without_octagon_debut_proves_nothing(fakedb):
+    """The real namesake page of 15-dic-2026 shows no debut: no proof, no write."""
+    page = _page("Anthony Romero", (8, 3, 0), debut=None)
+    conn, counts = _run_romero(fakedb, page)
+    assert _updates(conn) == []
+    assert counts["discrepancias"] == 1
+
+
+def test_a_fighter_without_completed_bouts_cannot_be_proven(fakedb):
+    """No first bout in `fights` to compare against: nothing written."""
+    stranger = (777, "Farman Hasanov", "5101", 6, 0, 0)   # not in FIRST_FIGHT
+    conn, counts = _run(fakedb, [stranger])
+    assert _updates(conn) == []
+    assert counts["discrepancias"] == 1
+
+
+@pytest.mark.parametrize("days_off", [-2, -1, 1, 2])
+def test_a_debut_one_or_two_days_off_our_date_is_still_his(fakedb, days_off):
+    """ufc.com's debut runs 1-2 days off ours on 222 fighters (time zones)."""
+    from datetime import timedelta
+
+    page = _page("Farman Hasanov", (6, 1, 0), debut=FIRST_FIGHT[101] + timedelta(days=days_off))
+    conn, counts = _run(fakedb, [HASANOV], ufc={"Farman Hasanov": page})
+    assert _updates(conn) == [(6, 1, 0, 101, 6, 1, 0, 6, 1, 0)]
+
+
+def test_a_debut_three_days_off_is_not_his(fakedb):
+    from datetime import timedelta
+
+    page = _page("Farman Hasanov", (6, 1, 0), debut=FIRST_FIGHT[101] + timedelta(days=3))
+    conn, counts = _run(fakedb, [HASANOV], ufc={"Farman Hasanov": page})
+    assert _updates(conn) == []
+    assert counts["discrepancias"] == 1
+
+
+def test_the_first_fight_query_reads_completed_bouts_of_the_targets(fakedb):
+    conn = fakedb.Connection(lambda sql, params=None: [(101, date(2026, 6, 27))])
+    got = rfr._first_fight_dates(conn, [101, 102])
+    assert got == {101: date(2026, 6, 27)}
+    sql, params = conn.cursors[0].executed[0]
+    flat = " ".join(sql.split())
+    assert "MIN(e.event_date)" in flat
+    assert "NOT (fi.winner_id IS NULL AND fi.method IS NULL)" in flat
+    assert params == ([101, 102],)
+
+
+def test_no_targets_no_first_fight_query(fakedb):
+    conn = fakedb.Connection(lambda sql, params=None: [])
+    assert rfr._first_fight_dates(conn, []) == {}
+    assert conn.cursors == []
+
+
+# ---------------- review Codex 15-dic (2): no component of the record ever drops
+
+
+def test_espn_with_more_bouts_but_one_win_less_is_not_written(fakedb):
+    """Stored 6-0-0, ESPN by id 5-2-0: total 7 > 6, but a real win would go.
+    ESPN cannot write it; ufc.com has no page -> discrepancy, nothing written."""
+    conn = fakedb.Connection(_responder([HASANOV]))
+    counts = rfr.refresh_records(
+        connection=conn,
+        fetch_record=lambda espn_id: (5, 2, 0),
+        fetch_ufc=lambda name: None,
+        discrepancias_conocidas=[],
+        days=14, delay=0,
+    )
+    assert _updates(conn) == []
+    assert counts["discrepancias"] == 1
+
+
+def test_espn_with_a_lower_component_lets_ufc_com_settle_it(fakedb):
+    conn = fakedb.Connection(_responder([HASANOV]))
+    counts = rfr.refresh_records(
+        connection=conn,
+        fetch_record=lambda espn_id: (5, 2, 0),
+        fetch_ufc=lambda name: _page("Farman Hasanov", (6, 2, 0)),
+        discrepancias_conocidas=[],
+        days=14, delay=0,
+    )
+    assert _updates(conn) == [(6, 2, 0, 101, 6, 2, 0, 6, 2, 0)]
+    assert counts["ufc_written"] == 1
+
+
+# ---------------- review Codex 15-dic (3): an outage must not close a real Issue
+
+
+def test_an_outage_does_not_silence_a_contradiction(fakedb):
+    """Stored 6-0-0, ESPN 5-1-0: ESPN has a loss we do not. That night 404 (no
+    page) is red; if the next night ufc.com is down, it must stay red, or the
+    green run closes the Issue and the next 404 opens a new one."""
+    conn, counts, calls = _run_flaky(
+        fakedb, [HASANOV], [UfcUnavailable("HTTP 503"), UfcUnavailable("HTTP 503")],
+    )
+    assert len(calls) == 2
+    assert _updates(conn) == []
+    assert counts["ufc_unavailable"] == 1
+    assert counts["discrepancias"] == 1
+
+
+def test_an_outage_does_not_silence_an_espn_id_of_another_person(fakedb):
+    conn, counts, _ = _run_flaky(
+        fakedb, [(104, "Daniel Santos", "5104", 15, 3, 0)],
+        [UfcUnavailable("HTTP 503"), UfcUnavailable("HTTP 503")],
+    )
+    assert counts["discrepancias"] == 1
+
+
+def test_an_outage_still_honours_a_known_discrepancy(fakedb):
+    calls: list[str] = []
+    answers = [UfcUnavailable("HTTP 503"), UfcUnavailable("HTTP 503")]
+
+    def fetch_ufc(name):
+        calls.append(name)
+        raise answers.pop(0)
+
+    conn = fakedb.Connection(_responder([SANTOS]))
+    counts = rfr.refresh_records(
+        connection=conn,
+        fetch_record=lambda espn_id: ESPN.get(espn_id),
+        fetch_ufc=fetch_ufc,
+        discrepancias_conocidas=[_known()],
+        days=14, delay=0,
+    )
+    assert counts["discrepancias"] == 0
+    assert counts["discrepancias_conocidas"] == 1

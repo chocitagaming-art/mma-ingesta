@@ -11,10 +11,12 @@ SAFETY:
   an espn_id fall back to a name search, but that ambiguous match is accepted ONLY
   when it is a small, per-component non-decreasing bump over the stored record
   (_name_change_is_safe) -> a real +1/+2 passes, a wrong homonym is rejected.
-- Writes through bump_fighter_record, which is STRICTLY MONOTONIC on the bout
-  count: it only updates when the incoming total (w+l+d) is greater than the
-  stored total. So a transient bad/empty ESPN read can never regress a record,
-  and a prospect ESPN doesn't track keeps its stored value untouched.
+- Writes through bump_fighter_record, which is STRICTLY MONOTONIC: it only
+  updates when the incoming total (w+l+d) is greater than the stored total AND
+  none of wins/losses/draws is lower (review 15-dic-2026: the total alone let
+  ESPN 5-2-0 erase a win of a stored 6-0-0). So a transient bad/empty ESPN read
+  can never regress a record, and a prospect ESPN doesn't track keeps its stored
+  value untouched. ESPN by id with a component lower goes to ufc.com below.
 - Semantics = TOTAL career record (owner decision, 2026-07-17).
 - One fetch pass -> write a JSON backup of the OLD values BEFORE applying -> then
   apply. Reversible.
@@ -31,7 +33,8 @@ SAFETY:
   stored record without adding bouts ("skip (not greater)"), that used to be an
   INFO line nobody read: Farman Hasanov (stored 6-0-0, ESPN 5-1-0, ufc.com 6-1-0)
   and Andre Petroski (13-7-0 / 14-6-0 / 14-7-0) stayed wrong for over a month.
-  Now ufc.com/athlete/<slug> is read: if the page is provably his (hero name)
+  Now ufc.com/athlete/<slug> is read: if the page is provably his (hero name
+  AND its Octagon Debut is our first bout for him: a namesake shares the name)
   and its record is a small, per-component non-decreasing bump
   (_name_change_is_safe), it is written. ufc.com NEVER lowers a record: its
   header can lag (Alex Pereira 13-4-0 with 14-4-0 real). If ufc.com cannot
@@ -54,6 +57,7 @@ import json
 import logging
 import sys
 import time
+from datetime import date, datetime
 from typing import Callable
 
 import requests
@@ -106,25 +110,69 @@ UFC_ATTEMPTS = 2
 UFC_RETRY_PAUSE_SECONDS = 3.0
 
 
+# ufc.com's "Octagon Debut" runs 1-2 days off our event_date on 222 fighters
+# (time zones; see enrich_photos_ufc), so the identity check allows this much.
+DEBUT_TOLERANCE_DAYS = 2
+
+
 def _ufc_record(
     name: str,
     page: "AthleteData | None",
+    first_fight: "date | None" = None,
 ) -> "tuple[int, int, int] | None":
     """The record of a ufc.com page, ONLY if the page is provably this fighter's.
 
     There is no stored ufc.com slug: the page is reached by the slug guessed from
-    the name (resolve_athlete), so it can be a namesake's. The hero name it
-    renders must match ours (_hero_name_matches, the guard the three ufc.com
-    enrichers share; no nickname path here). A page without a hero name, or
-    without a record, proves nothing.
+    the name (resolve_athlete), so it can be a namesake's. Two proofs, both
+    required:
+    - the hero name it renders matches ours (_hero_name_matches, the guard the
+      three ufc.com enrichers share; no nickname path here);
+    - its "Octagon Debut" is the date of OUR first completed bout for him in
+      `fights`, give or take DEBUT_TOLERANCE_DAYS. The hero name alone cannot
+      tell two namesakes apart (review 15-dic-2026): ufc.com/athlete/
+      anthony-romero is another Anthony Romero, and had his record been a
+      compatible bump of ours it would have been written. Measured that day on
+      Hasanov, Petroski, Pereira, Santos and Imanol Rodriguez: their debut is
+      exactly our first bout; the Romero namesake shows none.
+    A page without a hero name, a debut or a record, or a fighter without a
+    completed bout in `fights`, proves nothing.
     """
     if page is None or page.page_name is None:
         return None
     if not _hero_name_matches(name or "", None, page.page_name):
         return None
+    if first_fight is None or page.octagon_debut is None:
+        return None
+    if abs((page.octagon_debut - first_fight).days) > DEBUT_TOLERANCE_DAYS:
+        LOGGER.info(
+            "ufc.com page for %s debuts on %s, our first bout is %s: a namesake",
+            name, page.octagon_debut, first_fight,
+        )
+        return None
     if page.wins is None or page.losses is None or page.draws is None:
         return None
     return int(page.wins), int(page.losses), int(page.draws)
+
+
+def _never_lowers(
+    old: "tuple[int, int, int]",
+    new: "tuple[int, int, int]",
+) -> bool:
+    """More bouts in total AND none of wins/losses/draws lower: the only change
+    bump_fighter_record's SQL guard lets through."""
+    return all(n >= o for n, o in zip(new, old)) and sum(new) > sum(old)
+
+
+def _espn_only_lags(
+    stored: "tuple[int, int, int]",
+    espn: "tuple[int, int, int]",
+    max_delta: int,
+) -> bool:
+    """ESPN is just a few bouts behind the stored record and contradicts none of
+    it (no component above ours). The shape of a fighter ufc.com wrote and ESPN
+    has not caught up with yet (Hasanov 6-1-0 vs ESPN 5-1-0)."""
+    behind = sum(stored) - sum(espn)
+    return all(e <= s for e, s in zip(espn, stored)) and 0 < behind <= max_delta
 
 
 def _name_change_is_safe(
@@ -201,6 +249,36 @@ def _get_target_fighters(
         ]
     rows = rows[offset:]
     return rows[:limit] if limit is not None else rows
+
+
+def _first_fight_dates(connection, fighter_ids: list[int]) -> "dict[int, date]":
+    """{fighter id: date of his first COMPLETED bout in `fights`} for these ids.
+
+    The anchor that proves a ufc.com page is his (its Octagon Debut, see
+    _ufc_record). Read in Phase A with the targets, so Phase B still holds no
+    connection. Fighters without a completed bout are simply absent.
+    """
+    if not fighter_ids:
+        return {}
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT side.fighter_id, MIN(e.event_date)
+            FROM fights fi
+            JOIN events e ON e.id = fi.event_id
+            CROSS JOIN LATERAL (VALUES (fi.fighter_red_id), (fi.fighter_blue_id))
+                AS side(fighter_id)
+            WHERE side.fighter_id = ANY(%s)
+              AND NOT (fi.winner_id IS NULL AND fi.method IS NULL)
+            GROUP BY side.fighter_id
+            """,
+            (list(fighter_ids),),
+        )
+        return {
+            int(r[0]): r[1].date() if isinstance(r[1], datetime) else r[1]
+            for r in cursor.fetchall()
+            if r[1] is not None
+        }
 
 
 def _plan_corrected(
@@ -286,14 +364,16 @@ def _plan_corrected(
         "id": fid, "name": name, "old": [wins, losses, draws], "new": list(new),
         "espn_overall": list(rec), "correccion": verdict.detalle,
     }
-    if sum(new) > sum(stored):
-        return change  # more bouts: the normal monotonic bump writes it
+    if _never_lowers(stored, new):
+        return change  # more bouts, nothing lower: the normal monotonic bump writes it
     removed = tuple(r - n for r, n in zip(rec, new))
     if not _corrected_write_is_safe(stored, new, removed):
-        # Same or fewer bouts than stored, and NOT only because of the subtracted
-        # ones: a stale or regressing ESPN read (e.g. stored 9-0-0 after a real
-        # win, ESPN still 8-1-0). The corrected writer is not monotonic; never let
-        # it erase a real bout. Every other fighter refuses the same read too.
+        # A component drops, and NOT only because of the subtracted bouts: a
+        # stale or regressing ESPN read (e.g. stored 9-0-0 after a real win, ESPN
+        # still 8-1-0). The corrected writer is not monotonic; never let it erase
+        # a real bout. Every other fighter refuses the same read too. (Stored
+        # 8-1-0 -> corrected 10-0-0 has more bouts but drops the subtracted loss:
+        # the bump refuses any drop, so that one comes here and passes.)
         counts["not_greater_skipped"] += 1
         LOGGER.info(
             "skip (would drop a real bout) %s: stored %d-%d-%d vs ESPN %d-%d-%d "
@@ -301,7 +381,7 @@ def _plan_corrected(
             name, wins, losses, draws, rec[0], rec[1], rec[2], "-".join(map(str, new)),
         )
         return None
-    # Same or fewer bouts than stored, and only because of the subtracted ones.
+    # A component drops, and only because of the subtracted bouts.
     change["writer"] = "corrected"
     change["removed"] = list(removed)
     return change
@@ -316,21 +396,31 @@ def _settle_with_ufc(
     counts: dict[str, int],
     discrepancias: list[str],
     retry_pause: float = 0.0,
+    first_fight: "date | None" = None,
 ) -> dict | None:
-    """ESPN (by id) disagrees with the stored record without adding bouts: let
-    ufc.com settle it, or report a discrepancy. Returns the planned change or None.
+    """ESPN (by id) disagrees with the stored record and cannot write it (no more
+    bouts, or a component lower): let ufc.com settle it, or report a
+    discrepancy. Returns the planned change or None.
 
-    - ufc.com page of this fighter (hero name) with a small, per-component
-      non-decreasing bump over the stored record (_name_change_is_safe, the same
-      rule as the name fallback) -> written. Farman Hasanov: stored 6-0-0, ESPN
-      5-1-0, ufc.com 6-1-0 -> 6-1-0.
+    - ufc.com page of this fighter (hero name AND Octagon Debut == our
+      `first_fight`, see _ufc_record) with a small, per-component non-decreasing
+      bump over the stored record (_name_change_is_safe, the same rule as the
+      name fallback) -> written. Farman Hasanov: stored 6-0-0, ESPN 5-1-0,
+      ufc.com 6-1-0 -> 6-1-0.
     - ufc.com == stored and ESPN at most `max_delta` bouts behind -> confirmed,
       ESPN is just lagging: quiet.
     - ufc.com == stored but ESPN further behind than that (Daniel Santos 15-3-0
       vs ESPN 0-1-0): that is not lag, the espn_id is another person's, and it
       stays a DISCREPANCY until somebody fixes the espn_id.
-    - ufc.com unreachable (UfcUnavailable) after UFC_ATTEMPTS tries -> that night
-      says nothing about the record: a WARNING and `ufc_unavailable`, no red.
+    - ufc.com unreachable (UfcUnavailable) after UFC_ATTEMPTS tries -> decided
+      WITHOUT it, by the shape alone (`ufc_unavailable` counted either way):
+      ESPN merely a few bouts behind with no component above ours
+      (_espn_only_lags, the fighters ufc.com confirms every night) -> a WARNING,
+      no red. Anything else (ESPN with a loss we lack, or far behind) is a
+      contradiction an outage does not explain -> it goes on as below (known
+      discrepancy or red). Before the review of 15-dic every outage was quiet,
+      so a persistent discrepancy turned green on an outage night, the
+      notifier CLOSED its Issue and the next night opened a new one.
     - anything else (no page, a namesake's page, a lagging header that would LOWER
       the record, a jump too big, an unexpected error) -> nothing is written and,
       unless the exact (stored, ESPN) pair is a known discrepancy, it is a
@@ -339,10 +429,11 @@ def _settle_with_ufc(
     fid, name, _espn_id, wins, losses, draws = fighter
     stored = (wins, losses, draws)
     ufc = None
+    unavailable = False
     if fetch_ufc is not None:
         for attempt in range(1, UFC_ATTEMPTS + 1):
             try:
-                ufc = _ufc_record(name or "", fetch_ufc(name or ""))
+                ufc = _ufc_record(name or "", fetch_ufc(name or ""), first_fight)
                 break
             except UfcUnavailable as exc:
                 if attempt < UFC_ATTEMPTS:
@@ -350,13 +441,20 @@ def _settle_with_ufc(
                     if retry_pause:
                         time.sleep(retry_pause)
                     continue
+                unavailable = True
                 counts["ufc_unavailable"] += 1
+                if _espn_only_lags(stored, espn, max_delta):
+                    LOGGER.warning(
+                        "ufc.com unreachable for %s after %d attempts (%s): stored %s, "
+                        "ESPN %s only lagging; left as is tonight, not a discrepancy",
+                        name, UFC_ATTEMPTS, exc, _fmt_rec(stored), _fmt_rec(espn),
+                    )
+                    return None
                 LOGGER.warning(
                     "ufc.com unreachable for %s after %d attempts (%s): stored %s, "
-                    "ESPN %s left as is tonight, not counted as a discrepancy",
+                    "ESPN %s contradict each other, so it is still judged",
                     name, UFC_ATTEMPTS, exc, _fmt_rec(stored), _fmt_rec(espn),
                 )
-                return None
             except Exception as exc:  # noqa: BLE001 - one failure must not stop the sweep
                 LOGGER.warning("ufc.com fetch failed for %s: %s", name, exc)
                 ufc = None
@@ -381,7 +479,9 @@ def _settle_with_ufc(
         )
         return None
 
-    if ufc is None:
+    if unavailable:
+        seen = "unreachable tonight (ESPN contradicts the stored record anyway)"
+    elif ufc is None:
         seen = "not available"
     elif ufc == stored:
         seen = (
@@ -516,6 +616,8 @@ def refresh_records(
         targets = _get_target_fighters(
             conn, days=days, all_fighters=all_fighters, limit=limit, offset=offset
         )
+        # The anchor that proves a ufc.com page is his (see _ufc_record).
+        first_fights = _first_fight_dates(conn, [t[0] for t in targets])
     counts["targets"] = len(targets)
     scope = "ALL fighters with espn_id" if all_fighters else f"fought in last {days} days"
     LOGGER.info("Targets (%s): %d", scope, len(targets))
@@ -580,22 +682,26 @@ def refresh_records(
                 )
             continue
 
-        # via == "id": reliable key, monotonic total guard only.
-        if (rec[0] + rec[1] + rec[2]) > (w + l + d):
+        # via == "id": reliable key, so no cap on the jump; but more bouts AND no
+        # component lower, the same rule as bump_fighter_record's SQL guard.
+        if _never_lowers(stored, rec):
             planned.append({"id": fid, "name": name, "old": [w, l, d], "new": list(rec)})
         else:
-            # Same or fewer total bouts but a different split (ESPN lost a bout,
-            # an overturn, or the espn_id of another person). ESPN cannot be
-            # written (the SQL guard would reject it too), so ask ufc.com.
+            # Same or fewer total bouts, or more but with a component lower (ESPN
+            # lost a bout, an overturn, or the espn_id of another person; stored
+            # 6-0-0 vs ESPN 5-2-0 would erase a win). ESPN cannot be written (the
+            # SQL guard would reject it too), so ask ufc.com.
             counts["not_greater_skipped"] += 1
             LOGGER.info(
-                "skip (not greater) %s: stored %d-%d-%d vs ESPN %d-%d-%d",
+                "skip (not greater, or a component lower) %s: stored %d-%d-%d vs "
+                "ESPN %d-%d-%d",
                 name, w, l, d, rec[0], rec[1], rec[2],
             )
             change = _settle_with_ufc(
                 (fid, name, espn_id, w, l, d), rec, fetch_ufc, conocidas,
                 max_name_delta, counts, discrepancias,
                 retry_pause=UFC_RETRY_PAUSE_SECONDS if delay else 0.0,
+                first_fight=first_fights.get(fid),
             )
             if change is not None:
                 planned.append(change)

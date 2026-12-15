@@ -391,7 +391,21 @@ def test_next_fight_writes_the_corrected_record_through_the_monotonic_bump(faked
     flat, params = updates[0]
     assert "IS DISTINCT FROM" not in flat
     assert "(%s + %s + %s) > (COALESCE(wins, 0)" in flat
-    assert params == (9, 0, 0, IMANOL_ID, 9, 0, 0)
+    assert params == (9, 0, 0, IMANOL_ID, 9, 0, 0, 9, 0, 0)
+
+
+def test_two_wins_from_the_wrong_record_go_through_the_corrected_writer(fakedb):
+    """Stored 8-1-0 (the exhibition loss still in), ESPN now 10-1-0 -> corrected
+    10-0-0. More bouts (10 > 9), but the loss drops: the monotonic bump now
+    refuses any drop of a component (review 15-dic), so this one must go through
+    the corrected writer, which allows exactly the subtracted loss."""
+    conn = fakedb.Connection(_responder([(IMANOL_ID, "Imanol Rodriguez", IMANOL_ESPN, 8, 1, 0)]))
+    counts, _ = _run(conn, records={IMANOL_ESPN: (10, 1, 0)}, career={IMANOL_ESPN: _career(10)})
+
+    assert counts["updated"] == 1
+    flat, params = _updates(conn)[0]
+    assert "IS DISTINCT FROM" in flat
+    assert params == (10, 0, 0, IMANOL_ID, 10, 0, 0, 10, 0, 0, 1, 0, 0)
 
 
 def test_next_fight_from_the_wrong_record_still_lands_on_the_corrected_one(fakedb):
