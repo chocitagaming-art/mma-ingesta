@@ -19,6 +19,13 @@
 //                           the 60 of its cron, which still runs, late.
 //   - refresh-bonuses.yml   Monday 08:00Z.
 //   - refresh-odds.yml      every day 12:00Z.
+//   Since 15-dic-2026 (D1), on top of its own Wednesday 14:00Z cron:
+//   - refresh-rankings.yml  Sunday 10:00Z (the morning after the card) and
+//                           Tuesday 22:00Z. ufc.com updates its rankings
+//                           between cards, not on a fixed day. A pass only
+//                           replaces that day's snapshot, and the scraper's
+//                           guard keeps the last good one if the page comes
+//                           back cropped.
 //   Since 14-dic-2026 (sola-2), every hour of every day:
 //   - live-sentinel.yml     at :00. It reads the DB and decides by itself: no
 //                           card within 5 h, it ends green in seconds.
@@ -68,6 +75,7 @@ const CONSOLIDAR = "consolidate-results.yml";
 const ARBITROS = "refresh-officials.yml";
 const BONUS = "refresh-bonuses.yml";
 const CUOTAS = "refresh-odds.yml";
+const RANKINGS = "refresh-rankings.yml";
 const CENTINELA = "live-sentinel.yml";
 const VIGILANTE = "live-watchdog.yml";
 
@@ -75,10 +83,12 @@ const VIGILANTE = "live-watchdog.yml";
 export const PERMITIDOS = Object.freeze([
   CENTINELA, VIGILANTE,
   CARTELERA, CAREOS, PESAJES, RESULTADOS, CONSOLIDAR, ARBITROS, BONUS, CUOTAS,
+  RANKINGS,
 ]);
 
 const DOMINGO = 0;
 const LUNES = 1;
+const MARTES = 2;
 const VIERNES = 5;
 const SABADO = 6;
 const INICIO_VENTANA_VIERNES = 16; // Friday 16:00Z, inclusive
@@ -95,6 +105,8 @@ const SEMANALES = [
   [CONSOLIDAR, DOMINGO, 15],
   [ARBITROS, DOMINGO, 9],
   [BONUS, LUNES, 8],
+  [RANKINGS, DOMINGO, 10], // the morning after the card
+  [RANKINGS, MARTES, 22], // Tuesday night; Wednesday 14:00Z is its own cron
 ];
 
 const TIMEOUT_MS = 15_000;

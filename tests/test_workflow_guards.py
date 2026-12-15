@@ -766,6 +766,7 @@ LO_QUE_DESPIERTA = {
     "refresh-officials.yml": "refresh-officials",
     "refresh-bonuses.yml": "refresh-bonuses",
     "refresh-odds.yml": "refresh-odds",
+    "refresh-rankings.yml": "refresh-rankings",  # [D1] dom 10Z y mar 22Z
     "live-sentinel.yml": "live-sentinel",
     "live-watchdog.yml": "live-watchdog",
 }

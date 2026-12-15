@@ -23,6 +23,7 @@ const CONSOLIDAR = "consolidate-results.yml";
 const ARBITROS = "refresh-officials.yml";
 const BONUS = "refresh-bonuses.yml";
 const CUOTAS = "refresh-odds.yml";
+const RANKINGS = "refresh-rankings.yml";
 
 // 1-dic-2026 is a Tuesday; the fight week is Friday 4 and Saturday 5.
 const utc = (iso) => new Date(`${iso}Z`);
@@ -158,6 +159,25 @@ test("martes_1200Z", () => {
   assert.deepEqual(planDeDisparos(utc("2026-12-01T12:20:00")), []);
 });
 
+test("rankings_domingo_1000Z_y_martes_2200Z", () => {
+  // [D1] Sunday after the card and Tuesday night, on top of Wednesday's own cron.
+  assert.deepEqual(planDeDisparos(utc("2026-12-06T10:00:00")), [CENTINELA, RANKINGS]);
+  assert.deepEqual(planDeDisparos(utc("2026-12-06T10:00:37")), [CENTINELA, RANKINGS]);
+  assert.deepEqual(planDeDisparos(utc("2026-12-01T22:00:00")), [CENTINELA, RANKINGS]);
+  // Once per hour: the 20-min cron must not fire it three times.
+  for (const iso of ["2026-12-06T10:20:00", "2026-12-06T10:40:00", "2026-12-01T22:20:00", "2026-12-01T22:40:00"]) {
+    assert.ok(!planDeDisparos(utc(iso)).includes(RANKINGS), iso);
+  }
+  // The same hours on other days, and the neighbouring hours, do not.
+  for (const iso of ["2026-12-01T10:00:00", "2026-12-06T22:00:00", "2026-12-06T09:00:00",
+    "2026-12-06T11:00:00", "2026-12-01T21:00:00", "2026-12-01T23:00:00", "2026-12-02T14:00:00"]) {
+    assert.ok(!planDeDisparos(utc(iso)).includes(RANKINGS), iso);
+  }
+  // In a whole week: exactly those two slots and no other.
+  const huecos = semana().filter((f) => planDeDisparos(f).includes(RANKINGS)).map((f) => f.toISOString());
+  assert.deepEqual(huecos, ["2026-12-01T22:00:00.000Z", "2026-12-06T10:00:00.000Z"]);
+});
+
 test("nunca_lanza_bucle_ni_captura", () => {
   const vistos = new Set();
   for (const fecha of semana()) for (const wf of planDeDisparos(fecha)) vistos.add(wf);
@@ -187,9 +207,9 @@ test("recuento_de_una_semana", () => {
   assert.deepEqual(cuenta, {
     [CARTELERA]: 7, [CAREOS]: 36, [PESAJES]: 12,
     [RESULTADOS]: 99, [CONSOLIDAR]: 4, [ARBITROS]: 1, [BONUS]: 1, [CUOTAS]: 7,
-    [CENTINELA]: 168, [VIGILANTE]: 168,
+    [RANKINGS]: 2, [CENTINELA]: 168, [VIGILANTE]: 168,
   });
-  assert.equal(Object.values(cuenta).reduce((a, b) => a + b), 503);
+  assert.equal(Object.values(cuenta).reduce((a, b) => a + b), 505);
   assert.equal(maximo, 4);
   for (const h of horasCartelera) assert.match(h, /T06:00:00\.000Z$/);
 });
