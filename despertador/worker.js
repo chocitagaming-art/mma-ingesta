@@ -26,6 +26,10 @@
 //                           replaces that day's snapshot, and the scraper's
 //                           guard keeps the last good one if the page comes
 //                           back cropped.
+//                           DEPLOY ONLY AFTER R1 IS IN MAIN: before R1 the
+//                           scraper merges ufc.com's Meta and Media tabs and
+//                           keeps whichever has more rows, so every extra pass
+//                           could load the Meta ranking into `rankings`.
 //   Since 14-dic-2026 (sola-2), every hour of every day:
 //   - live-sentinel.yml     at :00. It reads the DB and decides by itself: no
 //                           card within 5 h, it ends green in seconds.

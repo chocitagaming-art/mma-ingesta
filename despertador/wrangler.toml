@@ -20,6 +20,10 @@
 #   El centinela no se despliega hasta que `queue: max` este en main (worker.js).
 #   Al desplegarlo, la hora (UTC) en DESPLEGADO, en scripts/vigilar_despertador.py,
 #   y subirlo a main: sin eso la alarma de parada no vigila nada.
+#   Los rankings de dom y mar (D1) no se despliegan hasta que R1 este en main
+#   (rankings.py lee Media y Meta por su titulo y no escribe si nada cambio).
+#   Antes de R1, el recogedor junta las dos pestanas de ufc.com y se queda con la
+#   que tenga mas filas: cada pasada de mas puede meter el Meta en `rankings`.
 #   Desplegado el 9-dic-2026 (`npx wrangler deployments list`), token mma-despertador de
 #   chocitagaming-art: caduca el 9-mar-2027. Antes, otro token y `secret put`, y la
 #   fecha nueva en CADUCA_LLAVE (scripts/vigilar_despertador.py): monitor.yml avisa
