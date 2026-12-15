@@ -61,7 +61,7 @@ import requests
 from .config import get_settings
 from .db import connect
 from .enrich_fullbody import _hero_name_matches
-from .enrich_photos_ufc import AthleteData, resolve_athlete
+from .enrich_photos_ufc import AthleteData, UfcUnavailable, resolve_athlete
 from .enrich_ranked import _build_session, _search_espn_athlete
 from .enrich_records_espn import _fetch_espn_record, resolve_record
 from .espn_fight_history import fetch_career
@@ -95,9 +95,15 @@ RecordFetcher = Callable[[str], "tuple[int, int, int] | None"]
 # The athlete's common/v3 payload (with its eventsMap) keyed by espn_id, or None.
 # Only called for fighters with a manual correction.
 EventsFetcher = Callable[[str], "dict | None"]
-# The fighter's ufc.com athlete page, keyed by his stored name, or None. Only
-# called when ESPN by id disagrees with the stored record without adding bouts.
+# The fighter's ufc.com athlete page, keyed by his stored name, or None (no such
+# page). Raises UfcUnavailable when ufc.com could not be read at all. Only called
+# when ESPN by id disagrees with the stored record without adding bouts.
 UfcFetcher = Callable[[str], "AthleteData | None"]
+
+# A ufc.com transport failure (timeout, 429, 5xx) is retried this many times in
+# total, with this pause in between (0 when the run has no delay, i.e. tests).
+UFC_ATTEMPTS = 2
+UFC_RETRY_PAUSE_SECONDS = 3.0
 
 
 def _ufc_record(
@@ -309,6 +315,7 @@ def _settle_with_ufc(
     max_delta: int,
     counts: dict[str, int],
     discrepancias: list[str],
+    retry_pause: float = 0.0,
 ) -> dict | None:
     """ESPN (by id) disagrees with the stored record without adding bouts: let
     ufc.com settle it, or report a discrepancy. Returns the planned change or None.
@@ -317,21 +324,43 @@ def _settle_with_ufc(
       non-decreasing bump over the stored record (_name_change_is_safe, the same
       rule as the name fallback) -> written. Farman Hasanov: stored 6-0-0, ESPN
       5-1-0, ufc.com 6-1-0 -> 6-1-0.
-    - ufc.com == stored -> confirmed, ESPN is the one that is wrong: quiet.
+    - ufc.com == stored and ESPN at most `max_delta` bouts behind -> confirmed,
+      ESPN is just lagging: quiet.
+    - ufc.com == stored but ESPN further behind than that (Daniel Santos 15-3-0
+      vs ESPN 0-1-0): that is not lag, the espn_id is another person's, and it
+      stays a DISCREPANCY until somebody fixes the espn_id.
+    - ufc.com unreachable (UfcUnavailable) after UFC_ATTEMPTS tries -> that night
+      says nothing about the record: a WARNING and `ufc_unavailable`, no red.
     - anything else (no page, a namesake's page, a lagging header that would LOWER
-      the record, a jump too big) -> nothing is written and, unless the exact
-      (stored, ESPN) pair is a known discrepancy, it is a DISCREPANCY: the run
-      ends red so a person looks.
+      the record, a jump too big, an unexpected error) -> nothing is written and,
+      unless the exact (stored, ESPN) pair is a known discrepancy, it is a
+      DISCREPANCY: the run ends red so a person looks.
     """
     fid, name, _espn_id, wins, losses, draws = fighter
     stored = (wins, losses, draws)
     ufc = None
     if fetch_ufc is not None:
-        try:
-            ufc = _ufc_record(name or "", fetch_ufc(name or ""))
-        except Exception as exc:  # noqa: BLE001 - one failure must not stop the sweep
-            LOGGER.warning("ufc.com fetch failed for %s: %s", name, exc)
-            ufc = None
+        for attempt in range(1, UFC_ATTEMPTS + 1):
+            try:
+                ufc = _ufc_record(name or "", fetch_ufc(name or ""))
+                break
+            except UfcUnavailable as exc:
+                if attempt < UFC_ATTEMPTS:
+                    LOGGER.info("ufc.com unreachable for %s (%s): retrying", name, exc)
+                    if retry_pause:
+                        time.sleep(retry_pause)
+                    continue
+                counts["ufc_unavailable"] += 1
+                LOGGER.warning(
+                    "ufc.com unreachable for %s after %d attempts (%s): stored %s, "
+                    "ESPN %s left as is tonight, not counted as a discrepancy",
+                    name, UFC_ATTEMPTS, exc, _fmt_rec(stored), _fmt_rec(espn),
+                )
+                return None
+            except Exception as exc:  # noqa: BLE001 - one failure must not stop the sweep
+                LOGGER.warning("ufc.com fetch failed for %s: %s", name, exc)
+                ufc = None
+                break
 
     if ufc is not None and _name_change_is_safe(stored, ufc, max_delta):
         counts["ufc_written"] += 1
@@ -343,7 +372,8 @@ def _settle_with_ufc(
             "id": fid, "name": name, "old": list(stored), "new": list(ufc),
             "espn_overall": list(espn), "fuente": "ufc.com",
         }
-    if ufc == stored:
+    espn_behind = sum(stored) - sum(espn)
+    if ufc == stored and espn_behind <= max_delta:
         counts["ufc_confirmed"] += 1
         LOGGER.info(
             "ufc.com confirms %s: stored %s == ufc.com, ESPN %s is the odd one out",
@@ -351,7 +381,15 @@ def _settle_with_ufc(
         )
         return None
 
-    seen = "not available" if ufc is None else _fmt_rec(ufc)
+    if ufc is None:
+        seen = "not available"
+    elif ufc == stored:
+        seen = (
+            f"{_fmt_rec(ufc)} confirms the stored record, but ESPN is {espn_behind} "
+            "bouts behind: the espn_id is probably another person's"
+        )
+    else:
+        seen = _fmt_rec(ufc)
     known = discrepancia_conocida(conocidas, fid, stored, espn)
     if known is not None:
         counts["discrepancias_conocidas"] += 1
@@ -418,6 +456,7 @@ def refresh_records(
         "correcciones_sin_verificar": 0,
         "ufc_written": 0,
         "ufc_confirmed": 0,
+        "ufc_unavailable": 0,
         "discrepancias": 0,
         "discrepancias_conocidas": 0,
     }
@@ -453,11 +492,12 @@ def refresh_records(
         if fetch_ufc is None:
             # ufc.com, the source that rules, for the few fighters ESPN cannot
             # settle. resolve_athlete sends the bot User-Agent and turns the
-            # /search redirect of an unknown slug into None.
+            # /search redirect of an unknown slug into None; strict=True makes a
+            # transport failure raise UfcUnavailable instead of looking the same.
             ufc_session = requests.Session()
 
             def fetch_ufc(name: str):  # noqa: ANN001
-                return resolve_athlete(ufc_session, name)
+                return resolve_athlete(ufc_session, name, strict=True)
 
     @contextlib.contextmanager
     def _conn():
@@ -555,6 +595,7 @@ def refresh_records(
             change = _settle_with_ufc(
                 (fid, name, espn_id, w, l, d), rec, fetch_ufc, conocidas,
                 max_name_delta, counts, discrepancias,
+                retry_pause=UFC_RETRY_PAUSE_SECONDS if delay else 0.0,
             )
             if change is not None:
                 planned.append(change)

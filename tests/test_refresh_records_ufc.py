@@ -30,7 +30,7 @@ from datetime import date
 import pytest
 
 from src.scrapers import refresh_fighter_records as rfr
-from src.scrapers.enrich_photos_ufc import AthleteData
+from src.scrapers.enrich_photos_ufc import AthleteData, UfcUnavailable, resolve_athlete
 from src.scrapers.record_correcciones import (
     DISCREPANCIAS_CONOCIDAS,
     DiscrepanciaConocida,
@@ -336,3 +336,159 @@ def test_the_cron_job_really_fails_and_is_watched():
     notify = yaml.safe_load((root / "notify-on-failure.yml").read_text(encoding="utf-8"))
     on = notify.get("on") or notify.get(True)
     assert wf["name"] in on["workflow_run"]["workflows"]
+
+
+# ------------------------------- review 15-dic: a bad espn_id must keep shouting
+
+
+def test_ufc_confirming_the_record_does_not_hide_an_espn_id_of_another_person(fakedb):
+    """Santos already at 15-3-0 (ufc.com wrote it, or C1 ran without the espn_id),
+    ESPN by id still 0-1-0: 17 bouts behind cannot be ESPN lagging, it is the
+    espn_id of another person. ufc.com confirming the record must not silence it."""
+    conn, counts = _run(
+        fakedb,
+        [(104, "Daniel Santos", "5104", 15, 3, 0)],
+        ufc={"Daniel Santos": _page("Daniel Santos", (15, 3, 0))},
+    )
+    assert _updates(conn) == []
+    assert counts["ufc_confirmed"] == 0
+    assert counts["discrepancias"] == 1
+
+
+def test_a_known_espn_id_problem_can_still_be_silenced_by_its_anchor(fakedb):
+    conn, counts = _run(
+        fakedb,
+        [(104, "Daniel Santos", "5104", 15, 3, 0)],
+        ufc={"Daniel Santos": _page("Daniel Santos", (15, 3, 0))},
+        conocidas=[_known(guardado=(15, 3, 0))],
+    )
+    assert counts["discrepancias"] == 0
+    assert counts["discrepancias_conocidas"] == 1
+
+
+# ------------------------- review 15-dic: a ufc.com outage is not a discrepancy
+
+
+HASANOV_FIXED = (101, "Farman Hasanov", "5101", 6, 1, 0)   # ESPN still 5-1-0
+
+
+def _run_flaky(fakedb, targets, answers):
+    """fetch_ufc answers in order: an exception instance is raised, else returned."""
+    calls: list[str] = []
+    queue = list(answers)
+
+    def fetch_ufc(name):
+        calls.append(name)
+        answer = queue.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    conn = fakedb.Connection(_responder(targets))
+    counts = rfr.refresh_records(
+        connection=conn,
+        fetch_record=lambda espn_id: ESPN.get(espn_id),
+        fetch_ufc=fetch_ufc,
+        discrepancias_conocidas=[],
+        days=14, delay=0,
+    )
+    return conn, counts, calls
+
+
+def test_a_ufc_outage_is_retried_once_and_the_retry_settles_it(fakedb):
+    conn, counts, calls = _run_flaky(
+        fakedb, [HASANOV],
+        [UfcUnavailable("timeout"), _page("Farman Hasanov", (6, 1, 0))],
+    )
+    assert calls == ["Farman Hasanov", "Farman Hasanov"]
+    assert _updates(conn) == [(6, 1, 0, 101, 6, 1, 0)]
+    assert counts["discrepancias"] == 0
+    assert counts["ufc_unavailable"] == 0
+
+
+def test_a_persistent_ufc_outage_is_a_warning_not_a_discrepancy(fakedb, caplog):
+    """Hasanov already fixed, ESPN still behind: ufc.com must confirm him every
+    night. If it cannot be reached (timeout, 429, 5xx) twice, that night says
+    nothing about the record: a WARNING and a counter, no Issue."""
+    with caplog.at_level("WARNING"):
+        conn, counts, calls = _run_flaky(
+            fakedb, [HASANOV_FIXED, STALE],
+            [UfcUnavailable("HTTP 503"), UfcUnavailable("HTTP 503")],
+        )
+    assert len(calls) == 2
+    assert counts["discrepancias"] == 0
+    assert counts["ufc_unavailable"] == 1
+    assert _updates(conn) == [(5, 3, 0, 105, 5, 3, 0)]
+    assert "ufc.com unreachable" in caplog.text
+
+
+def test_a_missing_ufc_page_is_still_a_discrepancy_and_not_retried(fakedb):
+    """None = ufc.com answered and has no page for him (404 or /search): that is
+    a real answer, so it stays red and is asked only once."""
+    conn, counts, calls = _run_flaky(fakedb, [HASANOV_FIXED], [None])
+    assert len(calls) == 1
+    assert counts["discrepancias"] == 1
+    assert counts["ufc_unavailable"] == 0
+
+
+def test_the_production_wiring_tells_an_outage_from_a_missing_page(fakedb, monkeypatch):
+    """refresh_records without injected fetchers reads ufc.com through
+    resolve_athlete(strict=True), so a transport failure arrives as
+    UfcUnavailable and not as a silent None."""
+    seen: list[dict] = []
+
+    def fake_resolve(session, name, slug=None, *, strict=False):
+        seen.append({"name": name, "strict": strict})
+        if strict:
+            raise UfcUnavailable("HTTP 429")
+        return None
+
+    monkeypatch.setattr(rfr, "get_settings", lambda: None)
+    monkeypatch.setattr(rfr, "_build_session", lambda settings: object())
+    monkeypatch.setattr(rfr, "_fetch_espn_record", lambda session, espn_id: ESPN.get(espn_id))
+    monkeypatch.setattr(rfr, "resolve_athlete", fake_resolve)
+    conn = fakedb.Connection(_responder([HASANOV_FIXED]))
+    counts = rfr.refresh_records(
+        connection=conn, discrepancias_conocidas=[], days=14, delay=0,
+    )
+    assert seen and all(call["strict"] for call in seen)
+    assert counts["ufc_unavailable"] == 1
+    assert counts["discrepancias"] == 0
+
+
+class _Resp:
+    def __init__(self, status, url="https://www.ufc.com/athlete/farman-hasanov", text=""):
+        self.status_code = status
+        self.ok = 200 <= status < 300
+        self.url = url
+        self.text = text
+        self.headers = {}
+
+
+class _Sess:
+    def __init__(self, answer):
+        self.answer = answer
+
+    def get(self, url, headers=None, timeout=None):
+        if isinstance(self.answer, BaseException):
+            raise self.answer
+        return self.answer
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [ConnectionError("reset"), TimeoutError("timed out"), _Resp(429), _Resp(503), _Resp(403)],
+)
+def test_resolve_athlete_strict_raises_on_a_transport_failure(answer):
+    with pytest.raises(UfcUnavailable):
+        resolve_athlete(_Sess(answer), "Farman Hasanov", strict=True)
+    # Default behaviour, used by the photo/bio enrichers, is unchanged.
+    assert resolve_athlete(_Sess(answer), "Farman Hasanov") is None
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [_Resp(404), _Resp(200, url="https://www.ufc.com/search?query=farman")],
+)
+def test_resolve_athlete_strict_keeps_a_missing_page_as_none(answer):
+    assert resolve_athlete(_Sess(answer), "Farman Hasanov", strict=True) is None
