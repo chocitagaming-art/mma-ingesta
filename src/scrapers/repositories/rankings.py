@@ -44,6 +44,33 @@ def delete_rankings_for_snapshot(
         return cursor.rowcount
 
 
+def latest_rankings_snapshot(
+    connection: PgConnection, promotion_id: int, on_or_before: date
+) -> list[tuple] | None:
+    """Rows of the last snapshot on or before `on_or_before`, or None [R1].
+
+    Each row: (division, rank_position, is_champion, fighter_name, fighter_id,
+    rank_change), the shape rankings._snapshot_key compares, so a run whose
+    content is the same writes nothing.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT division, rank_position, is_champion, fighter_name, fighter_id,
+                   rank_change
+              FROM rankings
+             WHERE promotion_id = %s
+               AND snapshot_date = (
+                     SELECT MAX(snapshot_date) FROM rankings
+                      WHERE promotion_id = %s AND snapshot_date <= %s
+                   )
+            """,
+            (promotion_id, promotion_id, on_or_before),
+        )
+        rows = cursor.fetchall()
+    return [tuple(row) for row in rows] or None
+
+
 def insert_ranking(connection: PgConnection, ranking: RankingRecord) -> None:
     with connection.cursor() as cursor:
         cursor.execute(

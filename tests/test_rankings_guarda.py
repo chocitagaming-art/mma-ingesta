@@ -80,7 +80,12 @@ def _page(headers: list[str], ranked: int = FULL_TABLE, ranked_by_header=None) -
     body = "".join(
         _division_html(h, i, ranked_by_header.get(h, ranked)) for i, h in enumerate(headers)
     )
-    return f"<html><body>{body}</body></html>"
+    # [R1] Under the «All Rankings» heading, as on ufc.com: the media ranking is
+    # read only there. No Meta block here, so only `rankings` is in play.
+    return (
+        '<html><body><div class="block"><h2 class="heading-2">All Rankings</h2>'
+        f"{body}</div></body></html>"
+    )
 
 
 class _Writes:
@@ -118,6 +123,8 @@ def run(monkeypatch):
     monkeypatch.setattr(rankings, "get_all_fighters", lambda _c: [])
     monkeypatch.setattr(rankings, "delete_rankings_for_snapshot", fake_delete)
     monkeypatch.setattr(rankings, "insert_ranking", fake_insert)
+    # [R1] No previous snapshot: every passing page is written.
+    monkeypatch.setattr(rankings, "latest_rankings_snapshot", lambda _c, _p, _d: None)
 
     def _run(html: str, dry_run: bool = False) -> tuple[Counter, _Writes]:
         monkeypatch.setattr(

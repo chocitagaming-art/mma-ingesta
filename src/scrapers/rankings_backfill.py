@@ -117,7 +117,9 @@ def run(from_year: int, to_year: int, *, dry_run: bool = False, delay: float = 2
                 continue
 
             counts: Counter = Counter()
-            divisions = _parse_rankings(html, counts)
+            # Wayback pages from before the Meta table have no «All Rankings»
+            # heading: read the whole page, still skipping any Meta block [R1].
+            divisions = _parse_rankings(html, counts, allow_untitled=True)
             records = _build_records(divisions, promotion_id, snapshot, fighters, counts)
             matched = counts["matched"] + counts["matched_folded"]
             print(
