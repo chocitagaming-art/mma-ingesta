@@ -675,3 +675,39 @@ def test_an_outage_still_honours_a_known_discrepancy(fakedb):
     )
     assert counts["discrepancias"] == 0
     assert counts["discrepancias_conocidas"] == 1
+
+
+# ------- review Codex 15-dic (2.ª ronda): ufc.com confirming does not hide ESPN
+
+
+def _run_espn(fakedb, espn, *, conocidas=()):
+    """Hasanov stored 6-0-0, ufc.com 6-0-0 (confirms), ESPN by id `espn`."""
+    conn = fakedb.Connection(_responder([HASANOV]))
+    counts = rfr.refresh_records(
+        connection=conn,
+        fetch_record=lambda espn_id: espn,
+        fetch_ufc=lambda name: _page("Farman Hasanov", (6, 0, 0)),
+        discrepancias_conocidas=list(conocidas),
+        days=14, delay=0,
+    )
+    return conn, counts
+
+
+@pytest.mark.parametrize("espn", [(5, 2, 0), (5, 1, 0)])
+def test_ufc_confirming_does_not_silence_espn_contradicting_the_record(fakedb, espn):
+    """Stored 6-0-0 == ufc.com, ESPN 5-2-0 (MORE bouts: "behind" is -1) or 5-1-0
+    (same total): ESPN has losses we lack. That is not ESPN lagging, it
+    contradicts the record -> red, never a quiet ufc_confirmed."""
+    conn, counts = _run_espn(fakedb, espn)
+    assert _updates(conn) == []
+    assert counts["ufc_confirmed"] == 0
+    assert counts["discrepancias"] == 1
+
+
+def test_a_known_espn_contradiction_confirmed_by_ufc_com_stays_quiet(fakedb):
+    conn, counts = _run_espn(
+        fakedb, (5, 2, 0),
+        conocidas=[_known(fighter_id=101, guardado=(6, 0, 0), espn=(5, 2, 0))],
+    )
+    assert counts["discrepancias"] == 0
+    assert counts["discrepancias_conocidas"] == 1
