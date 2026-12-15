@@ -105,6 +105,14 @@ def _is_placeholder_image(url: str | None) -> bool:
     return bool(url) and _PLACEHOLDER_RE.search(url) is not None
 
 
+class UfcUnavailable(Exception):
+    """ufc.com could not be read (network error, timeout, HTTP other than 2xx/404).
+
+    Raised only by resolve_athlete(strict=True). It says nothing about the
+    athlete: unlike a 404 or the /search redirect (no such page), the same
+    request may well work a minute later."""
+
+
 @dataclass(frozen=True)
 class AthleteData:
     headshot_url: str | None = None
@@ -379,19 +387,32 @@ def _is_page_date(debut: date | None, served_on: date) -> bool:
 
 
 def resolve_athlete(
-    session: requests.Session, name: str, slug: str | None = None
+    session: requests.Session,
+    name: str,
+    slug: str | None = None,
+    *,
+    strict: bool = False,
 ) -> AthleteData | None:
-    """Read one ufc.com athlete page. `slug` overrides the name-guessed one."""
+    """Read one ufc.com athlete page. `slug` overrides the name-guessed one.
+
+    None means "no page for this athlete" (404 or the /search redirect). By
+    default a transport failure (exception, HTTP other than 2xx/404) is ALSO
+    None; with strict=True it raises UfcUnavailable instead, for callers that
+    must not read "ufc.com was down" as "ufc.com has no such athlete"."""
     url = ATHLETE_URL.format(slug=slug or slugify(name))
     try:
         response = session.get(url, headers=_HEADERS, timeout=15)
     except Exception as exc:  # noqa: BLE001 - network issues are non-fatal
         LOGGER.warning("Fetch failed for %r (%s): %s", name, url, exc)
+        if strict:
+            raise UfcUnavailable(f"{url}: {exc}") from exc
         return None
     if response.status_code == 404:
         return None
     if not response.ok:
         LOGGER.info("HTTP %s for %r (%s)", response.status_code, name, url)
+        if strict:
+            raise UfcUnavailable(f"{url}: HTTP {response.status_code}")
         return None
     # 🪤 AN UNKNOWN SLUG DOES NOT 404 — IT REDIRECTS TO /search AND RETURNS 200.
     # So a wrong guess used to come back as a perfectly OK page with no bio at

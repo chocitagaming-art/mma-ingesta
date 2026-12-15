@@ -106,6 +106,76 @@ CORRECCIONES: list[CorreccionRecord] = [
 ]
 
 
+# ------------------------------------------------------- known discrepancies
+#
+# A DIFFERENT debt from the corrections above. refresh_fighter_records reports a
+# DISCREPANCY, and exits 1 so notify-on-failure opens an Issue, when ESPN's
+# overall disagrees with the stored record by fewer or equal bouts and ufc.com
+# cannot settle it (no page, a namesake's page, or a record that would lower
+# ours). Some of those are already understood and nothing in the code can fix
+# them; without this list the same Issue would be reopened every night.
+#
+# An entry silences ONLY its exact anchor: this fighter, with exactly this stored
+# record AND exactly this ESPN overall. As soon as either moves (a new fight, ESPN
+# fixes itself, someone corrects the row), the entry stops matching and the
+# fighter is judged again: a new discrepancy goes red as usual. The entry never
+# writes anything, and ufc.com is still asked first (if it settles the record,
+# that write wins). When an entry stops matching for good, delete it.
+
+
+@dataclass(frozen=True)
+class DiscrepanciaConocida:
+    """A stored-vs-ESPN disagreement that is understood and must not go red.
+
+    fighter_id  fighters.id.
+    guardado    the stored (wins, losses, draws) the entry is anchored to.
+    espn        the ESPN overall (wins, losses, draws) it is anchored to.
+    motivo / fuente   why it is harmless and where it was checked. Mandatory.
+    desde       when the decision was taken.
+    """
+
+    fighter_id: int
+    guardado: tuple[int, int, int]
+    espn: tuple[int, int, int]
+    motivo: str
+    fuente: str
+    desde: date
+
+
+DISCREPANCIAS_CONOCIDAS: list[DiscrepanciaConocida] = [
+    DiscrepanciaConocida(
+        fighter_id=9143,
+        guardado=(7, 3, 0),
+        espn=(7, 2, 0),
+        motivo=(
+            "Anthony Romero: ufc.com/athlete/anthony-romero is a namesake (1-0-0 "
+            "on 15-dic-2026), so ufc.com cannot settle it; ESPN 7-2-0 vs stored "
+            "7-3-0, the stored one is probably right. Check by hand (UFCStats) "
+            "before touching the row."
+        ),
+        fuente="https://www.ufc.com/athlete/anthony-romero",
+        desde=date(2026, 12, 15),
+    ),
+]
+
+
+def discrepancia_conocida(
+    conocidas: list[DiscrepanciaConocida],
+    fighter_id: int,
+    stored: tuple[int, int, int],
+    espn: tuple[int, int, int],
+) -> DiscrepanciaConocida | None:
+    """The entry anchored to exactly (fighter_id, stored, espn), or None."""
+    for k in conocidas:
+        if (
+            k.fighter_id == fighter_id
+            and tuple(k.guardado) == tuple(stored)
+            and tuple(k.espn) == tuple(espn)
+        ):
+            return k
+    return None
+
+
 # --------------------------------------------------------------------------- logic
 
 
