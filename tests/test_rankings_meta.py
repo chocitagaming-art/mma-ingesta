@@ -500,6 +500,77 @@ def test_todays_page_writes_media_to_rankings_and_meta_to_rankings_meta(run):
     assert not any(r.division.endswith("pound_for_pound") for r, _t in db.meta)
 
 
+def _rename_media_heading(wrapper) -> None:
+    heading = wrapper.find("h2", string=lambda s: s and s.strip() == MEDIA_TITLE)
+    heading.string = "Rankings by the Panel"
+
+
+def test_shared_wrapper_media_title_and_cells_renamed_keep_media_out_of_rankings_meta(run):
+    """Codex, 15-dic (2.ª ronda): both tabs in one wrapper, and ufc.com renames
+    the «All Rankings» title AND the media cell class. The Meta read only
+    skipped groupings with a media signal, so with both gone the media ones
+    (P4P included) got in, and the media lightweight (first seen, same 15 rows)
+    replaced Lopes with Topuria in `rankings_meta`, guard green. A grouping now
+    needs a POSITIVE Meta signal, and P4P never enters the Meta table."""
+    soup = BeautifulSoup(_fixture_html(), "lxml")
+    wrapper, _media_lw, _meta_lw = _shared_wrapper_lightweights(soup)
+    _rename_media_heading(wrapper)
+    _rename_media_cells(wrapper)
+    go, db = run
+
+    counts = go(str(soup))
+
+    assert counts["guarda_rankings"] == 1 and db.media == []  # no «All Rankings»: red
+    assert counts["meta_written"] == len(db.meta) == 176
+    assert {r.division for r, _t in db.meta} == WEIGHT_SLUGS
+    meta_lw = [r for r, _t in db.meta if r.division == "lightweight" and r.rank_position == 1]
+    assert meta_lw[0].fighter_name == "Diego Lopes"
+    assert counts["meta_duplicate_groupings"] == 0
+
+
+def test_p4p_never_enters_the_meta_table():
+    """Even a P4P grouping with every Meta signal is not a Meta division."""
+    from src.scrapers.rankings import _parse_meta_rankings
+
+    soup = BeautifulSoup(_fixture_html(), "lxml")
+    media, meta = _block(soup, MEDIA_TITLE), _block(soup, META_TITLE)
+    p4p = next(
+        g for g in media.select("div.view-grouping")
+        if "pound-for-pound" in g.select_one("div.view-grouping-header").get_text().lower()
+    )
+    for td in p4p.select(f"td.{MEDIA_CELL}, td.{MEDIA_CELL}-change"):
+        td["class"] = [c.replace(MEDIA_CELL, META_CELL) for c in td["class"]]
+    meta.select_one("div.view-grouping").insert_before(p4p.extract())
+
+    counts: Counter = Counter()
+    divisions = _parse_meta_rankings(str(soup), counts)
+
+    assert {d.slug for d in divisions} == WEIGHT_SLUGS
+
+
+def test_both_titles_before_both_tables_writes_no_media_and_the_right_meta(run, monkeypatch):
+    """Codex, 15-dic (2.ª ronda): if ufc.com puts both titles (as tabs) before
+    both tables, every grouping comes «after» «All Meta Rankings» and the media
+    read gets 0 divisions. That must be a RED cron that writes nothing to
+    `rankings`, never a wrong media snapshot; the Meta table, told apart by its
+    cells, is still written right."""
+    soup = BeautifulSoup(_fixture_html(), "lxml")
+    wrapper = _both_blocks_in_one_container(soup)
+    meta_heading = wrapper.find("h2", string=lambda s: s and s.strip() == META_TITLE)
+    media_heading = wrapper.find("h2", string=lambda s: s and s.strip() == MEDIA_TITLE)
+    media_heading.insert_after(meta_heading.extract())
+    go, db = run
+
+    counts = go(str(soup))
+
+    assert counts["divisions_parsed"] == 0
+    assert counts["guarda_rankings"] == 1 and counts["written"] == 0 and db.media == []
+    assert counts["meta_written"] == len(db.meta) == 176
+    meta_lw = [r for r, _t in db.meta if r.division == "lightweight" and r.rank_position == 1]
+    assert meta_lw[0].fighter_name == "Diego Lopes"
+    assert _exit_code(monkeypatch, counts) not in (0, None)
+
+
 def test_without_the_meta_block_media_is_still_written_and_the_log_warns(
     run, monkeypatch, caplog
 ):

@@ -301,7 +301,8 @@ RANK_CHANGE_CELL_SELECTOR = (
 #   1. its cells (views-field-meta-weight-class-rank vs views-field-weight-class-rank);
 #   2. the Drupal view it sits in (view-display-id-meta_rankings);
 #   3. the titled heading it comes after in the document.
-# A grouping is read for one table only if NO signal points at the other one.
+# A grouping is read for one table only if NO signal points at the other one;
+# the Meta table also needs at least one signal pointing at it.
 
 
 def _heading_before(grouping) -> str | None:
@@ -380,9 +381,16 @@ def _parse_meta_rankings(html: str, counts: Counter) -> list[ParsedDivision]:
     if block is None:
         counts["block_missing"] += 1
         return []
-    # Same defence as the media side: skip any grouping a signal calls media.
-    groupings = [g for g in block.select("div.view-grouping") if not _is_media_grouping(g)]
-    return _parse_groupings(groupings, counts)
+    # A grouping enters only with a POSITIVE Meta signal (cells, view or the
+    # «All Meta Rankings» heading before it) and no media one: "no media signal"
+    # alone let the media tab in when ufc.com renamed both the «All Rankings»
+    # title and the media cells in a shared wrapper (Codex, 15-dic, 2nd round).
+    groupings = [
+        g for g in block.select("div.view-grouping")
+        if _is_meta_grouping(g, None) and not _is_media_grouping(g)
+    ]
+    # The Meta table has no P4P: one showing up here is not a Meta division.
+    return [d for d in _parse_groupings(groupings, counts) if d.slug not in P4P_SLUGS]
 
 
 def _parse_updated_text(html: str, which: str) -> str | None:
