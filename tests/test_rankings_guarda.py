@@ -110,7 +110,7 @@ def run(monkeypatch):
         writes.deleted += 1
         return 0
 
-    def fake_insert(_conn, _record):
+    def fake_insert(_conn, _record, **_text):
         writes.inserted += 1
 
     monkeypatch.setattr(
@@ -125,7 +125,9 @@ def run(monkeypatch):
     monkeypatch.setattr(rankings, "delete_rankings_for_snapshot", fake_delete)
     monkeypatch.setattr(rankings, "insert_ranking", fake_insert)
     # [R1] No previous snapshot: every passing page is written.
-    monkeypatch.setattr(rankings, "latest_rankings_snapshot", lambda _c, _p, _d: None)
+    monkeypatch.setattr(rankings, "latest_rankings_snapshot", lambda _c, _p, _d, **_kw: None)
+    # [dat-5] Migration 041 applied (rankings.ufc_updated_text).
+    monkeypatch.setattr(rankings, "rankings_have_updated_text", lambda _c: True)
 
     def _run(html: str, dry_run: bool = False) -> tuple[Counter, _Writes]:
         monkeypatch.setattr(

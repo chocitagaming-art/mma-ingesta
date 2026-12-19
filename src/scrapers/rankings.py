@@ -19,6 +19,11 @@ was the Meta table).
 A run whose content equals the last snapshot of the same table writes nothing
 ("sin cambios"): the alarm clock runs this cron several times a week.
 
+Each table also keeps its tab's footer, ufc.com's own date («Last updated:
+Tuesday, Dec. 08»): rankings_meta.ufc_updated_text (040) and, for the media
+table, rankings.ufc_updated_text (041, dat-5). The web shows that date, not the
+day we collected it. See _media_unchanged for how it enters «sin cambios».
+
 Source note
 -----------
 We read the English ufc.com/rankings page, which is server-rendered HTML (no JS
@@ -71,6 +76,7 @@ from .repositories.rankings import (
     get_ufc_promotion_id,
     insert_ranking,
     latest_rankings_snapshot,
+    rankings_have_updated_text,
 )
 from .repositories.rankings_meta import (
     META_COLUMNS,  # noqa: F401  (re-exported for the migration test)
@@ -665,6 +671,30 @@ def _same_snapshot(rows: list[tuple], latest: list[tuple] | None) -> bool:
     return Counter(rows) == Counter(tuple(row) for row in latest)
 
 
+def _media_unchanged(
+    records: list[RankingRecord],
+    updated_text: str | None,
+    latest: list[tuple] | None,
+    *,
+    with_text: bool,
+) -> bool:
+    """«Sin cambios» for the media table [dat-5].
+
+    With migration 041 the «Last updated» text is part of the content, as in
+    the Meta table: a stored NULL (every snapshot before 041) against today's
+    text is a change ONCE, and that run stores the text. A page that lost its
+    footer (updated_text None) compares the ranking alone: rewriting it with
+    NULL would make the web date it today. Without 041 (`with_text` False),
+    the old comparison.
+    """
+    rows = [_record_row(r) for r in records]
+    if not with_text:
+        return _same_snapshot(rows, latest)
+    if updated_text is None:
+        return _same_snapshot(rows, None if latest is None else [tuple(row)[:6] for row in latest])
+    return _same_snapshot([(*row, updated_text) for row in rows], latest)
+
+
 # Counters of the Meta table copied to the summary with a "meta_" prefix.
 META_COUNT_KEYS = (
     "divisions_parsed", "rows_parsed", "full_mens_divisions", "thin_weight_divisions",
@@ -754,11 +784,24 @@ def scrape_rankings(snapshot_date: date | None = None, dry_run: bool = False) ->
         if media_ok:
             records = _build_records(divisions, promotion_id, snapshot, fighters, counts)
             counts["total_rows"] = len(records)
+            # [dat-5] ufc.com's own date for this table, kept with each row
+            # (migration 041) so the web shows it instead of the day we collected it.
+            media_updated_text = _parse_updated_text(html, "media")
+            counts["updated_text"] = media_updated_text or ""
+            with_text = rankings_have_updated_text(connection)
+            if not with_text:
+                counts["texto_sin_columna"] = 1
+                LOGGER.warning(
+                    "Falta la columna rankings.ufc_updated_text (migracion 041 sin aplicar): "
+                    "el ranking de periodistas se guarda sin la fecha de ufc.com."
+                )
             latest = (
                 None if promotion_id is None  # dry run, no UFC row yet: nothing to compare
-                else latest_rankings_snapshot(connection, promotion_id, snapshot)
+                else latest_rankings_snapshot(
+                    connection, promotion_id, snapshot, with_text=with_text
+                )
             )
-            if _same_snapshot([_record_row(r) for r in records], latest):
+            if _media_unchanged(records, media_updated_text, latest, with_text=with_text):
                 counts["sin_cambios"] = 1
                 LOGGER.info(
                     "Rankings (periodistas) sin cambios desde el ultimo snapshot: "
@@ -771,7 +814,13 @@ def scrape_rankings(snapshot_date: date | None = None, dry_run: bool = False) ->
                     deleted = delete_rankings_for_snapshot(connection, promotion_id, snapshot)
                     counts["deleted_existing"] = deleted
                     for record in records:
-                        insert_ranking(connection, record)
+                        if with_text:
+                            insert_ranking(
+                                connection, record,
+                                with_text=True, ufc_updated_text=media_updated_text,
+                            )
+                        else:
+                            insert_ranking(connection, record)
                     connection.commit()
                     counts["written"] = len(records)
                 except Exception:
@@ -832,6 +881,8 @@ def _build_summary(counts: Counter) -> str:
         "correcciones_aplicadas", "correcciones_ya_no_necesarias",
         "correcciones_sin_efecto", "correcciones_caducadas",
         "sin_cambios", "deleted_existing", "written",
+        # [dat-5] ufc.com's «Last updated» of the media tab (migration 041)
+        "updated_text", "texto_sin_columna",
         # [R1] the Meta table (rankings_meta)
         "meta_sin_bloque", "guarda_rankings_meta", "meta_tabla_ausente",
         "meta_updated_text",
@@ -875,6 +926,15 @@ def main() -> None:
             "Falta la tabla rankings_meta: aplicar la migracion 040. "
             "El ranking de periodistas si se escribio."
         )
+    if counts.get("texto_sin_columna"):
+        # [dat-5] The ranking itself is fine; the web keeps showing the day we
+        # collected it until someone applies 041. Red so that someone does.
+        media = (
+            "El ranking de periodistas si se escribio, sin la fecha de ufc.com."
+            if counts.get("written")
+            else "El ranking de periodistas estaba sin cambios: no se escribio nada."
+        )
+        sys.exit(f"Falta la columna rankings.ufc_updated_text: aplicar la migracion 041. {media}")
     # A page without the Meta block (meta_sin_bloque) only warns: ufc.com may
     # drop the tab, and that is not a broken parser.
 

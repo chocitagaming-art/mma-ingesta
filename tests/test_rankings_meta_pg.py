@@ -164,7 +164,28 @@ def test_without_migration_040_every_call_says_so(conn):
 
 
 def test_media_latest_snapshot_reads_the_last_one_of_the_promotion(conn):
-    with conn.cursor() as cursor:
+    _temp_media_rankings(conn)
+    for record in SNAPSHOT:
+        insert_ranking(conn, record)
+    insert_ranking(conn, _rec("flyweight", 1, "Older", fighter_id=33, day=DIC_8))
+    # Another promotion, later: never mixed in.
+    insert_ranking(conn, RankingRecord(44, 2, "flyweight", 1, date(2026, 12, 20), False, "X", None))
+
+    latest = latest_rankings_snapshot(conn, 1, DIC_15)
+    assert rankings._same_snapshot([rankings._record_row(r) for r in SNAPSHOT], latest)
+    assert latest_rankings_snapshot(conn, 1, DIC_12) == [
+        ("flyweight", 1, False, "Older", 33, None)
+    ]
+    assert latest_rankings_snapshot(conn, 1, date(2026, 12, 1)) is None
+
+
+MIGRATION_041 = MIGRATION.with_name("041_rankings_ufc_updated_text.sql")
+MEDIA_UPDATED = "Last updated: Tuesday, Dec. 08"
+
+
+def _temp_media_rankings(connection) -> None:
+    """A TEMP `rankings` with the columns production has BEFORE migration 041."""
+    with connection.cursor() as cursor:
         cursor.execute(
             """
             CREATE TEMP TABLE rankings (
@@ -181,19 +202,64 @@ def test_media_latest_snapshot_reads_the_last_one_of_the_promotion(conn):
             )
             """
         )
-    _assert_session_temp(conn, "rankings")
+    _assert_session_temp(connection, "rankings")
+
+
+def _apply_041_column(connection) -> None:
+    """The ALTER of migration 041, run as written (it resolves to the TEMP table)."""
+    sql = MIGRATION_041.read_text(encoding="utf-8")
+    match = re.search(r"ALTER TABLE rankings\s+ADD COLUMN IF NOT EXISTS ufc_updated_text TEXT;", sql)
+    assert match, "the ALTER of migration 041 not found"
+    with connection.cursor() as cursor:
+        cursor.execute(match.group(0))
+        # Idempotent: a second run changes nothing.
+        cursor.execute(match.group(0))
+
+
+def test_media_text_column_round_trip_and_the_old_rows_read_as_null(conn):
+    """[dat-5] Before 041 the probe says no; after it, the rows written before
+    read back with NULL text and the new ones with ufc.com's line."""
+    from src.scrapers.repositories.rankings import rankings_have_updated_text
+
+    _temp_media_rankings(conn)
+    assert rankings_have_updated_text(conn) is False
+    insert_ranking(conn, _rec("flyweight", 1, "Old", fighter_id=33, day=DIC_8))
+
+    _apply_041_column(conn)
+    assert rankings_have_updated_text(conn) is True
+    assert latest_rankings_snapshot(conn, 1, DIC_12, with_text=True) == [
+        ("flyweight", 1, False, "Old", 33, None, None)
+    ]
+
+    for record in SNAPSHOT:
+        insert_ranking(conn, record, with_text=True, ufc_updated_text=MEDIA_UPDATED)
+    latest = latest_rankings_snapshot(conn, 1, DIC_15, with_text=True)
+    rows = [(*rankings._record_row(r), MEDIA_UPDATED) for r in SNAPSHOT]
+    assert rankings._same_snapshot(rows, latest)
+    # The legacy read keeps its six columns.
+    assert all(len(row) == 6 for row in latest_rankings_snapshot(conn, 1, DIC_15))
+
+
+def test_media_upsert_also_refreshes_the_text(conn):
+    _temp_media_rankings(conn)
+    _apply_041_column(conn)
+    record = SNAPSHOT[1]
+    insert_ranking(conn, record, with_text=True, ufc_updated_text=None)
+    insert_ranking(conn, record, with_text=True, ufc_updated_text=MEDIA_UPDATED)
+    assert latest_rankings_snapshot(conn, 1, DIC_15, with_text=True) == [
+        (*rankings._record_row(record), MEDIA_UPDATED)
+    ]
+
+
+def test_without_migration_041_the_legacy_read_and_insert_still_work(conn):
+    from src.scrapers.repositories.rankings import rankings_have_updated_text
+
+    _temp_media_rankings(conn)
+    assert rankings_have_updated_text(conn) is False
     for record in SNAPSHOT:
         insert_ranking(conn, record)
-    insert_ranking(conn, _rec("flyweight", 1, "Older", fighter_id=33, day=DIC_8))
-    # Another promotion, later: never mixed in.
-    insert_ranking(conn, RankingRecord(44, 2, "flyweight", 1, date(2026, 12, 20), False, "X", None))
-
     latest = latest_rankings_snapshot(conn, 1, DIC_15)
     assert rankings._same_snapshot([rankings._record_row(r) for r in SNAPSHOT], latest)
-    assert latest_rankings_snapshot(conn, 1, DIC_12) == [
-        ("flyweight", 1, False, "Older", 33, None)
-    ]
-    assert latest_rankings_snapshot(conn, 1, date(2026, 12, 1)) is None
 
 
 def test_reading_the_ufc_promotion_never_writes_it(conn):
