@@ -42,8 +42,16 @@ RAIZ = Path(__file__).resolve().parents[1]
 FIXTURE = RAIZ / "tests" / "fixtures" / "ufc_rankings_2026_12_15.html"
 MIGRACION_040 = RAIZ / "db" / "migrations" / "040_rankings_meta.sql"
 
+MIGRACION_041 = RAIZ / "db" / "migrations" / "041_rankings_ufc_updated_text.sql"
+
 MEDIA_TITLE = "All Rankings"
 META_TITLE = "All Meta Rankings"
+
+# [dat-5] The media tab's footer in the fixture (ufc.com updated it on the 8th).
+MEDIA_UPDATED = "Last updated: Tuesday, Dec. 08"
+# What the fake insert records when the run did not pass any text at all (the
+# legacy insert, for a database without migration 041).
+NO_TEXT_ARG = object()
 
 WEIGHT_SLUGS = {
     "flyweight", "bantamweight", "featherweight", "lightweight", "welterweight",
@@ -361,6 +369,12 @@ class _Db:
     def __init__(self) -> None:
         self.connected = False
         self.media: list = []
+        # [dat-5] The «Last updated» text each committed media row was written
+        # with, parallel to `media`; NO_TEXT_ARG when the insert did not pass
+        # one (the legacy insert, without migration 041).
+        self.media_texts: list = []
+        self.media_text_column = True  # migration 041 applied
+        self.latest_media_asked_with_text: bool | None = None
         self.meta: list = []
         self.media_deleted = 0
         self.meta_deleted = 0
@@ -373,7 +387,9 @@ class _Db:
         self._reset_pending()
 
     def _reset_pending(self) -> None:
-        self.pending = {"media": [], "meta": [], "media_deleted": 0, "meta_deleted": 0}
+        self.pending = {
+            "media": [], "media_texts": [], "meta": [], "media_deleted": 0, "meta_deleted": 0,
+        }
 
     def _pending_count(self) -> int:
         return len(self.pending["media"]) + len(self.pending["meta"]) + \
@@ -382,6 +398,7 @@ class _Db:
     def commit(self) -> None:
         self.commits += 1
         self.media.extend(self.pending["media"])
+        self.media_texts.extend(self.pending["media_texts"])
         self.meta.extend(self.pending["meta"])
         self.media_deleted += self.pending["media_deleted"]
         self.meta_deleted += self.pending["meta_deleted"]
@@ -409,8 +426,12 @@ def run(monkeypatch):
         finally:
             db.close()
 
-    def fake_insert(_conn, record):
+    def fake_insert(_conn, record, *, with_text=False, ufc_updated_text=None):
+        if with_text and not db.media_text_column:
+            # As Postgres would: the column of migration 041 is not there.
+            raise RuntimeError('column "ufc_updated_text" of relation "rankings" does not exist')
         db.pending["media"].append(record)
+        db.pending["media_texts"].append(ufc_updated_text if with_text else NO_TEXT_ARG)
 
     def fake_delete(_conn, _promotion_id, _snapshot):
         db.pending["media_deleted"] += 1
@@ -438,9 +459,18 @@ def run(monkeypatch):
     monkeypatch.setattr(rankings, "insert_ranking", fake_insert)
     monkeypatch.setattr(rankings, "delete_rankings_meta_for_snapshot", fake_delete_meta)
     monkeypatch.setattr(rankings, "insert_ranking_meta", fake_insert_meta)
-    monkeypatch.setattr(
-        rankings, "latest_rankings_snapshot", lambda _c, _p, _d: db.latest_media
-    )
+    def fake_latest_media(_c, _p, _d, *, with_text=False):
+        # Rows are stored WITH the text (7-tuples, as after migration 041); the
+        # legacy read returns the first six columns, as the real one does.
+        db.latest_media_asked_with_text = with_text
+        if with_text and not db.media_text_column:
+            raise RuntimeError('column "ufc_updated_text" does not exist')
+        if db.latest_media is None:
+            return None
+        return [tuple(row) if with_text else tuple(row)[:6] for row in db.latest_media]
+
+    monkeypatch.setattr(rankings, "latest_rankings_snapshot", fake_latest_media)
+    monkeypatch.setattr(rankings, "rankings_have_updated_text", lambda _c: db.media_text_column)
 
     def fake_latest_meta(_c, _d):
         if db.meta_table_missing:
@@ -458,10 +488,12 @@ def run(monkeypatch):
     return _run, db
 
 
-def _media_rows(records) -> list[tuple]:
-    """The rows latest_rankings_snapshot returns, from what a run inserted."""
+def _media_rows(records, text: str | None = MEDIA_UPDATED) -> list[tuple]:
+    """The rows latest_rankings_snapshot(with_text=True) returns, from what a
+    run inserted, stored with ufc.com's «Last updated» `text` [dat-5]."""
     return [
-        (r.division, r.rank_position, r.is_champion, r.fighter_name, r.fighter_id, r.rank_change)
+        (r.division, r.rank_position, r.is_champion, r.fighter_name, r.fighter_id, r.rank_change,
+         text)
         for r in records
     ]
 
@@ -770,6 +802,155 @@ def test_summary_reports_the_meta_counters():
         assert key in summary
 
 
+# ------------------------------------------- [dat-5] the date of the media tab
+#
+# The web said «actualizados el 10 dic» for the journalists' ranking (the day we
+# collected it) while ufc.com says «Last updated: Tuesday, Dec. 08». The Meta
+# table already keeps its footer (rankings_meta.ufc_updated_text, dat-1); the
+# media one now goes to rankings.ufc_updated_text (migration 041), and is part
+# of what «sin cambios» compares, as in the Meta table.
+#
+# Decided: an old snapshot stored with NULL text (all of them before 041) and
+# the same ranking counts as a change ONCE: that run writes today's snapshot
+# with the text, so the web can show ufc.com's date from then on; the next run
+# compares text against text and writes nothing. Filling the text into the old
+# snapshot instead was ruled out: a text newer than that snapshot's date
+# («Dec. 15» on a snapshot of the 10th) is read by the web as LAST year.
+
+
+def _without_media_footer(html: str) -> str:
+    soup = BeautifulSoup(html, "lxml")
+    soup.select_one("p.list-denotions__updated--media").decompose()
+    return str(soup)
+
+
+def test_the_media_rows_carry_ufc_com_last_updated_text(run):
+    go, db = run
+    counts = go(_fixture_html())
+
+    assert counts["written"] == len(db.media) == 206
+    assert set(db.media_texts) == {MEDIA_UPDATED}
+    assert counts["updated_text"] == MEDIA_UPDATED
+    assert db.latest_media_asked_with_text is True
+
+
+def test_same_ranking_and_same_text_writes_nothing(run):
+    go, db = run
+    go(_fixture_html())
+    db.latest_media = _media_rows(db.media)
+    db.media, db.media_texts, db.media_deleted = [], [], 0
+
+    counts = go(_fixture_html())
+
+    assert counts["sin_cambios"] == 1 and counts["written"] == 0
+    assert db.media == [] and db.media_deleted == 0
+
+
+def test_an_old_snapshot_without_text_is_rewritten_once_with_it_and_then_left_alone(run):
+    go, db = run
+    go(_fixture_html())
+    # The snapshot as it is in production before migration 041: same ranking, NULL text.
+    db.latest_media = _media_rows(db.media, text=None)
+    db.media, db.media_texts, db.media_deleted = [], [], 0
+
+    first = go(_fixture_html())
+
+    assert first["written"] == 206 and first.get("sin_cambios", 0) == 0
+    assert set(db.media_texts) == {MEDIA_UPDATED}
+    # The next run finds that snapshot, text and all: nothing to write. Not forever.
+    db.latest_media = _media_rows(db.media, text=db.media_texts[0])
+    db.media, db.media_texts, db.media_deleted = [], [], 0
+
+    second = go(_fixture_html())
+
+    assert second["sin_cambios"] == 1 and second["written"] == 0 and db.media == []
+
+
+def test_a_new_media_updated_text_alone_is_a_new_snapshot(run):
+    """As in the Meta table: ufc.com re-dating the same ranking is news."""
+    go, db = run
+    go(_fixture_html())
+    db.latest_media = _media_rows(db.media, text="Last updated: Tuesday, Dec. 01")
+    db.media, db.media_texts = [], []
+
+    counts = go(_fixture_html())
+
+    assert counts["written"] == 206 and set(db.media_texts) == {MEDIA_UPDATED}
+
+
+def test_a_page_without_the_media_footer_does_not_rewrite_an_unchanged_ranking(run):
+    """The footer vanishing is not news: writing today's snapshot with NULL
+    would make the web say «actualizados» today. The stored date stays."""
+    go, db = run
+    go(_fixture_html())
+    db.latest_media = _media_rows(db.media)
+    db.media, db.media_texts, db.media_deleted = [], [], 0
+
+    counts = go(_without_media_footer(_fixture_html()))
+
+    assert counts["sin_cambios"] == 1 and db.media == [] and db.media_deleted == 0
+
+
+def test_a_page_without_the_media_footer_and_a_new_ranking_is_written_with_null_text(run):
+    go, db = run
+    go(_fixture_html())
+    db.latest_media = [
+        (*row[:3], "Someone Else" if row[:2] == ("lightweight", 1) else row[3], *row[4:])
+        for row in _media_rows(db.media)
+    ]
+    db.media, db.media_texts = [], []
+
+    counts = go(_without_media_footer(_fixture_html()))
+
+    assert counts["written"] == 206 and set(db.media_texts) == {None}
+    assert counts["updated_text"] == ""
+
+
+def test_without_migration_041_media_is_written_without_the_text_and_the_cron_goes_red(
+    run, monkeypatch
+):
+    """The ingest deployed before the migration: the journalists' ranking is
+    still written (legacy insert, no text column named) and the cron goes red
+    so someone applies 041."""
+    go, db = run
+    db.media_text_column = False
+
+    counts = go(_fixture_html())
+
+    assert counts["written"] == len(db.media) == 206
+    assert set(db.media_texts) == {NO_TEXT_ARG}
+    assert db.latest_media_asked_with_text is False
+    assert counts["texto_sin_columna"] == 1
+    assert _exit_code(monkeypatch, counts) not in (0, None)
+
+
+def test_without_migration_041_an_unchanged_ranking_is_still_sin_cambios(run):
+    """No spurious snapshot every run while 041 is missing: the comparison
+    is the old one, without the text."""
+    go, db = run
+    db.media_text_column = False
+    go(_fixture_html())
+    db.latest_media = _media_rows(db.media, text=None)
+    db.media, db.media_texts, db.media_deleted = [], [], 0
+
+    counts = go(_fixture_html())
+
+    assert counts["sin_cambios"] == 1 and db.media == [] and db.media_deleted == 0
+
+
+def test_with_migration_041_the_cron_stays_green(run, monkeypatch):
+    go, _db = run
+    counts = go(_fixture_html())
+    assert counts.get("texto_sin_columna", 0) == 0
+    assert _exit_code(monkeypatch, counts) in (0, None)
+
+
+def test_summary_reports_the_media_text_counters():
+    summary = json.loads(rankings._build_summary(Counter({"updated_text": MEDIA_UPDATED})))
+    assert summary["updated_text"] == MEDIA_UPDATED
+    assert "texto_sin_columna" in summary
+
+
 # ----------------------------------------------------------------- migration
 
 
@@ -797,3 +978,25 @@ def test_migration_040_has_the_columns_the_scraper_writes():
         assert column in plano, column
     assert "unique (division, rank_position, snapshot_date)" in plano
     assert "references fighters(id) on delete set null" in plano
+
+
+def test_migration_041_only_adds_the_media_text_column_to_rankings():
+    """[dat-5] Additive, idempotent, one transaction, and readable by the web."""
+    plano = _sin_comentarios(MIGRACION_041.read_text(encoding="utf-8"))
+    assert plano.startswith("begin;") and plano.endswith("commit;")
+    assert "set local lock_timeout" in plano
+    assert "alter table rankings add column if not exists ufc_updated_text text;" in plano
+    assert "grant select on table rankings to mma_app_readonly" in plano
+    assert plano.count("alter table") == 1
+    for forbidden in ("drop ", "insert into", "update ", "delete from", "truncate",
+                      "not null", "default", "rankings_meta"):
+        assert forbidden not in plano, forbidden
+    # Nothing new for the model's role: it already reads `rankings` by a table grant.
+    assert "mma_prediction_ro" not in plano
+
+
+def test_migration_041_is_the_next_free_number():
+    numbers = sorted(
+        int(path.name[:3]) for path in (RAIZ / "db" / "migrations").glob("[0-9][0-9][0-9]_*.sql")
+    )
+    assert numbers.count(41) == 1 and numbers[-1] == 41
