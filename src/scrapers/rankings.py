@@ -929,10 +929,12 @@ def main() -> None:
     if counts.get("texto_sin_columna"):
         # [dat-5] The ranking itself is fine; the web keeps showing the day we
         # collected it until someone applies 041. Red so that someone does.
-        sys.exit(
-            "Falta la columna rankings.ufc_updated_text: aplicar la migracion 041. "
+        media = (
             "El ranking de periodistas si se escribio, sin la fecha de ufc.com."
+            if counts.get("written")
+            else "El ranking de periodistas estaba sin cambios: no se escribio nada."
         )
+        sys.exit(f"Falta la columna rankings.ufc_updated_text: aplicar la migracion 041. {media}")
     # A page without the Meta block (meta_sin_bloque) only warns: ufc.com may
     # drop the tab, and that is not a broken parser.
 

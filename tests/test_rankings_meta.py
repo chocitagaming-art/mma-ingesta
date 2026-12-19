@@ -938,6 +938,24 @@ def test_without_migration_041_an_unchanged_ranking_is_still_sin_cambios(run):
     assert counts["sin_cambios"] == 1 and db.media == [] and db.media_deleted == 0
 
 
+def test_without_migration_041_the_red_message_only_says_written_when_it_was(run, monkeypatch):
+    """[dat-5, review] The red exit must not claim «se escribio» when nothing
+    was written (ranking unchanged): whoever reads the alarm gets the truth."""
+    go, db = run
+    db.media_text_column = False
+    written = go(_fixture_html())
+    db.latest_media = _media_rows(db.media, text=None)
+    db.media, db.media_texts, db.media_deleted = [], [], 0
+    unchanged = go(_fixture_html())
+    # _exit_code patches scrape_rankings, so both runs go before it.
+    assert "si se escribio" in str(_exit_code(monkeypatch, written))
+    message = str(_exit_code(monkeypatch, unchanged))
+
+    assert unchanged["written"] == 0
+    assert "041" in message and "si se escribio" not in message
+    assert "sin cambios" in message
+
+
 def test_with_migration_041_the_cron_stays_green(run, monkeypatch):
     go, _db = run
     counts = go(_fixture_html())
@@ -995,8 +1013,9 @@ def test_migration_041_only_adds_the_media_text_column_to_rankings():
     assert "mma_prediction_ro" not in plano
 
 
-def test_migration_041_is_the_next_free_number():
-    numbers = sorted(
+def test_migration_041_number_is_not_repeated():
+    # Only that 041 is unique: a later 042 must not turn this red.
+    numbers = [
         int(path.name[:3]) for path in (RAIZ / "db" / "migrations").glob("[0-9][0-9][0-9]_*.sql")
-    )
-    assert numbers.count(41) == 1 and numbers[-1] == 41
+    ]
+    assert numbers.count(41) == 1
