@@ -17,4 +17,4 @@ anthropic==0.111.0
 # Canal alfa de las fotos del Salón de la Fama (src/scrapers/measure_photo_cutout.py:
 # ¿viene recortada o con fondo?). Lo instala también seed-hall-of-fame.yml, y el CI
 # lo recibe por aquí: sin él, tests/test_measure_photo_cutout.py no importaría.
-pillow==12.2.0
+pillow==13.0.0
