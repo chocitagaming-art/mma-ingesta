@@ -80,6 +80,21 @@ jobs:
             | jq -r '.[] | "\(.event.timestamp)  \(.event.type)  \(.event.details | tostring)"' \
             | redactar
 
+      # Render gratis da 750 h de instancia al mes PARA TODA LA CUENTA, y el
+      # despertador tiene este servicio despierto las 24 h (~744 h en un mes de 31
+      # dias): un segundo servicio web gratis encendido agotaria el cupo y Render
+      # los pararia todos hasta el mes siguiente. Solo recuentos: nada de nombres
+      # ni direcciones, que este registro es publico.
+      - name: Servicios que gastan el cupo gratis
+        run: |
+          set -euo pipefail
+          curl -fsS -H "Authorization: Bearer $RENDER_API_KEY" -H "Accept: application/json" \
+            "https://api.render.com/v1/services?limit=100" \
+            | jq '[.[].service] | {servicios: length,
+                   web_gratis: (map(select(.type == "web_service" and .serviceDetails.plan == "free")) | length),
+                   web_gratis_encendidos: (map(select(.type == "web_service" and .serviceDetails.plan == "free"
+                                                      and .suspended == "not_suspended")) | length)}'
+
       - name: Lineas de log (tachadas)
         if: ${{ inputs.con_logs }}
         run: |
