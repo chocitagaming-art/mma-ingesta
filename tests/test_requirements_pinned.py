@@ -145,6 +145,33 @@ def test_same_package_same_version_across_files():
     assert clashes == [], "\n".join(clashes)
 
 
+def test_workflow_pins_match_requirements():
+    """Una subida de seguridad en requirements no puede dejar atras la version
+    que un workflow instala por su cuenta (seg-3: Pillow en seed-hall-of-fame)."""
+    pins = {
+        _canon(m["name"]): m["ver"]
+        for p in REQ_FILES
+        for _, line in _requirement_lines(p)
+        if (m := PINNED.match(line))
+    }
+    compared, clashes = 0, []
+    for w in WORKFLOWS:
+        for n, raw in enumerate(w.read_text(encoding="utf-8").splitlines(), 1):
+            line = raw.strip()
+            if line.startswith("#") or "pip install" not in line:
+                continue
+            for tok in line.split(" #", 1)[0].replace('"', " ").replace("'", " ").split():
+                m = PINNED.match(tok)
+                if not m or _canon(m["name"]) not in pins:
+                    continue
+                compared += 1
+                want = pins[_canon(m["name"])]
+                if m["ver"] != want:
+                    clashes.append(f"{w.name}:{n}: {tok}, y en requirements es {want}")
+    assert compared, "no se ha comparado nada: ¿ya ningun workflow instala paquetes sueltos?"
+    assert clashes == [], "\n".join(clashes)
+
+
 def test_no_loose_pip_install_in_workflows():
     assert WORKFLOWS, "no se encontraron workflows"
     bad = [b for w in WORKFLOWS for b in _workflow_loose_installs(w)]
