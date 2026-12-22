@@ -634,14 +634,27 @@ def test_una_entrada_buena_llega_al_modulo(correr, tmp_path, workflow, paso, ent
         assert f"{opcion} {valor}" in _lanzado(tmp_path, r)
 
 
-@pytest.mark.parametrize("workflow,paso,entrada,opcion", ENTRADAS, ids=IDS)
-def test_sin_entradas_corre_como_siempre(correr, tmp_path, workflow, paso, entrada, opcion):
+# Lo que se lanzaba sin entradas ANTES de seg-4: (con un cron, a mano o el despertador).
+SIN_ENTRADAS = {
+    "backfill-cards.yml": ("--all --limit 5", "--all"),
+    "backfill-standing.yml": ("--limit 40", ""),
+    "refresh-officials.yml": ("--lookback-days 60", ""),
+    "refresh-records.yml": ("--days 14", "--days 14"),
+}
+
+
+@pytest.mark.parametrize("workflow,paso", sorted({(w, p) for w, p, _, _ in ENTRADAS}))
+def test_sin_entradas_corre_como_siempre(correr, tmp_path, workflow, paso):
     """Asi llegan los crones y el despertador, que lanza con `{ ref }` y nada mas."""
-    for evento in ("schedule", "workflow_dispatch"):
+    esperados = SIN_ENTRADAS.get(workflow, ("", ""))
+    for evento, esperado in zip(("schedule", "workflow_dispatch"), esperados):
         r = correr(workflow, paso, {"github.event_name": evento})
         assert r.codigo == 0, r.texto
-        assert _lanzado(tmp_path, r)
-        assert "::error::" not in r.texto
+        lanzado = _lanzado(tmp_path, r)
+        if workflow == "espn-history.yml":  # este solo deja los argumentos escritos
+            assert set(lanzado.split()) == {"value="}
+        else:
+            assert re.sub(r"^-m \S+ ?", "", lanzado) == esperado, evento
 
 
 @pytest.mark.parametrize("mala", [
@@ -658,7 +671,11 @@ def test_una_entrada_mala_para_antes_de_llamar_a_nada(
     assert _lanzado(tmp_path, r) == ""
 
 
-def test_la_profundidad_de_la_autoprueba_solo_se_imprime(correr):
-    r = correr("token-dispatch-selftest.yml", "Quien lanza este run", {"inputs.depth": '0"; touch pwned; "'})
+@pytest.mark.parametrize("depth,codigo", [
+    ("0", 0), ("1", 0), ('0"; touch pwned; "', 1), ("0\n::error::falso", 1),
+])
+def test_la_profundidad_de_la_autoprueba_se_valida(correr, depth, codigo):
+    r = correr("token-dispatch-selftest.yml", "Quien lanza este run", {"inputs.depth": depth})
     assert not r.pwned
-    assert "touch pwned" in r.texto
+    assert r.codigo == codigo, r.texto
+    assert "falso" not in r.texto

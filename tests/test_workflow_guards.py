@@ -970,7 +970,10 @@ def test_el_monitor_no_dispara_notify_on_failure():
 # por `env:` y se valida. Que las validaciones cortan de verdad: test_workflow_pasos.py.
 
 # `github.event.inputs` no mira tipos; `inputs.X` booleana la valida GitHub (422).
-ENTRADA = re.compile(r"\$\{\{[^}]*?\b(github\.event\.)?inputs\.([A-Za-z0-9_-]+)")
+ENTRADA = re.compile(
+    r"(\bgithub\s*(?:\.\s*event|\[\s*'event'\s*\])\s*(?:\.\s*|\[\s*'))?"
+    r"\binputs\b(?:'\s*\])?(?:\s*\.\s*|\s*\[\s*')?([A-Za-z0-9_-]*)", re.IGNORECASE
+)
 TEXTO_AJENO = re.compile(
     r"\$\{\{[^}]*?\bgithub\.(head_ref|event\.(issue|pull_request|comment|review|head_commit)\b"
     r"|event\.workflow_run\.(head_branch|display_title|head_commit)\b)"
@@ -1007,6 +1010,11 @@ def test_ninguna_entrada_manual_entra_cruda_en_run():
 @pytest.mark.parametrize("guion,mala", [
     ("x ${{inputs.limit}}", True),
     ("x ${{ github.event.inputs.dry || '1' }}", True),
+    ("x ${{ inputs['limit'] }}", True),
+    ("x ${{ github.event['inputs'].limit }}", True),
+    ("x ${{ toJSON(inputs) }}", True),
+    ("x ${{ inputs.dry && inputs.limit }}", True),
+    ("x ${{ inputs['dry'] }}", False),
     ("x ${{ github.event.issue.title }}", True),
     ("x ${{ inputs.dry || false }}", False),
     ("x $IN_LIMIT ${{ github.event.schedule }}", False),

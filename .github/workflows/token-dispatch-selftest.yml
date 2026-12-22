@@ -42,6 +42,7 @@ jobs:
         env:
           IN_DEPTH: ${{ inputs.depth }}
         run: |
+          if ! [[ "$IN_DEPTH" =~ ^[0-9]+$ ]]; then echo "::error::depth solo admite un número"; exit 1; fi
           echo "depth  = $IN_DEPTH"
           echo "actor  = ${{ github.actor }}"
           echo "evento = ${{ github.event_name }}"
