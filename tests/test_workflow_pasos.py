@@ -11,6 +11,7 @@ igual que se ejecutaria alli.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -107,6 +108,39 @@ cat > /dev/null
 if [ "$2" = ".estado" ]; then echo SIN_VELADA; fi
 """
 
+# Los del monitor. GH_ABIERTOS: los Issues abiertos con la etiqueta, en JSON. El
+# `gh` entiende `--jq '.[0].number ...'`, y el `jq`, la busqueda por titulo exacto.
+# CURL_FALLA: que direcciones contestan mal (un trozo del final de la URL).
+# CURL_CODIGO: lo que imprime `-w '%{http_code}'`.
+GH_ISSUES = """#!/bin/bash
+echo "$@" >> gh.log
+if [ "$1 $2" != "issue list" ]; then exit 0; fi
+if [ "$GH_ABIERTOS" = "error" ]; then echo "HTTP 502" >&2; exit 1; fi
+case "$*" in
+  *"--jq .[0].number"*) exec "$PYTHON_DE_VERDAD" -c '
+import json, os
+abiertos = json.loads(os.environ["GH_ABIERTOS"])
+if abiertos: print(abiertos[0]["number"])';;
+esac
+printf '%s' "$GH_ABIERTOS"
+"""
+JQ_TITULO = """#!/bin/bash
+exec "$PYTHON_DE_VERDAD" -c '
+import json, sys
+_, opcion, arg, nombre, titulo, filtro = sys.argv
+assert (opcion, arg, nombre) == ("-r", "--arg", "t")
+assert filtro == "[.[] | select(.title == $t)] | .[0].number // empty", filtro
+abiertos = json.loads(sys.stdin.buffer.read())
+print(*[i["number"] for i in abiertos if i["title"] == titulo][:1])' "$@"
+"""
+CURL = """#!/bin/bash
+echo "$@" >> curl.log
+if [ -n "$CURL_FALLA" ]; then case "$*" in *"$CURL_FALLA") exit 22;; esac; fi
+case "$*" in *"%{http_code}"*"deep=true") printf '%s' "${CURL_PROFUNDO:-${CURL_CODIGO:-200}}"; exit 0;; esac
+case "$*" in *"%{http_code}"*) printf '%s' "${CURL_CODIGO:-200}"; exit 0;; esac
+echo 'MMA STATUS "ok":true "db":"up"'
+"""
+
 
 class Resultado:
     def __init__(self, carpeta: Path, proceso: subprocess.CompletedProcess):
@@ -125,23 +159,29 @@ class Resultado:
 
 @pytest.fixture
 def correr(tmp_path):
-    def _correr(workflow: str, nombre: str, contexto: dict | None = None, gh_falla="", gh_sin_ver=0):
+    def _correr(
+        workflow: str, nombre: str, contexto: dict | None = None, gh_falla="", gh_sin_ver=0,
+        comandos: dict | None = None, entorno: dict | None = None,
+    ):
         contexto = {"github.repository": "x/y", **(contexto or {})}
-        (job,) = yaml.safe_load(
-            (WORKFLOWS / workflow).read_text(encoding="utf-8")
-        )["jobs"].values()
-        (paso,) = [p for p in job["steps"] if p.get("name") == nombre]
+        flujo = yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))
+        ((job, paso),) = [
+            (j, p) for j in flujo["jobs"].values() for p in j["steps"] if p.get("name") == nombre
+        ]
+        variables = {**(flujo.get("env") or {}), **(job.get("env") or {}), **(paso.get("env") or {})}
 
         bin_ = tmp_path / "bin"
-        bin_.mkdir()
+        bin_.mkdir(exist_ok=True)
         for comando, guion in {
             "gh": GH, "python": PYTHON, "python3": PYTHON, "jq": JQ,
-            "sleep": SLEEP,
+            "sleep": SLEEP, **(comandos or {}),
         }.items():
             (bin_ / comando).write_text(guion, encoding="utf-8", newline="\n")
             (bin_ / comando).chmod(0o755)
+        # /tmp es de todos: cada prueba, su lista de fallos.
         (tmp_path / "paso.sh").write_text(
-            _expandir(paso["run"], contexto), encoding="utf-8", newline="\n"
+            _expandir(paso["run"], contexto).replace("/tmp/failures.md", "failures.md"),
+            encoding="utf-8", newline="\n",
         )
         entorno = {
             **os.environ,
@@ -151,7 +191,9 @@ def correr(tmp_path):
             "GH_SIN_VER": str(gh_sin_ver),
             "GITHUB_OUTPUT": "salida.txt",
             "GITHUB_STEP_SUMMARY": "resumen.txt",
-            **{k: _expandir(str(v), contexto) for k, v in (paso.get("env") or {}).items()},
+            "RUNNER_TEMP": ".",
+            **{k: _expandir(str(v), contexto) for k, v in variables.items()},
+            **(entorno or {}),
         }
         proceso = subprocess.run(
             [BASH, "-e", "paso.sh"], cwd=tmp_path, env=entorno,
@@ -402,3 +444,138 @@ def test_el_monitor_vigila_el_despertador(correr, ensayo, extra):
     r = correr("monitor.yml", "Vigilar el despertador", {"inputs.test_despertador": ensayo})
     assert r.codigo == 0, r.texto
     assert r.argumentos == ["scripts/vigilar_despertador.py", *extra]
+
+
+# El Issue de la web y el de la prediccion llevan la misma etiqueta (s36).
+
+LA_WEB = "🔴 Monitor: la web tiene problemas"
+LA_PREDICCION = "🔴 Monitor: la predicción (Render) lleva más de 1 h caída"
+
+
+def _monitor(correr, falla="", abiertos=(), entorno=None):
+    """Los dos pasos de la web, seguidos, como en el job."""
+    comandos = {"gh": GH_ISSUES, "jq": JQ_TITULO, "curl": CURL}
+    entorno = {
+        "CURL_FALLA": falla,
+        "GH_ABIERTOS": json.dumps([{"number": n, "title": t} for n, t in abiertos]),
+        **(entorno or {}),
+    }
+    r = correr("monitor.yml", "Comprobar endpoints", comandos=comandos, entorno=entorno)
+    assert r.codigo == 0, r.texto
+    return correr("monitor.yml", "Gestionar Issue de alerta", comandos=comandos, entorno=entorno)
+
+
+def _tocados(gh: list[str]) -> list[str]:
+    """Lo que se hace con los Issues, sin las consultas: `close 5`, `create --repo`."""
+    return [" ".join(x.split()[1:3]) for x in gh if re.match(r"issue (?!list)", x)]
+
+
+def test_la_web_bien_no_cierra_el_issue_de_la_prediccion(correr):
+    r = _monitor(correr, abiertos=[(7, LA_PREDICCION)])
+    assert r.codigo == 0, r.texto
+    assert _tocados(r.gh) == []
+
+
+def test_la_web_bien_cierra_el_suyo(correr):
+    r = _monitor(correr, abiertos=[(7, LA_PREDICCION), (5, LA_WEB)])
+    assert r.codigo == 0, r.texto
+    assert _tocados(r.gh) == ["comment 5", "close 5"]
+
+
+def test_la_web_mal_avisa_a_la_primera(correr):
+    r = _monitor(correr, falla="mmastatus.app/", abiertos=[(7, LA_PREDICCION)])
+    assert r.codigo == 1
+    assert _tocados(r.gh) == ["create --repo"]
+    assert any(f"--title {LA_WEB} --label monitor" in x for x in r.gh)
+    assert r.esperas == []
+
+
+def test_la_web_mal_comenta_en_su_issue(correr):
+    r = _monitor(correr, falla="mmastatus.app/", abiertos=[(7, LA_PREDICCION), (5, LA_WEB)])
+    assert r.codigo == 1
+    assert _tocados(r.gh) == ["comment 5"]
+
+
+def test_si_no_se_leen_los_issues_no_se_abre_otro_ni_sale_en_verde(correr):
+    """Con `gh ... | jq` el fallo de `gh` se perderia: el paso va sin pipefail."""
+    r = _monitor(correr, entorno={"GH_ABIERTOS": "error"})
+    assert r.codigo != 0
+    assert _tocados(r.gh) == []
+
+
+def test_el_monitor_vigila_la_prediccion(correr):
+    r = correr("monitor.yml", "Vigilar la prediccion")
+    assert r.codigo == 0, r.texto
+    assert r.argumentos == ["-u", "scripts/vigilar_prediccion.py"]
+
+
+# ------------------------------------------------- el keep-alive de Render
+
+SECRETO = {"secrets.PREDICTION_SERVICE_URL": "https://servicio-secreto.example"}
+
+
+def test_el_keepalive_sin_la_direccion_falla_claro(correr):
+    r = correr("keepalive-prediction.yml", "Comprobar que hay direccion")
+    assert r.codigo == 1
+    assert "::error" in r.texto and "PREDICTION_SERVICE_URL" in r.texto
+
+
+def test_el_keepalive_tapa_el_nombre_del_servidor(correr):
+    """GitHub tapa la direccion entera, pero un error de curl nombra solo el servidor."""
+    r = correr("keepalive-prediction.yml", "Comprobar que hay direccion", SECRETO)
+    assert r.codigo == 0, r.texto
+    assert r.texto.split() == ["::add-mask::servicio-secreto.example"]
+
+
+@pytest.mark.parametrize("cron, ruta", [
+    ("*/10 * * * *", "/health"), ("5 * * * *", "/health?deep=true"),
+])
+def test_el_ping_del_keepalive(correr, tmp_path, cron, ruta):
+    (tmp_path / "health.json").write_text("{}", encoding="utf-8")
+    contexto = {**SECRETO, "github.event.schedule": cron}
+    r = correr("keepalive-prediction.yml", "Ping /health", contexto, comandos={"curl": CURL})
+    assert r.codigo == 0, r.texto
+    (llamada,) = (tmp_path / "curl.log").read_text(encoding="utf-8").splitlines()
+    assert llamada.endswith(f" https://servicio-secreto.example{ruta}")
+    r = correr(
+        "keepalive-prediction.yml", "Ping /health", contexto,
+        comandos={"curl": CURL}, entorno={"CURL_FALLA": ruta},
+    )
+    assert r.codigo != 0
+
+
+@pytest.mark.parametrize("superficial, profundo, avisa", [
+    ("200", "503", True),  # Render vivo y su base no: nadie mas lo mira
+    ("503", "503", False),  # Render entero: es cosa del monitor, a la hora
+    ("429", "429", False),
+    ("200", "200", False),  # era un parpadeo
+    ("200", "429", False),
+])
+def test_solo_la_base_de_render_pone_en_rojo_el_keepalive(correr, superficial, profundo, avisa):
+    r = correr(
+        "keepalive-prediction.yml", "Distinguir a Render de su base", SECRETO,
+        comandos={"curl": CURL},
+        entorno={"CURL_CODIGO": superficial, "CURL_PROFUNDO": profundo},
+    )
+    assert (r.codigo != 0) is avisa, r.texto
+    assert ("::error" in r.texto) is avisa
+
+
+def test_un_curl_que_falla_no_se_toma_por_averia_de_la_base(correr):
+    r = correr(
+        "keepalive-prediction.yml", "Distinguir a Render de su base", SECRETO,
+        comandos={"curl": CURL}, entorno={"CURL_FALLA": "/health"},
+    )
+    assert r.codigo == 0, r.texto
+
+
+def test_un_429_con_curl_en_verde_no_da_el_ping_por_bueno(correr, tmp_path):
+    """Medido con curl 8.23: si el Retry-After no cabe en --retry-max-time, se rinde
+    y sale con 0 aunque lleve `-f`. Se anotaria el latido de un servicio caido."""
+    (tmp_path / "health.json").write_text("{}", encoding="utf-8")
+    r = correr(
+        "keepalive-prediction.yml", "Ping /health", SECRETO,
+        comandos={"curl": CURL}, entorno={"CURL_CODIGO": "429"},
+    )
+    assert r.codigo != 0
+    assert "429" in r.texto

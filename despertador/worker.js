@@ -1,5 +1,6 @@
 // Despertador: a Cloudflare Worker with a Cron Trigger that wakes up the GitHub
 // Actions workflows of this repo that must run on time, via workflow_dispatch.
+// It also keeps the prediction service awake (see THE PING).
 //
 // WHY: GitHub's scheduler serves our crons when it wants. refresh-upcoming.yml
 // (cron 06:00Z) has arrived 7 to 13 h late every day since November, and some
@@ -58,11 +59,28 @@
 // The Worker does NOT compute when a card starts and NEVER dispatches
 // live-event-loop.yml or capture-live-samples.yml: that is the sentinel's job.
 //
-// SECRET: GITHUB_DISPATCH_TOKEN, a fine-grained token limited to the
-// mma-ingesta repo with "Actions: read and write" and nothing else, stored with
-// `wrangler secret put GITHUB_DISPATCH_TOKEN`. Never in this file or in
-// wrangler.toml (this repo is public). Logs never carry GitHub's error body or
-// an exception message: only the workflow, the HTTP status and a fixed category.
+// THE PING (sola-6, dic-2026). The prediction service lives on Render's free
+// plan, which sleeps after 15 min without visits and takes ~55 s to wake up: the
+// first person to ask for a prediction got nothing. GitHub's keep-alive asks for
+// a pass every 10 min and gets one every 1-4 h. So this Worker does one GET to
+// /health every 10 min, from two crons:
+//   - "*/20 * * * *"      the dispatches above, plus a ping.
+//   - "10,30,50 * * * *"  (CRON_PING) a ping and NOTHING else. planDeDisparos
+//                         assumes three slots per hour: with a plain */10 every
+//                         workflow would be dispatched twice.
+// Plain /health, never ?deep=true: that one queries Neon, keeps it awake and ate
+// its quota in August. A failed ping is only logged: it does not stop, delay or
+// redden the dispatches. Render has answered 429 to GitHub; whether it does so to
+// Cloudflare is what the HTTP and the ms of each log line are for.
+//
+// SECRETS, both stored with `wrangler secret put <NAME>`:
+//   - GITHUB_DISPATCH_TOKEN, a fine-grained token limited to the mma-ingesta repo
+//     with "Actions: read and write" and nothing else.
+//   - PREDICTION_SERVICE_URL, the https address of the prediction service, without
+//     /health. Without it there is no ping, and the dispatches go out as usual.
+// Never in this file or in wrangler.toml (this repo is public). Logs never carry
+// a response body, an exception message or the service's address: only the
+// workflow or "ping", the HTTP status, the ms and a fixed category.
 //
 // Deploy and verification steps are at the top of wrangler.toml.
 
@@ -115,6 +133,12 @@ const SEMANALES = [
 
 const TIMEOUT_MS = 15_000;
 
+// The ping-only cron. It must match wrangler.toml CHARACTER BY CHARACTER:
+// Cloudflare hands it back as written in controller.cron (a test ties them).
+export const CRON_PING = "10,30,50 * * * *";
+// Render's free plan takes ~55 s to wake up: wait longer than that.
+export const PING_TIMEOUT_MS = 75_000;
+
 /** True inside the fight-week window: Friday 16:00Z to Saturday 04:00Z. */
 function enVentanaDeVelada(fecha) {
   const dia = fecha.getUTCDay();
@@ -132,7 +156,7 @@ function enVentanaDeResultados(fecha) {
 }
 
 /**
- * Pure: which workflows to dispatch at this instant. The cron fires every
+ * Pure: which workflows to dispatch at this instant. Its cron fires every
  * 20 min, so "the first slot of the hour" is minute 0-19 (it tolerates a
  * trigger that arrives a few seconds late).
  * @param {Date} fecha
@@ -236,10 +260,84 @@ export async function despertarOFallar(fecha, env, fetchFn, log = console) {
   return resultados;
 }
 
+/**
+ * Pure: the /health address of the prediction service, "" without a secret, or
+ * null if it is not a plain https address. Same cleaning as the token: a BOM or
+ * a newline pasted with the secret must not break it.
+ */
+function urlDeSalud(env) {
+  const limpia = env && typeof env.PREDICTION_SERVICE_URL === "string"
+    ? env.PREDICTION_SERVICE_URL.trim().replace(/^\uFEFF+/, "").trim()
+    : "";
+  if (!limpia) return "";
+  try {
+    const url = new URL(limpia);
+    // A query would travel to /health, and ?deep=true wakes Neon up.
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) return null;
+    return `${url.origin}${url.pathname.replace(/\/+$/, "")}/health`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * ONE GET to the prediction service's /health, so that Render does not put it to
+ * sleep. Never throws: returns {ok, status?, ms?, error?}. `error` is a fixed
+ * category, and the log line carries the HTTP status and the milliseconds, never
+ * the address, the body or an exception message. No retry: the next ping is
+ * 10 min away.
+ */
+export async function pingPrediccion(env, fetchFn, log = console) {
+  const url = urlDeSalud(env);
+  if (!url) {
+    log.error(url === ""
+      ? "despertador: falta el secreto PREDICTION_SERVICE_URL; no hay ping a la predicción"
+      : "despertador: PREDICTION_SERVICE_URL no es una dirección https válida; no hay ping a la predicción");
+    return { ok: false, error: url === "" ? "sin URL" : "URL no válida" };
+  }
+
+  const inicio = Date.now();
+  try {
+    const respuesta = await fetchFn(url, {
+      method: "GET",
+      headers: { "User-Agent": USER_AGENT },
+      redirect: "manual", // never follow it to another host
+      signal: AbortSignal.timeout(PING_TIMEOUT_MS),
+    });
+    const ms = Date.now() - inicio;
+    const { status } = respuesta;
+    // The body is not read: cancel it, or the connection stays open.
+    try {
+      await respuesta.body?.cancel();
+    } catch {
+      // The status is already known: this changes nothing.
+    }
+    if (status === 200) {
+      log.log(`despertador: ping a la predicción: HTTP 200 en ${ms} ms`);
+      return { ok: true, status, ms };
+    }
+    const error = status >= 300 && status < 400 ? "redirección" : "respuesta inesperada";
+    log.error(`despertador: FALLO del ping a la predicción: ${error}, HTTP ${status} en ${ms} ms`);
+    return { ok: false, status, ms, error };
+  } catch (e) {
+    const ms = Date.now() - inicio;
+    const tiempo = e && (e.name === "TimeoutError" || e.name === "AbortError");
+    const error = tiempo ? "sin respuesta a tiempo" : "fallo de red";
+    log.error(`despertador: FALLO del ping a la predicción: ${error} tras ${ms} ms`);
+    return { ok: false, ms, error };
+  }
+}
+
 export default {
   async scheduled(controller, env, ctx) {
     // Workers can throw "Illegal invocation" on a detached `fetch`: wrap it.
     const fetchFn = (url, init) => fetch(url, init);
-    ctx.waitUntil(despertarOFallar(new Date(controller.scheduledTime), env, fetchFn));
+    // The ping-only cron falls on minutes where planDeDisparos would repeat the
+    // dispatches of the */20 one: it must never get there.
+    if (controller.cron !== CRON_PING) {
+      ctx.waitUntil(despertarOFallar(new Date(controller.scheduledTime), env, fetchFn));
+    }
+    // Apart, so that a cold Render neither delays the dispatches nor reddens them.
+    ctx.waitUntil(pingPrediccion(env, fetchFn));
   },
 };

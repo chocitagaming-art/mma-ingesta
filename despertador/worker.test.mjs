@@ -2,14 +2,18 @@
 // No network: every test that dispatches uses a fake fetch.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import worker, {
+  CRON_PING,
   PERMITIDOS,
+  PING_TIMEOUT_MS,
   REPO,
   USER_AGENT,
   despertar,
   despertarOFallar,
   dispararWorkflow,
+  pingPrediccion,
   planDeDisparos,
 } from "./worker.js";
 
@@ -380,8 +384,9 @@ test("scheduled_usa_la_hora_del_cron_y_espera_al_trabajo", async () => {
     const pendientes = [];
     const ctx = { waitUntil: (p) => pendientes.push(p) };
     const controller = { scheduledTime: utc("2026-12-01T06:00:00").getTime(), cron: "*/20 * * * *" };
-    await worker.scheduled(controller, ENV, ctx);
-    assert.equal(pendientes.length, 1);
+    await callado(() => worker.scheduled(controller, ENV, ctx));
+    // The dispatches first; the ping to Render apart, in its own waitUntil.
+    assert.equal(pendientes.length, 2);
     await Promise.all(pendientes);
     assert.equal(llamadas.length, 2);
     assert.match(llamadas[0], /live-sentinel\.yml\/dispatches$/);
@@ -403,4 +408,282 @@ test("scheduled_marca_el_cron_en_rojo_si_un_dispatch_falla", async () => {
       console.error = errores;
     }
   });
+});
+
+// ------------------------------------------------- the ping to Render (sola-6)
+
+// Invented host: the real one is a secret and this repo is public.
+const SERVICIO = "https://servicio-de-prueba.example";
+const ENV_PING = { ...ENV, PREDICTION_SERVICE_URL: SERVICIO };
+const CRON_DISPAROS = "*/20 * * * *";
+
+/** Runs `cuerpo` with console captured, and returns every line it printed. */
+async function callado(cuerpo) {
+  const { log, error } = console;
+  const lineas = [];
+  console.log = (...a) => lineas.push(a.join(" "));
+  console.error = (...a) => lineas.push(a.join(" "));
+  try {
+    await cuerpo();
+  } finally {
+    console.log = log;
+    console.error = error;
+  }
+  return lineas;
+}
+
+/**
+ * One whole scheduled() run with a fake global fetch: `render` answers the ping
+ * and `github` the dispatches. Returns the calls, the waitUntil results and the log.
+ */
+async function unCron(cron, iso, { env = ENV_PING, render, github } = {}) {
+  const pings = [];
+  const dispatches = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).startsWith("https://api.github.com/")) {
+      dispatches.push(url.split("/workflows/")[1].split("/")[0]);
+      return new Response(null, { status: github ?? 204 });
+    }
+    pings.push({ url, init });
+    return render ? render(url, init) : new Response('{"status":"ok"}', { status: 200 });
+  };
+  const pendientes = [];
+  let estados;
+  try {
+    const lineas = await callado(async () => {
+      const ctx = { waitUntil: (p) => pendientes.push(p) };
+      await worker.scheduled({ scheduledTime: utc(iso).getTime(), cron }, env, ctx);
+      estados = await Promise.allSettled(pendientes);
+    });
+    return { pings, dispatches, estados, lineas };
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
+function excepcion(nombre) {
+  return () => {
+    const e = new Error(`could not reach ${SERVICIO}/health`);
+    e.name = nombre;
+    throw e;
+  };
+}
+
+test("cron_de_ping_un_solo_get_a_health_y_ningun_dispatch", async () => {
+  // At :10 and :50 planDeDisparos would give the sentinel and the watchdog; on
+  // Saturday 00:10Z, four workflows. None may leave twice.
+  for (const iso of ["2026-12-01T06:10:00", "2026-12-01T06:30:00", "2026-12-01T06:50:00",
+    "2026-12-05T00:10:00"]) {
+    const { pings, dispatches, estados } = await unCron(CRON_PING, iso);
+    assert.deepEqual(dispatches, [], iso);
+    assert.equal(pings.length, 1, iso);
+    assert.deepEqual(estados.map((e) => e.status), ["fulfilled"], iso);
+  }
+  assert.deepEqual(planDeDisparos(utc("2026-12-01T06:10:00")), [CENTINELA, CARTELERA]);
+});
+
+test("cron_de_siempre_los_mismos_dispatches_mas_un_ping", async () => {
+  for (const iso of ["2026-12-01T10:00:00", "2026-12-01T10:20:00", "2026-12-01T10:40:00",
+    "2026-12-04T16:00:00", "2026-12-06T08:00:00"]) {
+    const { pings, dispatches, estados } = await unCron(CRON_DISPAROS, iso);
+    assert.deepEqual(dispatches, planDeDisparos(utc(iso)), iso);
+    assert.equal(pings.length, 1, iso);
+    assert.deepEqual(estados.map((e) => e.status), ["fulfilled", "fulfilled"], iso);
+  }
+});
+
+test("ping_es_un_get_identificado_sin_credenciales_ni_deep", async () => {
+  const { pings } = await unCron(CRON_DISPAROS, "2026-12-01T06:00:00");
+  const { url, init } = pings[0];
+  // Never ?deep=true: that one wakes Neon up and ate its quota in August.
+  assert.equal(url, `${SERVICIO}/health`);
+  assert.equal(init.method, "GET");
+  assert.equal(init.redirect, "manual");
+  assert.deepEqual(init.headers, { "User-Agent": USER_AGENT });
+  assert.ok(init.signal instanceof AbortSignal);
+  // A cold start takes ~55 s: the ping must outlast it.
+  assert.ok(PING_TIMEOUT_MS >= 70_000 && PING_TIMEOUT_MS <= 90_000);
+});
+
+test("el_ping_pide_su_propio_plazo_y_no_el_de_github", async () => {
+  // With the dispatches' 15 s, every ping to a sleeping Render would be cut short.
+  const original = AbortSignal.timeout;
+  const plazos = [];
+  AbortSignal.timeout = (ms) => {
+    plazos.push(ms);
+    return new AbortController().signal;
+  };
+  try {
+    const fn = async () => new Response(null, { status: 200 });
+    await pingPrediccion({ PREDICTION_SERVICE_URL: SERVICIO }, fn, logFalso());
+  } finally {
+    AbortSignal.timeout = original;
+  }
+  assert.deepEqual(plazos, [PING_TIMEOUT_MS]);
+});
+
+test("un_ping_malo_no_pone_en_rojo_ni_frena_nada", async () => {
+  const casos = [
+    [() => new Response(`<html>${SERVICIO}</html>`, { status: 429 }), /HTTP 429/],
+    [() => new Response(null, { status: 503 }), /HTTP 503/],
+    [excepcion("TypeError"), /fallo de red/],
+    [excepcion("TimeoutError"), /sin respuesta a tiempo/],
+  ];
+  for (const [render, esperado] of casos) {
+    for (const cron of [CRON_DISPAROS, CRON_PING]) {
+      const { pings, dispatches, estados, lineas } = await unCron(cron, "2026-12-04T16:00:00", { render });
+      assert.deepEqual(dispatches, cron === CRON_PING ? [] : [CENTINELA, CAREOS, PESAJES]);
+      assert.equal(pings.length, 1); // one try: the next ping is 10 min away
+      for (const e of estados) assert.equal(e.status, "fulfilled");
+      const suyas = lineas.filter((l) => l.includes("ping"));
+      assert.equal(suyas.length, 1);
+      assert.match(suyas[0], esperado);
+      assert.match(suyas[0], /\d+ ms/);
+    }
+  }
+});
+
+test("un_ping_colgado_no_retrasa_los_disparos", { timeout: 2000 }, async () => {
+  // Render takes its ~55 s: the dispatches must already be out, and done.
+  let soltar;
+  const colgado = new Promise((r) => { soltar = r; });
+  const dispatches = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (!String(url).startsWith("https://api.github.com/")) return colgado;
+    dispatches.push(url);
+    return new Response(null, { status: 204 });
+  };
+  try {
+    await callado(async () => {
+      const pendientes = [];
+      const ctx = { waitUntil: (p) => pendientes.push(p) };
+      await worker.scheduled({ scheduledTime: utc("2026-12-04T16:00:00").getTime(), cron: CRON_DISPAROS }, ENV_PING, ctx);
+      await pendientes[0];
+      assert.equal(dispatches.length, 3);
+      soltar(new Response(null, { status: 200 }));
+      assert.equal((await pendientes[1]).ok, true);
+    });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("un_ping_bueno_no_tapa_un_dispatch_fallido", async () => {
+  const { pings, estados } = await unCron(CRON_DISPAROS, "2026-12-01T06:00:00", { github: 401 });
+  assert.equal(pings.length, 1);
+  assert.deepEqual(estados.map((e) => e.status), ["rejected", "fulfilled"]);
+  assert.match(estados[0].reason.message, /2 de 2 sin lanzar/);
+});
+
+test("ping_bueno_deja_una_linea_con_http_y_milisegundos", async () => {
+  const { log, error, lineas } = logFalso();
+  const r = await pingPrediccion(ENV_PING, async () => new Response("{}", { status: 200 }), { log, error });
+  assert.equal(r.ok, true);
+  assert.equal(r.status, 200);
+  assert.ok(Number.isInteger(r.ms) && r.ms >= 0);
+  assert.equal(lineas.error.length, 0);
+  assert.equal(lineas.info.length, 1);
+  assert.match(lineas.info[0], /ping.*HTTP 200 en \d+ ms/);
+});
+
+test("ping_cancela_el_cuerpo_y_un_fallo_al_cancelar_no_importa", async () => {
+  for (const revienta of [false, true]) {
+    let cancelado = 0;
+    const respuesta = {
+      status: 200,
+      body: { cancel: async () => { cancelado++; if (revienta) throw new Error(SERVICIO); } },
+    };
+    const r = await pingPrediccion(ENV_PING, async () => respuesta, logFalso());
+    assert.equal(cancelado, 1);
+    assert.equal(r.ok, true);
+  }
+});
+
+test("ping_no_sigue_redirecciones_y_las_cuenta_como_fallo", async () => {
+  let llamadas = 0;
+  const { log, error, lineas } = logFalso();
+  const r = await pingPrediccion(ENV_PING, async () => {
+    llamadas++;
+    return new Response(null, { status: 302, headers: { Location: "https://otro.example/" } });
+  }, { log, error });
+  assert.equal(llamadas, 1);
+  assert.equal(r.ok, false);
+  assert.equal(r.status, 302);
+  assert.equal(r.error, "redirección");
+  assert.match(lineas.error[0], /HTTP 302/);
+  assert.ok(!lineas.error[0].includes("otro.example"));
+});
+
+test("sin_url_de_prediccion_se_dice_y_los_dispatches_salen_igual", async () => {
+  for (const valor of [undefined, "", "\uFEFF \r\n"]) {
+    const env = { ...ENV, PREDICTION_SERVICE_URL: valor };
+    const { pings, dispatches, estados, lineas } = await unCron(CRON_DISPAROS, "2026-12-04T16:00:00", { env });
+    assert.equal(pings.length, 0);
+    assert.deepEqual(dispatches, [CENTINELA, CAREOS, PESAJES]);
+    assert.deepEqual(estados.map((e) => e.status), ["fulfilled", "fulfilled"]);
+    assert.equal(lineas.filter((l) => l.includes("falta el secreto PREDICTION_SERVICE_URL")).length, 1);
+  }
+  assert.equal((await pingPrediccion(undefined, async () => assert.fail(), logFalso())).error, "sin URL");
+});
+
+test("url_con_bom_espacios_o_barra_final_se_limpia", async () => {
+  for (const sucia of [`\uFEFF${SERVICIO}`, `${SERVICIO}/\r\n`, ` \uFEFF${SERVICIO}// `]) {
+    const urls = [];
+    const env = { PREDICTION_SERVICE_URL: sucia };
+    const r = await pingPrediccion(env, async (url) => {
+      urls.push(url);
+      return new Response(null, { status: 200 });
+    }, logFalso());
+    assert.equal(r.ok, true);
+    assert.deepEqual(urls, [`${SERVICIO}/health`]);
+  }
+});
+
+test("url_que_no_es_https_limpio_no_se_llama", async () => {
+  for (const mala of ["http://servicio-de-prueba.example", "servicio-de-prueba.example",
+    "https://", `${SERVICIO}/?deep=true`, `${SERVICIO}/#x`, "https://u:p@servicio-de-prueba.example"]) {
+    const { log, error, lineas } = logFalso();
+    const r = await pingPrediccion({ PREDICTION_SERVICE_URL: mala }, async () => assert.fail("no fetch"), { log, error });
+    assert.deepEqual(r, { ok: false, error: "URL no válida" });
+    assert.equal(lineas.error.length, 1);
+    assert.ok(!lineas.error[0].includes("servicio-de-prueba"), lineas.error[0]);
+  }
+});
+
+test("la_url_del_servicio_nunca_sale_en_los_logs", async () => {
+  const respuestas = [
+    undefined,
+    () => new Response(SERVICIO, { status: 429 }),
+    () => new Response(null, { status: 301, headers: { Location: SERVICIO } }),
+    excepcion("TypeError"),
+    excepcion("TimeoutError"),
+  ];
+  for (const render of respuestas) {
+    const { estados, lineas } = await unCron(CRON_DISPAROS, "2026-12-01T06:00:00", { render });
+    assert.ok(lineas.some((l) => l.includes("ping")));
+    for (const linea of [...lineas, JSON.stringify(estados)]) {
+      assert.ok(!linea.includes("servicio-de-prueba"), linea);
+      assert.ok(!linea.includes(SECRETO), linea);
+    }
+  }
+});
+
+test("los_dos_crons_de_wrangler_y_un_hueco_cada_10_min", () => {
+  const toml = readFileSync(new URL("./wrangler.toml", import.meta.url), "utf8");
+  const lineas = toml.split(/\r?\n/).filter((l) => /^\s*crons\s*=/.test(l));
+  assert.equal(lineas.length, 1);
+  const crons = JSON.parse(lineas[0].split("=")[1]);
+  // Character by character: scheduled() compares controller.cron with CRON_PING.
+  assert.deepEqual(crons, [CRON_DISPAROS, CRON_PING]);
+
+  const minutos = crons.flatMap((cron) => {
+    const [minuto, ...resto] = cron.split(" ");
+    assert.deepEqual(resto, ["*", "*", "*", "*"]);
+    if (!minuto.startsWith("*/")) return minuto.split(",").map(Number);
+    const paso = Number(minuto.slice(2));
+    return Array.from({ length: 60 / paso }, (_, i) => i * paso);
+  });
+  assert.deepEqual(minutos.sort((a, b) => a - b), [0, 10, 20, 30, 40, 50]);
 });
