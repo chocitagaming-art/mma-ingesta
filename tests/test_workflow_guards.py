@@ -960,3 +960,68 @@ def test_el_monitor_no_dispara_notify_on_failure():
     y un job de Render expulsado de la cola (`cancelled`) abriria uno falso."""
     assert _yaml(MONITOR)["name"] not in _vigilados(NOTIFY)
 
+
+
+# ------------------------------------------------------------------
+# 9. Ninguna entrada manual se pega en un `run:` (seg-4, 22-dic-2026)
+# ------------------------------------------------------------------
+# GitHub pega `${{ }}` en el TEXTO del guion antes de ejecutarlo: `5; orden` en la
+# casilla de «Run workflow» ejecutaba `orden` con DATABASE_URL delante. La entrada va
+# por `env:` y se valida. Que las validaciones cortan de verdad: test_workflow_pasos.py.
+
+# `github.event.inputs` no mira tipos; `inputs.X` booleana la valida GitHub (422).
+ENTRADA = re.compile(
+    r"(\bgithub\s*(?:\.\s*event|\[\s*'event'\s*\])\s*(?:\.\s*|\[\s*'))?"
+    r"\binputs\b(?:'\s*\])?(?:\s*\.\s*|\s*\[\s*')?([A-Za-z0-9_-]*)", re.IGNORECASE
+)
+TEXTO_AJENO = re.compile(
+    r"\$\{\{[^}]*?\bgithub\.(head_ref|event\.(issue|pull_request|comment|review|head_commit)\b"
+    r"|event\.workflow_run\.(head_branch|display_title|head_commit)\b)"
+)
+
+
+def _entradas_crudas(flujo: dict) -> list[str]:
+    on = flujo.get("on") or flujo.get(True)
+    manual = (on.get("workflow_dispatch") or {}) if isinstance(on, dict) else {}
+    booleanas = {k for k, v in (manual.get("inputs") or {}).items() if v.get("type") == "boolean"}
+    malas = []
+    for job in flujo["jobs"].values():
+        for paso in job.get("steps", []):
+            guion = str(paso.get("run", ""))
+            malas += [
+                m.group(0) for expr in EXPR.findall(guion) for m in ENTRADA.finditer(expr)
+                if m.group(1) or m.group(2) not in booleanas
+            ]
+            malas += [m.group(0) for m in TEXTO_AJENO.finditer(guion)]
+            # Lo que un paso anterior saco de una entrada es igual de ajeno.
+            if "steps.args.outputs" in guion:
+                malas.append("steps.args.outputs")
+    return malas
+
+
+EXPR = re.compile(r"\$\{\{.*?\}\}", re.DOTALL)
+
+
+def test_ninguna_entrada_manual_entra_cruda_en_run():
+    malos = {f.name: m for f in sorted(WORKFLOWS.glob("*.yml")) if (m := _entradas_crudas(_yaml(f)))}
+    assert not malos, f"{len(malos)} workflows pegan una entrada en el guion: {malos}"
+
+
+@pytest.mark.parametrize("guion,mala", [
+    ("x ${{inputs.limit}}", True),
+    ("x ${{ github.event.inputs.dry || '1' }}", True),
+    ("x ${{ inputs['limit'] }}", True),
+    ("x ${{ github.event['inputs'].limit }}", True),
+    ("x ${{ toJSON(inputs) }}", True),
+    ("x ${{ inputs.dry && inputs.limit }}", True),
+    ("x ${{ inputs['dry'] }}", False),
+    ("x ${{ github.event.issue.title }}", True),
+    ("x ${{ inputs.dry || false }}", False),
+    ("x $IN_LIMIT ${{ github.event.schedule }}", False),
+])
+def test_el_detector_de_entradas_crudas_detecta(guion, mala):
+    flujo = {
+        "on": {"workflow_dispatch": {"inputs": {"limit": {"default": ""}, "dry": {"type": "boolean"}}}},
+        "jobs": {"j": {"steps": [{"run": guion}]}},
+    }
+    assert bool(_entradas_crudas(flujo)) is mala

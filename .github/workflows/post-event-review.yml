@@ -43,13 +43,17 @@ jobs:
         # SIN continue-on-error a propósito: este paso es la alerta. Si falla,
         # tiene que teñir el run de rojo para que notify-on-failure lo recoja.
         env:
+          IN_EVENT_ID: ${{ inputs.event_id }}
+          IN_DAYS: ${{ inputs.days }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: |
           ARGS=""
-          if [ -n "${{ inputs.event_id }}" ]; then
-            ARGS="--event-id ${{ inputs.event_id }}"
-          elif [ -n "${{ inputs.days }}" ]; then
-            ARGS="--days ${{ inputs.days }}"
+          if [ -n "$IN_EVENT_ID" ]; then
+            if ! [[ "$IN_EVENT_ID" =~ ^[0-9]+$ ]]; then echo "::error::event_id solo admite un número"; exit 1; fi
+            ARGS="--event-id $IN_EVENT_ID"
+          elif [ -n "$IN_DAYS" ]; then
+            if ! [[ "$IN_DAYS" =~ ^[0-9]+$ ]]; then echo "::error::days solo admite un número"; exit 1; fi
+            ARGS="--days $IN_DAYS"
           fi
           echo "python -m scripts.post_event_review $ARGS"
           python -m scripts.post_event_review $ARGS

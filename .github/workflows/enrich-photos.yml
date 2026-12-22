@@ -98,10 +98,14 @@ jobs:
             # second pass) falls through with ARGS="": upcoming cards only.
             if [ "${{ github.event.schedule }}" = "0 4 1 * *" ]; then ARGS="--all"; fi
           else
-            if [ -n "${{ inputs.limit || '' }}" ]; then ARGS="$ARGS --limit ${{ inputs.limit }}"; fi
+            if [ -n "$IN_LIMIT" ]; then
+              if ! [[ "$IN_LIMIT" =~ ^[0-9]+$ ]]; then echo "::error::limit solo admite un número"; exit 1; fi
+              ARGS="$ARGS --limit $IN_LIMIT"
+            fi
             if [ "${{ inputs.dry_run || false }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
             if [ "${{ inputs.all || false }}" = "true" ]; then ARGS="$ARGS --all"; fi
           fi
           python -m src.scrapers.enrich_photos_ufc $ARGS
         env:
+          IN_LIMIT: ${{ inputs.limit }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
