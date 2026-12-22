@@ -44,6 +44,8 @@ def test_hay_dos_filtros_y_son_iguales():
         ('{"user":{"email":"alguien.x+1@example.com","id":"usr-1"}}', "example.com", '"id":"usr-1"'),
         ("postgresql://usuario:clave@host.neon.tech/db", "clave", "host.neon.tech/db"),
         ("rnd_abcdefghijk123", "abcdefghijk123", "rnd_***"),
+        # Render prints it in the boot log, and the address is a secret.
+        ("live at https://mi-servicio.onrender.com now", "mi-servicio", "live at"),
     ],
 )
 def test_el_filtro_tacha_correos_y_claves(entra, prohibido, queda):

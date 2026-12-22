@@ -86,7 +86,7 @@ def probar(direccion: str) -> Intento:
     """Un GET a /health. Sin `-f`, que no deja distinguir un 429 de un 503."""
     try:
         r = subprocess.run(
-            ["curl", "-sL", "--max-time", str(TOPE_CURL), "-A", IDENTIDAD, "-o", os.devnull,
+            ["curl", "-s", "--max-time", str(TOPE_CURL), "-A", IDENTIDAD, "-o", os.devnull,
              "-w", "%{http_code}\n%header{retry-after}", f"{direccion}/health"],
             capture_output=True, text=True, encoding="utf-8", timeout=TOPE_CURL + 5,
         )
@@ -174,7 +174,8 @@ def avisar(repo: str, veredicto: Veredicto, puede_abrir: bool, run_url: str) -> 
             f"**Respuestas, en orden:** {', '.join(veredicto.codigos)}\n\n"
             "**Qué significa:** la web funciona, pero «Predecir» puede no dar resultado.\n\n"
             "**Qué mirar:** el servicio en el panel de Render (Logs y Events). Un 429 es que "
-            "rechaza las peticiones; un 503 o «sin respuesta», que no arranca.\n\n"
+            "rechaza las peticiones; un 503 o «sin respuesta», que no arranca. Si todo son "
+            "429, puede que solo rechace a GitHub: prueba «Predecir» en la web.\n\n"
             f"Se cierra solo cuando vuelva a contestar. {run}"
         )
         print("Abierto:", _gh("issue", "create", "--repo", repo, "--title", TITULO,

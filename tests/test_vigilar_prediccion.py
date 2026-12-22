@@ -200,6 +200,9 @@ def test_se_identifica_y_no_usa_f(pasada):
     assert orden[orden.index("--max-time") + 1] == "75"
     assert not any(a.startswith("-") and not a.startswith("--") and "f" in a for a in orden)
     assert "--fail" not in orden
+    # Ni sigue redirecciones: una pagina de mantenimiento con 200 taparia la caida.
+    assert "--location" not in orden
+    assert not any(a.startswith("-") and not a.startswith("--") and "L" in a for a in orden)
     assert orden[-1] == f"{DIRECCION}/health"
 
 

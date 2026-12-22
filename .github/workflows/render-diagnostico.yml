@@ -49,11 +49,13 @@ jobs:
           #   - URIs con credenciales  ->  postgresql://***:***@host
           #   - correos: los eventos de Render traen el de quien lanzo el despliegue
           #     (22-dic-2026: salio el del dueno en un registro publico)
+          #   - la direccion del servicio, que es un secreto (Render la escribe al arrancar)
           #   - cadenas de 40+ caracteres de aspecto de secreto (claves, tokens)
           redactar() {
             sed -E \
               -e 's#([a-zA-Z+]+)://[^:/@[:space:]]+:[^@[:space:]]+@#\1://***:***@#g' \
               -e 's#[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}#***correo***#g' \
+              -e 's#[A-Za-z0-9.-]+\.onrender\.com#***servicio***#g' \
               -e 's#\b(rnd_|sk-|ghp_|AIza)[A-Za-z0-9_-]{8,}#\1***#g' \
               -e 's#\b[A-Za-z0-9_-]{40,}\b#***#g'
           }
@@ -106,6 +108,7 @@ jobs:
             sed -E \
               -e 's#([a-zA-Z+]+)://[^:/@[:space:]]+:[^@[:space:]]+@#\1://***:***@#g' \
               -e 's#[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}#***correo***#g' \
+              -e 's#[A-Za-z0-9.-]+\.onrender\.com#***servicio***#g' \
               -e 's#\b(rnd_|sk-|ghp_|AIza)[A-Za-z0-9_-]{8,}#\1***#g' \
               -e 's#\b[A-Za-z0-9_-]{40,}\b#***#g'
           }
