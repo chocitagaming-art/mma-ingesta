@@ -52,10 +52,18 @@ jobs:
         run: |
           ARGS=""
           if [ "${{ github.event_name }}" != "schedule" ]; then
-            if [ -n "${{ inputs.lookback_days || '' }}" ]; then ARGS="$ARGS --lookback-days ${{ inputs.lookback_days }}"; fi
-            if [ -n "${{ inputs.event_id || '' }}" ]; then ARGS="$ARGS --event-id ${{ inputs.event_id }}"; fi
+            if [ -n "$IN_LOOKBACK_DAYS" ]; then
+              if ! [[ "$IN_LOOKBACK_DAYS" =~ ^[0-9]+$ ]]; then echo "::error::lookback_days solo admite un número"; exit 1; fi
+              ARGS="$ARGS --lookback-days $IN_LOOKBACK_DAYS"
+            fi
+            if [ -n "$IN_EVENT_ID" ]; then
+              if ! [[ "$IN_EVENT_ID" =~ ^[0-9]+$ ]]; then echo "::error::event_id solo admite un número"; exit 1; fi
+              ARGS="$ARGS --event-id $IN_EVENT_ID"
+            fi
             if [ "${{ inputs.dry_run || false }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
           fi
           python -m src.scrapers.wiki_bonuses $ARGS
         env:
+          IN_LOOKBACK_DAYS: ${{ inputs.lookback_days }}
+          IN_EVENT_ID: ${{ inputs.event_id }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}

@@ -579,3 +579,86 @@ def test_un_429_con_curl_en_verde_no_da_el_ping_por_bueno(correr, tmp_path):
     )
     assert r.codigo != 0
     assert "429" in r.texto
+
+
+# ------------------------------------------------------------------
+# Las entradas manuales de los 15 workflows de seg-4, ejecutadas
+# ------------------------------------------------------------------
+
+ENTRADAS = [
+    ("backfill-cards.yml", "Run backfill-cards sweep", "limit", "--limit"),
+    ("backfill-cards.yml", "Run backfill-cards sweep", "max_fights", "--max-fights"),
+    ("backfill-round-stats.yml", "Run round-stats backfill", "limit", "--limit"),
+    ("backfill-standing.yml", "Run standing-photo backfill", "limit", "--limit"),
+    ("enrich-athlete-stats.yml", "Run athlete finish-stats enrichment", "limit", "--limit"),
+    ("enrich-athlete-stats.yml", "Run athlete finish-stats enrichment", "offset", "--offset"),
+    ("enrich-facts.yml", "Run fighter facts enrichment", "limit", "--limit"),
+    ("enrich-fullbody.yml", "Run full-body enrichment backfill", "limit", "--limit"),
+    ("enrich-photos.yml", "Run ufc.com headshot enrichment", "limit", "--limit"),
+    ("espn-history.yml", "Build shared args", "limit", "--limit"),
+    ("live-results.yml", "Fill live results from ESPN scoreboard", "dates", "--dates"),
+    ("post-event-review.yml", "Revisar coherencia del evento", "event_id", "--event-id"),
+    ("post-event-review.yml", "Revisar coherencia del evento", "days", "--days"),
+    ("refresh-bonuses.yml", "Run bonus scraper", "lookback_days", "--lookback-days"),
+    ("refresh-bonuses.yml", "Run bonus scraper", "event_id", "--event-id"),
+    ("refresh-officials.yml", "Run officials scraper", "lookback_days", "--lookback-days"),
+    ("refresh-officials.yml", "Run officials scraper", "limit", "--limit"),
+    ("refresh-records.yml", "Refresh fighter records from ESPN (monotonic)", "days", "--days"),
+    ("refresh-weighins.yml", "Run weigh-in scraper", "lookback_days", "--lookback-days"),
+    ("refresh-weighins.yml", "Run weigh-in scraper", "event_id", "--event-id"),
+]
+IDS = [f"{w.removesuffix('.yml')}-{e}" for w, _, e, _ in ENTRADAS]
+
+
+def _lanzado(tmp_path: Path, r: Resultado) -> str:
+    """Los argumentos con que se llamaria al modulo, o '' si no se llego."""
+    salida = tmp_path / "salida.txt"
+    if salida.exists():
+        return salida.read_text(encoding="utf-8").strip()
+    return " ".join(r.argumentos or [])
+
+
+def _contexto(entrada: str, valor: str) -> dict:
+    return {
+        "github.event_name": "workflow_dispatch",
+        f"inputs.{entrada}": valor, f"github.event.inputs.{entrada}": valor,
+    }
+
+
+@pytest.mark.parametrize("workflow,paso,entrada,opcion", ENTRADAS, ids=IDS)
+def test_una_entrada_buena_llega_al_modulo(correr, tmp_path, workflow, paso, entrada, opcion):
+    valores = ["20261219", "20261219-20261220"] if entrada == "dates" else ["0", "1062"]
+    for valor in valores:
+        r = correr(workflow, paso, _contexto(entrada, valor))
+        assert r.codigo == 0, r.texto
+        assert f"{opcion} {valor}" in _lanzado(tmp_path, r)
+
+
+@pytest.mark.parametrize("workflow,paso,entrada,opcion", ENTRADAS, ids=IDS)
+def test_sin_entradas_corre_como_siempre(correr, tmp_path, workflow, paso, entrada, opcion):
+    """Asi llegan los crones y el despertador, que lanza con `{ ref }` y nada mas."""
+    for evento in ("schedule", "workflow_dispatch"):
+        r = correr(workflow, paso, {"github.event_name": evento})
+        assert r.codigo == 0, r.texto
+        assert _lanzado(tmp_path, r)
+        assert "::error::" not in r.texto
+
+
+@pytest.mark.parametrize("mala", [
+    "5; touch pwned", "$(touch pwned)", '5"; touch pwned; "', "5 --all", "5\ntouch pwned", "-1", "cinco",
+], ids=["punto_y_coma", "sustitucion", "comillas", "otra_opcion", "otra_linea", "negativo", "letras"])
+@pytest.mark.parametrize("workflow,paso,entrada,opcion", ENTRADAS, ids=IDS)
+def test_una_entrada_mala_para_antes_de_llamar_a_nada(
+    correr, tmp_path, workflow, paso, entrada, opcion, mala
+):
+    r = correr(workflow, paso, _contexto(entrada, mala))
+    assert not r.pwned
+    assert r.codigo == 1, r.texto
+    assert "::error::" in r.texto
+    assert _lanzado(tmp_path, r) == ""
+
+
+def test_la_profundidad_de_la_autoprueba_solo_se_imprime(correr):
+    r = correr("token-dispatch-selftest.yml", "Quien lanza este run", {"inputs.depth": '0"; touch pwned; "'})
+    assert not r.pwned
+    assert "touch pwned" in r.texto

@@ -59,8 +59,12 @@ jobs:
       - name: Fill live results from ESPN scoreboard
         run: |
           ARGS=""
-          if [ -n "${{ inputs.dates || '' }}" ]; then ARGS="$ARGS --dates ${{ inputs.dates }}"; fi
+          if [ -n "$IN_DATES" ]; then
+            if ! [[ "$IN_DATES" =~ ^[0-9]{8}(-[0-9]{8})?$ ]]; then echo "::error::dates solo admite YYYYMMDD o YYYYMMDD-YYYYMMDD"; exit 1; fi
+            ARGS="$ARGS --dates $IN_DATES"
+          fi
           if [ "${{ inputs.dry_run || false }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
           python -m src.scrapers.espn_live_results $ARGS
         env:
+          IN_DATES: ${{ inputs.dates }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}

@@ -51,11 +51,19 @@ jobs:
             ARGS="--all --limit 5"
           else
             ARGS="--all"
-            if [ -n "${{ inputs.limit || '' }}" ]; then ARGS="$ARGS --limit ${{ inputs.limit }}"; fi
-            if [ -n "${{ inputs.max_fights || '' }}" ]; then ARGS="$ARGS --max-fights ${{ inputs.max_fights }}"; fi
+            if [ -n "$IN_LIMIT" ]; then
+              if ! [[ "$IN_LIMIT" =~ ^[0-9]+$ ]]; then echo "::error::limit solo admite un número"; exit 1; fi
+              ARGS="$ARGS --limit $IN_LIMIT"
+            fi
+            if [ -n "$IN_MAX_FIGHTS" ]; then
+              if ! [[ "$IN_MAX_FIGHTS" =~ ^[0-9]+$ ]]; then echo "::error::max_fights solo admite un número"; exit 1; fi
+              ARGS="$ARGS --max-fights $IN_MAX_FIGHTS"
+            fi
             if [ "${{ inputs.dry_run || false }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
           fi
           echo "backfill_event_fights $ARGS"
           python -m src.scrapers.backfill_event_fights $ARGS
         env:
+          IN_LIMIT: ${{ inputs.limit }}
+          IN_MAX_FIGHTS: ${{ inputs.max_fights }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}

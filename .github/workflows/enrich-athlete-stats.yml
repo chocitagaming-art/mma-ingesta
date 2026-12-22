@@ -106,11 +106,19 @@ jobs:
             # reescribe lo que cambio (IS DISTINCT FROM).
             if [ "${{ github.event.schedule }}" = "30 3 1 * *" ]; then ARGS="--all"; fi
           else
-            if [ -n "${{ inputs.limit || '' }}" ]; then ARGS="$ARGS --limit ${{ inputs.limit }}"; fi
-            if [ -n "${{ inputs.offset || '' }}" ]; then ARGS="$ARGS --offset ${{ inputs.offset }}"; fi
+            if [ -n "$IN_LIMIT" ]; then
+              if ! [[ "$IN_LIMIT" =~ ^[0-9]+$ ]]; then echo "::error::limit solo admite un número"; exit 1; fi
+              ARGS="$ARGS --limit $IN_LIMIT"
+            fi
+            if [ -n "$IN_OFFSET" ]; then
+              if ! [[ "$IN_OFFSET" =~ ^[0-9]+$ ]]; then echo "::error::offset solo admite un número"; exit 1; fi
+              ARGS="$ARGS --offset $IN_OFFSET"
+            fi
             if [ "${{ inputs.dry_run || false }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
             if [ "${{ inputs.all || false }}" = "true" ]; then ARGS="$ARGS --all"; fi
           fi
           python -m src.scrapers.enrich_athlete_stats $ARGS
         env:
+          IN_LIMIT: ${{ inputs.limit }}
+          IN_OFFSET: ${{ inputs.offset }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}

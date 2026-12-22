@@ -32,6 +32,10 @@ jobs:
           cache-dependency-path: requirements-scrapers.txt
       - run: pip install -r requirements-scrapers.txt
       - name: Refresh fighter records from ESPN (monotonic)
-        run: python -m src.scrapers.refresh_fighter_records --days ${{ github.event.inputs.days || '14' }}
+        run: |
+          DAYS="${IN_DAYS:-14}"
+          if ! [[ "$DAYS" =~ ^[0-9]+$ ]]; then echo "::error::days solo admite un número"; exit 1; fi
+          python -m src.scrapers.refresh_fighter_records --days "$DAYS"
         env:
+          IN_DAYS: ${{ inputs.days }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}

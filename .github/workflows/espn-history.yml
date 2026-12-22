@@ -51,19 +51,26 @@ jobs:
       - run: pip install -r requirements-scrapers.txt
       - name: Build shared args
         id: args
+        env:
+          IN_LIMIT: ${{ inputs.limit }}
         run: |
           ARGS=""
           if [ "${{ github.event_name }}" != "schedule" ]; then
-            if [ -n "${{ inputs.limit || '' }}" ]; then ARGS="$ARGS --limit ${{ inputs.limit }}"; fi
+            if [ -n "$IN_LIMIT" ]; then
+              if ! [[ "$IN_LIMIT" =~ ^[0-9]+$ ]]; then echo "::error::limit solo admite un número"; exit 1; fi
+              ARGS="$ARGS --limit $IN_LIMIT"
+            fi
             if [ "${{ inputs.dry_run || false }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
             if [ "${{ inputs.all || false }}" = "true" ]; then ARGS="$ARGS --all"; fi
           fi
           echo "value=$ARGS" >> "$GITHUB_OUTPUT"
       - name: Resolve ESPN athlete ids
-        run: python -m src.scrapers.resolve_espn_ids ${{ steps.args.outputs.value }}
+        run: python -m src.scrapers.resolve_espn_ids $ARGS
         env:
+          ARGS: ${{ steps.args.outputs.value }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
       - name: Import non-UFC fight history
-        run: python -m src.scrapers.espn_fight_history ${{ steps.args.outputs.value }}
+        run: python -m src.scrapers.espn_fight_history $ARGS
         env:
+          ARGS: ${{ steps.args.outputs.value }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
