@@ -47,10 +47,15 @@ jobs:
           set -euo pipefail
           # `redactar` es la unica via de salida de este workflow. Tacha:
           #   - URIs con credenciales  ->  postgresql://***:***@host
-          #   - cadenas de 24+ caracteres de aspecto de secreto (claves, tokens)
+          #   - correos: los eventos de Render traen el de quien lanzo el despliegue
+          #     (22-dic-2026: salio el del dueno en un registro publico)
+          #   - la direccion del servicio, que es un secreto (Render la escribe al arrancar)
+          #   - cadenas de 40+ caracteres de aspecto de secreto (claves, tokens)
           redactar() {
             sed -E \
               -e 's#([a-zA-Z+]+)://[^:/@[:space:]]+:[^@[:space:]]+@#\1://***:***@#g' \
+              -e 's#[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}#***correo***#g' \
+              -e 's#[A-Za-z0-9.-]+\.onrender\.com#***servicio***#g' \
               -e 's#\b(rnd_|sk-|ghp_|AIza)[A-Za-z0-9_-]{8,}#\1***#g' \
               -e 's#\b[A-Za-z0-9_-]{40,}\b#***#g'
           }
@@ -80,6 +85,21 @@ jobs:
             | jq -r '.[] | "\(.event.timestamp)  \(.event.type)  \(.event.details | tostring)"' \
             | redactar
 
+      # Render gratis da 750 h de instancia al mes PARA TODA LA CUENTA, y el
+      # despertador tiene este servicio despierto las 24 h (~744 h en un mes de 31
+      # dias): un segundo servicio web gratis encendido agotaria el cupo y Render
+      # los pararia todos hasta el mes siguiente. Solo recuentos: nada de nombres
+      # ni direcciones, que este registro es publico.
+      - name: Servicios que gastan el cupo gratis
+        run: |
+          set -euo pipefail
+          curl -fsS -H "Authorization: Bearer $RENDER_API_KEY" -H "Accept: application/json" \
+            "https://api.render.com/v1/services?limit=100" \
+            | jq '[.[].service] | {servicios: length,
+                   web_gratis: (map(select(.type == "web_service" and .serviceDetails.plan == "free")) | length),
+                   web_gratis_encendidos: (map(select(.type == "web_service" and .serviceDetails.plan == "free"
+                                                      and .suspended == "not_suspended")) | length)}'
+
       - name: Lineas de log (tachadas)
         if: ${{ inputs.con_logs }}
         run: |
@@ -87,6 +107,8 @@ jobs:
           redactar() {
             sed -E \
               -e 's#([a-zA-Z+]+)://[^:/@[:space:]]+:[^@[:space:]]+@#\1://***:***@#g' \
+              -e 's#[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}#***correo***#g' \
+              -e 's#[A-Za-z0-9.-]+\.onrender\.com#***servicio***#g' \
               -e 's#\b(rnd_|sk-|ghp_|AIza)[A-Za-z0-9_-]{8,}#\1***#g' \
               -e 's#\b[A-Za-z0-9_-]{40,}\b#***#g'
           }

@@ -29,7 +29,9 @@ on:
 
 concurrency:
   group: keepalive-prediction
-  cancel-in-progress: true
+  # false: un pase que pisa a otro lo deja en `cancelled`, y notify-on-failure abre
+  # un Issue por eso. El ping puede durar 200 s desde s36.
+  cancel-in-progress: false
 
 # El chequeo profundo (y por tanto el latido) corre en el cron horario y en el
 # dispatch manual; el ping de cada 10 min se queda en superficial.
@@ -39,27 +41,58 @@ env:
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 6
     steps:
-      - name: Ping /health
+      # Antes del ping, que ya no pone el run en rojo: sin el secreto no se vigila
+      # nada y tiene que notarse.
+      - name: Comprobar que hay direccion
+        env:
+          PREDICTION_SERVICE_URL: ${{ secrets.PREDICTION_SERVICE_URL }}
         run: |
-          # --max-time es POR intento: 2 intentos x 70s + 5s de pausa = 145s,
-          # por debajo del timeout del job (4 min). --retry-all-errors cubre
-          # también connection-refused mientras la instancia arranca. Si el
-          # servicio estaba dormido, este mismo ping lo despierta.
+          if [ -z "$PREDICTION_SERVICE_URL" ]; then
+            echo "::error title=Keep-alive::El secreto PREDICTION_SERVICE_URL está vacío: no hay a quién llamar."
+            exit 1
+          fi
+          # GitHub tapa el secreto entero, pero un error de curl nombra solo el
+          # servidor, y el registro es publico.
+          SERVIDOR="${PREDICTION_SERVICE_URL#*://}"
+          echo "::add-mask::${SERVIDOR%%/*}"
+
+      # Una respuesta mala NO pone el run en rojo desde s36 (dic-2026): cada
+      # parpadeo de Render (429, 503) mandaba un correo. Si de verdad esta caido, a
+      # la hora avisa el job `prediccion` de monitor.yml, y el latido de abajo
+      # envejece igual que siempre.
+      - name: Ping /health
+        id: ping
+        continue-on-error: true
+        env:
+          PREDICTION_SERVICE_URL: ${{ secrets.PREDICTION_SERVICE_URL }}
+        run: |
+          # --max-time es POR intento, y curl no empieza otro pasados los 110s de
+          # --retry-max-time. Peor caso: 110s + 20s de pausa + 70s = 200s, por
+          # debajo del timeout del job (6 min). Si Render manda un Retry-After que
+          # no cabe, curl se rinde ahi. --retry-all-errors cubre también
+          # connection-refused mientras la instancia arranca. Si el servicio estaba
+          # dormido, este mismo ping lo despierta.
           #
           # Solo el pase horario pide ?deep=true. El de cada 10 minutos comprueba
           # que el modelo está cargado y nada más: cuesta cero conexiones a Neon.
           if [ "$PROFUNDO" = "true" ]; then
-            URL="${{ secrets.PREDICTION_SERVICE_URL }}/health?deep=true"
+            URL="$PREDICTION_SERVICE_URL/health?deep=true"
           else
-            URL="${{ secrets.PREDICTION_SERVICE_URL }}/health"
+            URL="$PREDICTION_SERVICE_URL/health"
           fi
           #
           # The body goes to a file written by curl itself (no pipe, which would
           # hand the step the exit code of the last command and hide a failed
           # curl): the pre-UFC check at the end of the job reads it.
-          curl -fsS --max-time 70 --retry 1 --retry-delay 5 --retry-all-errors -o "$RUNNER_TEMP/health.json" "$URL"
+          CODIGO=$(curl -fsS -A "MMAStatusBot/1.0 (+https://mmastatus.app)" --max-time 70 --retry 3 --retry-delay 20 --retry-max-time 110 --retry-all-errors -w '%{http_code}' -o "$RUNNER_TEMP/health.json" "$URL")
+          # Cuando se rinde por un Retry-After que no cabe, curl sale con 0 aunque
+          # lleve -f (medido con 8.23): sin mirar el codigo, se anotaria el latido.
+          if [ "$CODIGO" != "200" ]; then
+            echo "Render ha contestado HTTP $CODIGO"
+            exit 1
+          fi
           cat "$RUNNER_TEMP/health.json"
           echo
 
@@ -68,15 +101,15 @@ jobs:
       # presupuesto corto no distingue "dormido" de "muerto"; ver
       # db/migrations/026_service_heartbeats.sql).
       #
-      # Va DESPUÉS del curl, así que solo corre cuando el ping ha salido bien: si
-      # el servicio está caído, el paso anterior falla, este no se ejecuta y el
+      # Solo corre cuando el ping ha salido bien, y hay que pedirlo a mano (con
+      # continue-on-error el job sigue aunque falle): si el servicio está caído, el
       # latido envejece — que es exactamente la señal que el panel necesita.
       # El 1-ago ese envejecimiento habría delatado la caída.
       #
       # Y solo en el pase profundo: escribir el latido cada 10 minutos era la otra
       # mitad del problema de cuota, porque cada psql abre su propia conexión.
       - name: Anotar el latido
-        if: env.PROFUNDO == 'true'
+        if: env.PROFUNDO == 'true' && steps.ping.outcome == 'success'
         run: |
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c \
             "INSERT INTO service_heartbeats (service, last_ok_at, detail)
@@ -92,8 +125,9 @@ jobs:
       # memory and without touching Neon; this step turns it into a red run (and
       # notify-on-failure into an Issue). It goes AFTER the heartbeat on purpose:
       # the service DID answer, and the /estado panel has to know that. It runs on
-      # both passes: it only reads the body the ping already fetched.
+      # both passes, whenever the ping got an answer: it only reads that body.
       - name: Comprobar el bloque pre-UFC
+        if: steps.ping.outcome == 'success'
         run: |
           python3 - "$RUNNER_TEMP/health.json" <<'PY'
           import json
@@ -117,3 +151,27 @@ jobs:
               )
               sys.exit(1)
           PY
+
+      # ?deep=true da 503 si Neon no contesta DESDE RENDER (una clave rotada y no
+      # cambiada alli), y el monitor solo pide el /health superficial, que entonces
+      # da 200. Si no pone en rojo este run, no lo cuenta nadie.
+      - name: Distinguir a Render de su base
+        if: env.PROFUNDO == 'true' && steps.ping.outcome == 'failure'
+        env:
+          PREDICTION_SERVICE_URL: ${{ secrets.PREDICTION_SERVICE_URL }}
+        run: |
+          codigo() {
+            curl -s -A "MMAStatusBot/1.0 (+https://mmastatus.app)" --max-time 40 -o /dev/null -w '%{http_code}' "$1" || true
+          }
+          SUPERFICIAL=$(codigo "$PREDICTION_SERVICE_URL/health")
+          PROFUNDA=$(codigo "$PREDICTION_SERVICE_URL/health?deep=true")
+          echo "Superficial: $SUPERFICIAL. Profunda: $PROFUNDA."
+          if [ "$SUPERFICIAL" = "200" ] && [ "$PROFUNDA" = "503" ]; then
+            echo "::error title=Keep-alive::Render está vivo, pero no llega a la base: las predicciones fallan. Mira DATABASE_URL en Render."
+            exit 1
+          fi
+
+      - name: Dejar constancia si el ping ha fallado
+        if: steps.ping.outcome == 'failure'
+        run: |
+          echo "::warning title=Keep-alive::Render no ha contestado bien (el código, en el paso «Ping /health»). Si sigue así una hora, avisa el Monitor web."

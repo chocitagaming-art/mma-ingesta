@@ -905,3 +905,58 @@ def test_las_previas_siguen_a_la_cartelera_sin_despertador():
     cartelera = _yaml(WORKFLOWS / "refresh-upcoming.yml")
     assert cartelera["name"] == "Refresh upcoming events"
 
+
+# ------------------------------- 10. Render se espera aparte de la web [s36]
+#
+# La vigilancia de Render puede esperar una hora antes de avisar. Con el grupo de
+# concurrencia en el workflow entero, esa hora dejaba en cola a los monitores
+# siguientes: durante una caida de Render nadie miraba la web.
+
+MONITOR = WORKFLOWS / "monitor.yml"
+
+
+def test_la_espera_de_render_no_bloquea_la_web():
+    datos = _yaml(MONITOR)
+    assert "concurrency" not in datos
+    web, render = datos["jobs"]["check"], datos["jobs"]["prediccion"]
+    assert web["concurrency"] == {"group": "monitor", "cancel-in-progress": False}
+    assert render["concurrency"] == {"group": "monitor-prediccion", "cancel-in-progress": False}
+    assert "needs" not in web and "needs" not in render
+    assert web["timeout-minutes"] <= 10
+
+
+def test_la_web_ya_no_mira_render():
+    (paso,) = [p for p in _yaml(MONITOR)["jobs"]["check"]["steps"]
+               if p.get("name") == "Comprobar endpoints"]
+    assert "Prediccion (Render)" not in paso["run"]
+    assert "PREDICTION_SERVICE_URL" not in str(_yaml(MONITOR)["jobs"]["check"])
+
+
+def test_los_ensayos_del_monitor_no_tocan_la_prediccion():
+    """Cada ensayo prueba su aviso. En los crons `inputs` viene vacio y corre."""
+    assert _yaml(MONITOR)["jobs"]["prediccion"]["if"] == (
+        "${{ !inputs.test_failure && !inputs.test_despertador }}"
+    )
+
+
+def test_el_job_de_la_prediccion_tiene_lo_que_necesita_para_avisar():
+    """Sin la llave o el permiso, una caida esperaria la hora y no abriria nada."""
+    datos = _yaml(MONITOR)
+    assert datos["permissions"]["issues"] == "write"
+    job = datos["jobs"]["prediccion"]
+    assert "permissions" not in job
+    descarga, vigilar = job["steps"]
+    assert descarga["uses"].startswith("actions/checkout@")
+    assert vigilar["run"] == "python3 -u scripts/vigilar_prediccion.py"
+    entorno = vigilar["env"]
+    assert entorno["GH_TOKEN"] == "${{ github.token }}"
+    assert entorno["REPO"] == "${{ github.repository }}"
+    assert entorno["PREDICTION_SERVICE_URL"] == "${{ secrets.PREDICTION_SERVICE_URL }}"
+    assert "github.run_id" in entorno["RUN_URL"]
+
+
+def test_el_monitor_no_dispara_notify_on_failure():
+    """Ya abre sus Issues: vigilado ademas alli, cada caida mandaria dos correos,
+    y un job de Render expulsado de la cola (`cancelled`) abriria uno falso."""
+    assert _yaml(MONITOR)["name"] not in _vigilados(NOTIFY)
+
