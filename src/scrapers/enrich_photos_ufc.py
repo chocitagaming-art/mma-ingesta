@@ -145,6 +145,8 @@ class AthleteData:
     # Name as rendered by the page's hero block (None if the page had none).
     # NOT persisted; used to verify the page really belongs to the DB fighter.
     page_name: str | None = None
+    # Slug the request ended on, after redirects (None if unknown). NOT persisted.
+    page_slug: str | None = None
 
     @property
     def has_record(self) -> bool:
@@ -464,6 +466,7 @@ def resolve_athlete(
         LOGGER.info("Slug %r does not exist for %r (redirected to search)", slug or slugify(name), name)
         return None
 
+    landed = _ATHLETE_HREF_RE.search(getattr(response, "url", "") or "")
     html = response.text
     fields = _extract_bio_fields(html)
     record = _extract_record(html)
@@ -494,6 +497,7 @@ def resolve_athlete(
         birth_place=fields.get("place of birth") or None,
         octagon_debut=debut,
         page_name=_extract_page_name(html),
+        page_slug=landed.group(1) if landed else None,
     )
 
 
@@ -649,11 +653,14 @@ def _page_is_his(gap: GapFighter, data: AthleteData, corner: CardCorner | None) 
     Failing that, by the card: ufc.com itself linked the page from his corner,
     which is what lets "Cam Nelson" fill our "Cameron Nelson" and what vouches
     for a page without a name (a guessed slug never does). Except when the link is
-    wrong: both corners lead to the same page, or it carries his opponent's name.
+    wrong: both corners lead to the same page, or it carries his opponent's name;
+    or when ufc.com redirected it to another page, which the card never linked.
     """
     if _page_identity_verified(gap.name, data.page_name, nickname=gap.nickname):
         return True
     if corner is None or not _corner_is_his(gap, corner) or corner.slug == corner.rival_slug:
+        return False
+    if data.page_slug and data.page_slug != corner.slug:
         return False
     return not (
         corner.rival_name and data.page_name and _names_match(corner.rival_name, data.page_name)

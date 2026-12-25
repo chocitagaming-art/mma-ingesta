@@ -58,13 +58,15 @@ def run(monkeypatch, fakedb):
     ``row`` is what the target query returns; ``pages`` maps a ufc.com path to
     its HTML and anything else answers 404."""
 
-    def _run(row, pages, scope="upcoming", dry_run=False):
+    def _run(row, pages, scope="upcoming", dry_run=False, redirects=None):
         requested: list[str] = []
 
         class Session:
             def get(self, url, headers=None, timeout=None):
                 path = url.removeprefix("https://www.ufc.com/")
                 requested.append(path)
+                path = (redirects or {}).get(path, path)
+                url = f"https://www.ufc.com/{path}"
                 html = pages.get(path)
                 return SimpleNamespace(
                     text=html or "", ok=html is not None,
@@ -268,3 +270,27 @@ def test_hero_name_entities_are_decoded_for_every_enricher():
     assert _hero_name_matches("José Aldo", None, "Jos&eacute; Aldo")
     # The nickname path compares for equality, so a stray "039" would break it.
     assert _hero_name_matches("Valesca Machado", "D'Black Tina", "D&#039;Black Tina")
+
+
+@pytest.mark.parametrize("hero", ["Jon Jones", None], ids=["third-person", "nameless"])
+def test_a_card_link_redirected_to_another_page_is_not_a_proof(run, fakedb, hero):
+    counts, conn, _ = run(
+        _upcoming("Roberto Soldić"),
+        {
+            f"event/{EVENT}": _card(
+                ("roberto-soldic", "Roberto Soldić"), ("khaos-williams", "Khaos Williams")
+            ),
+            "athlete/jon-jones": _athlete_page(hero),
+        },
+        redirects={"athlete/roberto-soldic": "athlete/jon-jones"},
+    )
+    _assert_nothing_written(fakedb, counts, conn)
+
+
+@pytest.mark.parametrize("ours, hero", [("Bruno Silva", "Silva"), ("Silva", "Bruno Silva")])
+def test_one_lone_shared_word_identifies_nobody(ours, hero):
+    assert not _hero_name_matches(ours, None, hero)
+
+
+def test_a_single_word_name_still_matches_itself():
+    assert _hero_name_matches("Aoriqileng", None, "AORIQILENG")

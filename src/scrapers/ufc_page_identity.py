@@ -57,7 +57,8 @@ def _names_match(db_name: str, page_name: str) -> bool:
     after normalization, or every token of the shorter name appears in the
     longer one ('Jose Aldo' vs 'Jose Aldo Junior', 'Weili Zhang' vs
     'Zhang Weili'). Token containment is set-based, so word order never fails
-    a legitimate match."""
+    a legitimate match. One lone token ('Silva') is contained in too many names
+    to identify anybody, so it only matches by equality."""
     ours = _normalized_name_tokens(db_name)
     theirs = _normalized_name_tokens(page_name)
     if not ours or not theirs:
@@ -65,7 +66,7 @@ def _names_match(db_name: str, page_name: str) -> bool:
     if ours == theirs:
         return True
     shorter, longer = (ours, theirs) if len(ours) <= len(theirs) else (theirs, ours)
-    return set(shorter) <= set(longer)
+    return len(set(shorter)) > 1 and set(shorter) <= set(longer)
 
 
 # Minimum words for a nickname to count as a page identity (see below).
