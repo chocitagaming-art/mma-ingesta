@@ -242,19 +242,22 @@ def test_write_event_bouts_upserts_then_cancels_the_missing(fakedb):
 # ------------------------------------ BE7b: fmid-drift dedup (reconcile step)
 
 
-def test_write_event_bouts_reconciles_source_id_before_each_upsert(fakedb):
-    # ufc.com's fmid is not stable across scrapes; before upserting each bout,
-    # _write_event_bouts must relabel any existing row of the same pairing to
-    # the incoming fmid, so a drifted fmid updates in place instead of inserting
-    # a phantom 'cancelled' twin. (Behaviour proven against real Postgres in
-    # test_upcoming_fmid_dedup.py; here we lock the wiring in the DB-less suite.)
-    upserted = iter([11, 12])
+def test_write_event_bouts_resolves_the_card_before_any_upsert(fakedb):
+    # ufc.com's fmid is not stable across scrapes: the whole card is matched to
+    # its stored rows by pair, and the keys moved, before the first upsert, in
+    # the caller's transaction. (Behaviour proven in test_upcoming_fmid_dedup.py;
+    # here we lock the wiring.) Row 21 is the first bout under an old key.
+    first = _bouts()[0]
+    upserted = iter([21, 22])
 
     def responder(sql, params=None):
         flat = " ".join(sql.split())
+        if flat.startswith("SELECT id, event_id, source_id"):
+            return [(21, 7, "ufc-328#1", None, None, first.red_name, first.blue_name,
+                     False, False)]
         if flat.startswith("INSERT INTO fights"):
             return [(next(upserted),)]
-        return []  # reconcile RETURNING + cancel -> nothing in this flow mock
+        return []
 
     conn = fakedb.Connection(responder)
     _write_event_bouts(conn, lambda name: None, Counter(), _event(_bouts()), 7)
@@ -264,17 +267,11 @@ def test_write_event_bouts_reconciles_source_id_before_each_upsert(fakedb):
         for cur in conn.cursors
         for sql, params in cur.executed
     ]
-    reconciles = [
-        s for s in statements
-        if s[0].startswith("UPDATE fights") and "SET source_id =" in s[0]
+    assert [flat.split()[0] for flat, _p in statements] == [
+        "SELECT", "UPDATE", "UPDATE", "INSERT", "INSERT", "UPDATE",
     ]
-    inserts = [s for s in statements if s[0].startswith("INSERT INTO fights")]
-    # one reconcile per scraped bout, each keyed by the incoming fmid + pairing,
-    # and each runs BEFORE its own upsert.
-    assert len(reconciles) == 2
-    assert statements.index(reconciles[0]) < statements.index(inserts[0])
-    assert statements.index(reconciles[1]) < statements.index(inserts[1])
-    assert reconciles[0][1]["source_id"] == "9001"  # first bout's data-fmid
-    assert reconciles[0][1]["event_id"] == 7
-    # order-insensitive pairing match never fires on the TBD placeholder.
-    assert "<> 'TBD'" in reconciles[0][0]
+    assert statements[0][1] == ("ufc.com", 7, [b.fmid for b in _bouts()])
+    assert "FOR UPDATE" in statements[0][0]
+    # Released first, assigned second: a key swap never breaks the UNIQUE.
+    assert [p for _f, p in statements[1:3]] == [("ufc-328#1~21", 21), ("9001", 21)]
+    assert conn.commits == 0 and conn.rollbacks == 0  # scrape_upcoming_events commits

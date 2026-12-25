@@ -3,7 +3,7 @@
 A phantom is a status='cancelled', undecided ufc.com bout that shares its
 (event_id, bout_order) with an ACTIVE row for the same pairing — the stale twin
 created when the fmid changed and the old row was cancelled instead of updated
-(see reconcile_upcoming_fight_source_id). Event 1060 was cleaned by hand; this
+(see reconcile_upcoming_card). Event 1060 was cleaned by hand; this
 does the same, safely, for any remaining event (e.g. 1064 / UFC 330).
 
 Safety:

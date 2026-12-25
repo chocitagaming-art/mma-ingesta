@@ -162,6 +162,8 @@ def _upcoming_fights(database_url: str) -> list[FightRow]:
                 join fighters r on r.id = fi.fighter_red_id
                 join fighters b on b.id = fi.fighter_blue_id
                 where e.status = 'upcoming'
+                  -- [i5] a cancelled twin of the pair must not take the odds
+                  and fi.status is distinct from 'cancelled'
                 """
             )
             for row in db_cursor.fetchall():

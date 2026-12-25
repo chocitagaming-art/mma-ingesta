@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from psycopg2.extensions import connection as PgConnection
 
 from ..models import FightRecord, FightStatsRecord, FightStatsRoundRecord
+from ..upcoming_card import CardBout, StoredBout, assign_rows, one_key_per_pair
 
 
 @dataclass(frozen=True)
@@ -105,86 +106,141 @@ def count_active_upcoming_fights(
         return int(row[0]) if row else 0
 
 
-def reconcile_upcoming_fight_source_id(
-    connection: PgConnection,
-    event_id: int,
-    source: str,
-    source_id: str,
-    fighter_red_id: int | None,
-    fighter_blue_id: int | None,
-    fighter_red_name: str,
-    fighter_blue_name: str,
-) -> int | None:
-    """Adopt an existing bout row of the same (event, fighter pairing) whose
-    source_id has drifted, relabelling it to the incoming source_id so the
-    following upsert_upcoming_fight updates it IN PLACE instead of inserting a
-    phantom duplicate. Returns the adopted row id, or None if nothing matched.
+def reconcile_upcoming_card(
+    connection: PgConnection, event_id: int, source: str, card: list[UpcomingFightRecord]
+) -> tuple[list[UpcomingFightRecord], dict[str, int]]:
+    """Put every stored bout of the event under the key its pair has on the
+    incoming card, so each following upsert_upcoming_fight lands on the row of
+    its own pair or on none. To be called once per card, before any upsert and
+    in the same transaction.
 
-    Why this is needed: upcoming bouts are keyed by (source, source_id) where
-    source_id is ufc.com's per-fight fmid — which is NOT stable across scrapes.
-    An early-prelim first scraped without a data-fmid gets the fallback
-    "<event>#<order>"; once UFC assigns the real fmid, a re-scrape can't match
-    on (source, source_id) and inserts a NEW row, and the old one — no longer
-    among the kept ids — is flipped to 'cancelled'. Result: two rows for the
-    same pairing sharing a bout_order (a phantom 'cancelled' + the active one),
-    exactly what was seen on event 1060. The logical identity of an upcoming
-    bout is its (event, pairing), not the volatile fmid.
+    Why this is needed: upcoming bouts are keyed by (source, source_id), where
+    source_id is ufc.com's per-fight fmid, which is NOT stable across scrapes
+    (event 1060: a drifted fmid left a phantom 'cancelled' twin next to the
+    active row). The logical identity of a bout is its (event, pair). Which row
+    is whose is decided by upcoming_card.assign_rows for the whole card at
+    once [i5]; this function only reads the rows and moves the keys:
 
-    Matching is order-insensitive on the corners and works both by fighter id
-    (rows already linked) and by normalized name (rows stored before linking,
-    ids NULL) — never on the "TBD" placeholder. Guards:
-      - a bout with a result (winner/method) is never adopted (COALESCE policy
-        elsewhere already protects decided fights, but this makes it explicit);
-      - the relabel is skipped when a row already holds the incoming source_id,
-        so the UNIQUE (source, source_id) is never violated — the stale row is
-        then simply cancelled by the usual reconciliation (still one active).
+      - a key on a row that is not its owner is released ('<key>~<id>', unique
+        by id). That row keeps its pair, its odds and everything that hangs
+        from its id, and cancel_missing_upcoming_fights cancels it if it is off
+        the card and has no result;
+      - keys move in two steps (release, then assign), so two bouts that swap
+        keys never break the UNIQUE (source, source_id).
+
+    A key held by a row of ANOTHER event is never taken nor touched: here the
+    bout goes under '<key>@<event_id>' instead, the same one on every pass.
+    A pair listed twice under two keys gets a single one, so it keeps one row.
+
+    Returns the card with its final keys, and {key: other event's id} for those
+    conflicts, for the caller to report.
     """
+    if not card:
+        return [], {}
     with connection.cursor() as cursor:
         cursor.execute(
             """
-            UPDATE fights
-            SET source_id = %(source_id)s, updated_at = NOW()
-            WHERE id = (
-                SELECT id FROM fights
-                WHERE event_id = %(event_id)s
-                  AND source = %(source)s
-                  AND source_id <> %(source_id)s
-                  AND winner_id IS NULL AND method IS NULL
-                  AND (
-                    (fighter_red_id = %(red_id)s AND fighter_blue_id = %(blue_id)s)
-                    OR (fighter_red_id = %(blue_id)s AND fighter_blue_id = %(red_id)s)
-                    OR (
-                        %(red_name)s <> 'TBD' AND %(blue_name)s <> 'TBD'
-                        AND (
-                          (LOWER(fighter_red_name) = LOWER(%(red_name)s)
-                           AND LOWER(fighter_blue_name) = LOWER(%(blue_name)s))
-                          OR (LOWER(fighter_red_name) = LOWER(%(blue_name)s)
-                              AND LOWER(fighter_blue_name) = LOWER(%(red_name)s))
-                        )
-                    )
-                  )
-                ORDER BY id
-                LIMIT 1
-            )
-            AND NOT EXISTS (
-                SELECT 1 FROM fights existing
-                WHERE existing.source = %(source)s
-                  AND existing.source_id = %(source_id)s
-            )
-            RETURNING id
+            SELECT id, event_id, source_id, fighter_red_id, fighter_blue_id,
+                   fighter_red_name, fighter_blue_name,
+                   COALESCE(status, '') = 'cancelled',
+                   winner_id IS NOT NULL OR method IS NOT NULL
+            FROM fights
+            WHERE source = %s AND (event_id = %s OR source_id = ANY(%s))
+            ORDER BY id
+            FOR UPDATE
             """,
-            {
-                "event_id": event_id,
-                "source": source,
-                "source_id": source_id,
-                "red_id": fighter_red_id,
-                "blue_id": fighter_blue_id,
-                "red_name": fighter_red_name,
-                "blue_name": fighter_blue_name,
-            },
+            (source, event_id, [fight.source_id for fight in card]),
         )
-        row = cursor.fetchone()
-        return int(row[0]) if row else None
+        rows, foreign = [], {}
+        for row in cursor.fetchall():
+            if row[1] != event_id:
+                foreign[row[2]] = row[1]
+                continue
+            rows.append(
+                StoredBout(
+                    id=row[0], key=row[2], red_id=row[3], blue_id=row[4],
+                    red_name=row[5], blue_name=row[6],
+                    cancelled=bool(row[7]), decided=bool(row[8]),
+                )
+            )
+        card = [
+            replace(fight, source_id=f"{fight.source_id}@{event_id}")
+            if fight.source_id in foreign
+            else fight
+            for fight in card
+        ]
+        bouts = [
+            CardBout(
+                key=fight.source_id,
+                red_id=fight.fighter_red_id, blue_id=fight.fighter_blue_id,
+                red_name=fight.fighter_red_name, blue_name=fight.fighter_blue_name,
+            )
+            for fight in card
+        ]
+        keys = one_key_per_pair(bouts)
+        card = [replace(fight, source_id=key) for fight, key in zip(card, keys, strict=True)]
+        owners = assign_rows(
+            rows, [replace(bout, key=key) for bout, key in zip(bouts, keys, strict=True)]
+        )
+        new_key = {row_id: key for key, row_id in owners.items()}
+        wanted = {fight.source_id for fight in card}
+        # Every key about to move leaves its row first...
+        for row in rows:
+            if row.key != new_key.get(row.id, row.key) or (
+                row.key in wanted and row.id not in new_key
+            ):
+                _set_fight_key(cursor, row.id, f"{row.key}~{row.id}")
+        # ... and only then takes its place.
+        for row in rows:
+            if row.key != new_key.get(row.id, row.key):
+                _set_fight_key(cursor, row.id, new_key[row.id])
+    return card, foreign
+
+
+def _set_fight_key(cursor, fight_id: int, source_id: str) -> None:
+    cursor.execute(
+        "UPDATE fights SET source_id = %s, updated_at = NOW() WHERE id = %s",
+        (source_id, fight_id),
+    )
+
+
+def _same_corner_sql(stored: str, incoming: str) -> str:
+    """SQL (inside upsert_upcoming_fight's conflict branch) that is TRUE when
+    the stored corner `stored` ('red'/'blue') provably holds the same fighter
+    as the incoming corner `incoming`: both ids known and equal or, with an id
+    missing on either side, the same ufc.com name (lower(), never 'TBD').
+    NULL/FALSE otherwise; inside a CASE WHEN both read as "not the same"."""
+    s_id, s_name = f"fights.fighter_{stored}_id", f"fights.fighter_{stored}_name"
+    i_id, i_name = f"EXCLUDED.fighter_{incoming}_id", f"EXCLUDED.fighter_{incoming}_name"
+    return (
+        f"(CASE WHEN {s_id} IS NOT NULL AND {i_id} IS NOT NULL THEN {s_id} = {i_id}"
+        f" ELSE {i_name} <> 'TBD' AND lower({s_name}) = lower({i_name}) END)"
+    )
+
+
+# [i5] The stored pair is the incoming one, corner for corner / swapped.
+_SAME_PAIR_STRAIGHT = (
+    f"({_same_corner_sql('red', 'red')} AND {_same_corner_sql('blue', 'blue')})"
+)
+_SAME_PAIR_SWAPPED = (
+    f"({_same_corner_sql('red', 'blue')} AND {_same_corner_sql('blue', 'red')})"
+)
+# [i5] The stored row has a result, so it keeps its corners. Without any link
+# the names are all it has: the card still corrects their order or fills a TBD,
+# but never writes another pair, nor a TBD, over them.
+_PAIR_FROZEN = f"""(
+    (fights.winner_id IS NOT NULL OR fights.method IS NOT NULL)
+    AND (
+        fights.fighter_red_id IS NOT NULL OR fights.fighter_blue_id IS NOT NULL
+        OR (
+            ({_SAME_PAIR_STRAIGHT} OR {_SAME_PAIR_SWAPPED}) IS NOT TRUE
+            AND (
+                (fights.fighter_red_name <> 'TBD' AND fights.fighter_blue_name <> 'TBD')
+                OR EXCLUDED.fighter_red_name = 'TBD' OR EXCLUDED.fighter_blue_name = 'TBD'
+            )
+        )
+    )
+)"""
 
 
 def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) -> int:
@@ -196,7 +252,14 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
     no-NULL-overwrite policy (COALESCE both on insert — the column is NOT NULL
     — and on update), and so do weight_class and card_segment. The corner ids
     keep a stored link through an unmatched (NULL) re-scrape only while the
-    ufc.com name in that slot is unchanged; see the CASE comments.
+    ufc.com name in that slot is unchanged; see the CASE comments. odds_red /
+    odds_blue survive only while the incoming pair is provably the stored one
+    (swapped with the corners when the card swaps them) and go to NULL on any
+    doubt [i5]; this function never writes a new price.
+
+    It writes on whatever row holds the key, so the card must go through
+    reconcile_upcoming_card first. A key held by another event's row raises
+    ValueError and leaves that row as it was.
     """
     with connection.cursor() as cursor:
         cursor.execute(
@@ -209,7 +272,6 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, COALESCE(%s, FALSE), %s, %s)
             ON CONFLICT (source, source_id)
             DO UPDATE SET
-                event_id = EXCLUDED.event_id,
                 -- Corners. ufc.com is the corner authority, so a RESOLVED
                 -- incoming id always wins (substitutes and swaps follow the
                 -- card). A NULL from the name matcher means "unknown", not
@@ -224,7 +286,7 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
                 -- incoming id, so no combination can break fights_red_ne_blue
                 -- (that would roll back the whole event, every run).
                 --
-                -- A bout with a result and some link keeps its stored PAIR, and
+                -- A bout with a result keeps its stored PAIR (_PAIR_FROZEN), and
                 -- its names with it (a finished bout relisted with the corners
                 -- the other way round must not leave each name on the other
                 -- fighter's id: backfill_results matches stats by these names).
@@ -235,8 +297,7 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
                 -- Bout 16352 (event 1091) lost both corners the morning after
                 -- its fight because this branch used to write EXCLUDED blindly.
                 fighter_red_id = CASE
-                    WHEN (fights.winner_id IS NOT NULL OR fights.method IS NOT NULL)
-                     AND (fights.fighter_red_id IS NOT NULL OR fights.fighter_blue_id IS NOT NULL)
+                    WHEN {pair_frozen}
                         THEN CASE
                             WHEN fights.fighter_red_id IS NULL
                              AND EXCLUDED.fighter_red_id IS NOT NULL
@@ -262,8 +323,7 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
                     ELSE NULL
                 END,
                 fighter_blue_id = CASE
-                    WHEN (fights.winner_id IS NOT NULL OR fights.method IS NOT NULL)
-                     AND (fights.fighter_red_id IS NOT NULL OR fights.fighter_blue_id IS NOT NULL)
+                    WHEN {pair_frozen}
                         THEN CASE
                             WHEN fights.fighter_blue_id IS NULL
                              AND EXCLUDED.fighter_blue_id IS NOT NULL
@@ -289,14 +349,12 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
                     ELSE NULL
                 END,
                 fighter_red_name = CASE
-                    WHEN (fights.winner_id IS NOT NULL OR fights.method IS NOT NULL)
-                     AND (fights.fighter_red_id IS NOT NULL OR fights.fighter_blue_id IS NOT NULL)
+                    WHEN {pair_frozen}
                         THEN fights.fighter_red_name
                     ELSE EXCLUDED.fighter_red_name
                 END,
                 fighter_blue_name = CASE
-                    WHEN (fights.winner_id IS NOT NULL OR fights.method IS NOT NULL)
-                     AND (fights.fighter_red_id IS NOT NULL OR fights.fighter_blue_id IS NOT NULL)
+                    WHEN {pair_frozen}
                         THEN fights.fighter_blue_name
                     ELSE EXCLUDED.fighter_blue_name
                 END,
@@ -325,6 +383,38 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
                 END,
                 bout_order = EXCLUDED.bout_order,
                 card_segment = COALESCE(EXCLUDED.card_segment, fights.card_segment),
+                -- [i5] Odds belong to a PAIR, and to a CORNER of it. They
+                -- are kept only while the incoming pair is PROVABLY the
+                -- stored one; any doubt clears them until refresh-odds
+                -- (daily, by name, only for fully linked bouts) prices the
+                -- bout again (Codex 9-dic: an unresolved substitute used to
+                -- keep the old prices for good, because every comparison
+                -- with a NULL id was NULL, i.e. "no change").
+                -- A stored corner is the same incoming corner when both ids
+                -- are known and equal, or, with an id missing on either side,
+                -- when the ufc.com name is the same (lower(), like the
+                -- fighter_*_id CASE above, which keeps the stored link on
+                -- exactly that evidence). TBD is never the same anybody.
+                -- Same pair straight: prices stay. Same pair with the corners
+                -- swapped: the ids follow the card (CASE above), so each price
+                -- moves with its fighter (odds_red <-> odds_blue). Anything
+                -- else (a substitute, resolved or not; a TBD slot filled; an
+                -- unresolved respelling, which also loses its stored link):
+                -- NULL. A fought bout is never touched.
+                odds_red = CASE
+                    WHEN fights.winner_id IS NOT NULL OR fights.method IS NOT NULL
+                        THEN fights.odds_red
+                    WHEN {same_pair_straight} THEN fights.odds_red
+                    WHEN {same_pair_swapped} THEN fights.odds_blue
+                    ELSE NULL
+                END,
+                odds_blue = CASE
+                    WHEN fights.winner_id IS NOT NULL OR fights.method IS NOT NULL
+                        THEN fights.odds_blue
+                    WHEN {same_pair_straight} THEN fights.odds_blue
+                    WHEN {same_pair_swapped} THEN fights.odds_red
+                    ELSE NULL
+                END,
                 -- Not EXCLUDED.is_title_fight: that already went through the
                 -- insert-side COALESCE(placeholder, FALSE), so a NULL argument
                 -- would arrive as FALSE and stomp a stored TRUE. The raw
@@ -341,8 +431,14 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
                 END,
                 status = NULL,
                 updated_at = NOW()
+            -- [i5] The key is global: never write on another event's bout.
+            WHERE fights.event_id = EXCLUDED.event_id
             RETURNING id
-            """,
+            """.format(
+                pair_frozen=_PAIR_FROZEN,
+                same_pair_straight=_SAME_PAIR_STRAIGHT,
+                same_pair_swapped=_SAME_PAIR_SWAPPED,
+            ),
             (
                 fight.event_id,
                 fight.fighter_red_id,
@@ -359,7 +455,13 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
                 fight.is_title_fight,
             ),
         )
-        return int(cursor.fetchone()[0])
+        row = cursor.fetchone()
+        if row is None:
+            raise ValueError(
+                f"bout key {fight.source_id!r} belongs to a fight of another event "
+                f"(not {fight.event_id}); nothing written"
+            )
+        return int(row[0])
 
 
 def update_fight_scheduled_rounds(connection: PgConnection, fight_id: int, rounds: int) -> bool:
@@ -688,6 +790,7 @@ def find_fight_id_by_fighters(
 
     Used by the ESPN live-results updater (BE1), which resolves fighters by
     ESPN athlete id / name and therefore cannot key on (source, source_id).
+    A cancelled twin of the pair never hides the active row [i5].
     """
     with connection.cursor() as cursor:
         cursor.execute(
@@ -699,7 +802,7 @@ def find_fight_id_by_fighters(
                 (fighter_red_id = %s AND fighter_blue_id = %s)
                 OR (fighter_red_id = %s AND fighter_blue_id = %s)
               )
-            ORDER BY id
+            ORDER BY (status IS DISTINCT FROM 'cancelled') DESC, id
             LIMIT 1
             """,
             (event_id, fighter_a_id, fighter_b_id, fighter_b_id, fighter_a_id),

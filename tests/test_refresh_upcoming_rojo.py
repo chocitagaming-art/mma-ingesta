@@ -52,6 +52,8 @@ ALARMAS_UPCOMING = (
     "events_skipped_detail",
     # 6-dic-2026: slug 'ufc-N' sin su numero en el titulo (el fantasma 1102).
     "events_rejected",
+    # [i5] una clave de combate que ya es de otro evento.
+    "foreign_bout_keys",
 )
 PASO_FALLIDO = {"status": "failed", "elapsed_s": 0.1, "error": "RuntimeError: x"}
 

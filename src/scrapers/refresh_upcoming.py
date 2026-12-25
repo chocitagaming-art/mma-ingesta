@@ -71,6 +71,9 @@ ALARM_COUNTERS: dict[str, tuple[str, ...]] = {
         # A numbered slug ('ufc-176') whose title lacks its number: the phantom
         # event 1102 of Issue #155. Rejected, not written; a human must look.
         "events_rejected",
+        # A bout key that is already another event's fight [i5]: that row is left
+        # alone and the bout is stored under a key of its own; a human must look.
+        "foreign_bout_keys",
     ),
     "backfill_results": ("event_errors",),
     "scheduled_rounds_espn": ("event_errors",),
