@@ -27,6 +27,7 @@ const CONSOLIDAR = "consolidate-results.yml";
 const ARBITROS = "refresh-officials.yml";
 const BONUS = "refresh-bonuses.yml";
 const CUOTAS = "refresh-odds.yml";
+const CONGELAR = "freeze-forecasts.yml";
 const RANKINGS = "refresh-rankings.yml";
 
 // 1-dic-2026 is a Tuesday; the fight week is Friday 4 and Saturday 5.
@@ -182,6 +183,15 @@ test("rankings_domingo_1000Z_y_martes_2200Z", () => {
   assert.deepEqual(huecos, ["2026-12-01T22:00:00.000Z", "2026-12-06T10:00:00.000Z"]);
 });
 
+test("congelar_viernes_2000Z_y_sabado_1000Z_con_cuotas_una_hora_antes", () => {
+  // [sola-7] Friday after the weigh-in, and Saturday for whatever is missing.
+  const huecos = (wf) => semana().filter((f) => planDeDisparos(f).includes(wf)).map((f) => f.toISOString());
+  assert.deepEqual(huecos(CONGELAR).sort(), ["2026-12-04T20:00:00.000Z", "2026-12-05T10:00:00.000Z"]);
+  for (const iso of ["2026-12-04T19:00:00.000Z", "2026-12-05T09:00:00.000Z"]) {
+    assert.ok(huecos(CUOTAS).includes(iso), iso);
+  }
+});
+
 test("nunca_lanza_bucle_ni_captura", () => {
   const vistos = new Set();
   for (const fecha of semana()) for (const wf of planDeDisparos(fecha)) vistos.add(wf);
@@ -210,10 +220,10 @@ test("recuento_de_una_semana", () => {
   // Results: 72 slots on Saturday + 27 on Sunday until 08:40Z.
   assert.deepEqual(cuenta, {
     [CARTELERA]: 7, [CAREOS]: 36, [PESAJES]: 12,
-    [RESULTADOS]: 99, [CONSOLIDAR]: 4, [ARBITROS]: 1, [BONUS]: 1, [CUOTAS]: 7,
-    [RANKINGS]: 2, [CENTINELA]: 168, [VIGILANTE]: 168,
+    [RESULTADOS]: 99, [CONSOLIDAR]: 4, [ARBITROS]: 1, [BONUS]: 1, [CUOTAS]: 9,
+    [RANKINGS]: 2, [CONGELAR]: 2, [CENTINELA]: 168, [VIGILANTE]: 168,
   });
-  assert.equal(Object.values(cuenta).reduce((a, b) => a + b), 505);
+  assert.equal(Object.values(cuenta).reduce((a, b) => a + b), 509);
   assert.equal(maximo, 4);
   for (const h of horasCartelera) assert.match(h, /T06:00:00\.000Z$/);
 });

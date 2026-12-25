@@ -104,6 +104,9 @@ on:
       # La prevision provisional del modelo de los combates proximos (prox-1).
       # Sale en rojo si fallan TODOS los combates o si falta la migracion 037.
       - "Refresh fight previews"
+      # Los pronosticos congelados de la velada (sola-7). Rojo si queda alguno sin
+      # guardar y ya no hay otra pasada: esa velada no se puede medir despues.
+      - "Freeze forecasts"
     types: [completed]
 
 permissions:

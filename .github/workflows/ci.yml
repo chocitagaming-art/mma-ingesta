@@ -82,7 +82,7 @@ jobs:
           TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/mma_test
         run: |
           set -euo pipefail
-          output=$(python -m pytest tests/test_db_pool.py tests/test_upcoming_fmid_dedup.py tests/test_measure_photo_cutout_pg.py tests/test_live_cards_and_pause_sql.py tests/test_rankings_meta_pg.py tests/test_bump_record_pg.py -v -rs)
+          output=$(python -m pytest tests/test_db_pool.py tests/test_upcoming_fmid_dedup.py tests/test_measure_photo_cutout_pg.py tests/test_live_cards_and_pause_sql.py tests/test_rankings_meta_pg.py tests/test_bump_record_pg.py tests/test_congelar_velada.py -v -rs)
           echo "$output"
           # Estos tests se auto-saltan si falta DATABASE_URL. Un "skipped" aquí
           # significaría que el servicio de Postgres no llegó, y el paso pasaría
