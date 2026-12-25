@@ -192,6 +192,7 @@ class CardCorner:
     slug: str
     name: str | None = None
     rival_name: str | None = None
+    rival_slug: str | None = None
 
 
 def athlete_slugs_from_event_html(html: str) -> dict[tuple[str, str], str]:
@@ -229,17 +230,22 @@ def _card_corners(html: str) -> dict[tuple[str, str], CardCorner]:
         if not fmid:
             continue
         names: dict[str, str | None] = {}
+        slugs: dict[str, str] = {}
         for corner in ("red", "blue"):
             el = bout.select_one(f".c-listing-fight__corner-name--{corner}")
             names[corner] = (el.get_text(" ", strip=True) or None) if el else None
-        for corner, rival in (("red", "blue"), ("blue", "red")):
             link = bout.select_one(f".c-listing-fight__corner-name--{corner} a[href]")
             if link is None:
                 container = bout.select_one(f".c-listing-fight__corner--{corner}")
                 link = container.select_one('a[href*="/athlete/"]') if container else None
             match = _ATHLETE_HREF_RE.search(link.get("href") or "") if link else None
             if match:
-                corners[(fmid, corner)] = CardCorner(match.group(1), names[corner], names[rival])
+                slugs[corner] = match.group(1)
+        for corner, rival in (("red", "blue"), ("blue", "red")):
+            if corner in slugs:
+                corners[(fmid, corner)] = CardCorner(
+                    slugs[corner], names[corner], names[rival], slugs.get(rival)
+                )
     return corners
 
 
@@ -642,15 +648,16 @@ def _page_is_his(gap: GapFighter, data: AthleteData, corner: CardCorner | None) 
     By name or nickname, like every ufc.com enricher (_page_identity_verified).
     Failing that, by the card: ufc.com itself linked the page from his corner,
     which is what lets "Cam Nelson" fill our "Cameron Nelson" and what vouches
-    for a page without a name (a guessed slug never does). Except when the page
-    carries the name of his opponent on that same card: then the link is wrong.
+    for a page without a name (a guessed slug never does). Except when the link is
+    wrong: both corners lead to the same page, or it carries his opponent's name.
     """
-    from_card = corner is not None and _corner_is_his(gap, corner)
-    if _page_identity_verified(gap.name, data, from_card, nickname=gap.nickname):
+    if _page_identity_verified(gap.name, data.page_name, nickname=gap.nickname):
         return True
-    if not from_card or data.page_name is None:
+    if corner is None or not _corner_is_his(gap, corner) or corner.slug == corner.rival_slug:
         return False
-    return not (corner.rival_name and _names_match(corner.rival_name, data.page_name))
+    return not (
+        corner.rival_name and data.page_name and _names_match(corner.rival_name, data.page_name)
+    )
 
 
 def enrich(dry_run: bool = False, scope: str = "upcoming", limit: int | None = None) -> Counter:

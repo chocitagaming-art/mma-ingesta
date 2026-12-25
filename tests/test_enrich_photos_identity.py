@@ -153,6 +153,32 @@ def test_the_card_linking_his_opponents_page_is_rejected(run, fakedb):
     _assert_nothing_written(fakedb, counts, conn)
 
 
+@pytest.mark.parametrize(
+    ("rival", "slug", "hero"),
+    [
+        ("Khaos Williams", "khaos-williams", None),
+        # The opponent's page may show him under another name.
+        ("Valesca Machado", "valesca-machado", "Tina Black"),
+    ],
+)
+def test_both_corners_linking_the_same_page_prove_nothing(run, fakedb, rival, slug, hero):
+    card = _card((slug, "Roberto Soldić"), (slug, rival))
+    counts, conn, _ = run(
+        _upcoming("Roberto Soldić"),
+        {f"event/{EVENT}": card, f"athlete/{slug}": _athlete_page(hero)},
+    )
+    _assert_nothing_written(fakedb, counts, conn)
+
+
+def test_his_own_name_still_counts_when_the_opponents_link_is_the_wrong_one(run):
+    card = _card(("roberto-soldic", "Roberto Soldić"), ("roberto-soldic", "Khaos Williams"))
+    counts, _, _ = run(
+        _upcoming("Roberto Soldić"),
+        {f"event/{EVENT}": card, "athlete/roberto-soldic": _athlete_page("Roberto Soldić")},
+    )
+    assert counts["updated"] == 1
+
+
 def test_a_card_slug_without_the_stored_card_name_is_not_a_proof(run, fakedb):
     # Nothing to tell whether the corner is still his: only the name decides.
     card = _card(("khaos-williams", "Khaos Williams"), ("x", "X"))

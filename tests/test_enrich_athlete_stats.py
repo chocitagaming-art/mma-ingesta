@@ -16,7 +16,6 @@ from src.scrapers import enrich_athlete_stats
 from src.scrapers.enrich_athlete_stats import (
     FinishStats,
     StatsPage,
-    _identity_verified,
     parse_finish_stats,
 )
 from src.scrapers.enrich_fullbody import _unique_nickname_sql
@@ -27,6 +26,7 @@ from src.scrapers.repositories.fighters import (
     update_fighter_finish_stats,
     update_fighter_social_links,
 )
+from src.scrapers.ufc_page_identity import _page_identity_verified
 from src.scrapers.ufc_social import SocialLinks
 
 # ------------------------------------------------------------------- fixtures
@@ -96,40 +96,49 @@ def test_parse_stats_missing_one_stat_defaults_to_zero():
 
 def test_identity_guard_matches_and_rejects():
     page = StatsPage(stats=FinishStats(2, 1, 2), page_name="Anna Melisano")
-    assert _identity_verified("Anna Melisano", page, ufc_confirmed=False, nickname=None)
+    assert _page_identity_verified("Anna Melisano", page.page_name, nickname=None)
     other = StatsPage(stats=FinishStats(2, 1, 2), page_name="Somebody Else Entirely")
-    assert not _identity_verified("Anna Melisano", other, ufc_confirmed=False, nickname=None)
-    # No hero name: only trusted when the headshot already proved the page.
+    assert not _page_identity_verified("Anna Melisano", other.page_name, nickname=None)
+    # No hero name: the slug is a guess, so it proves nothing.
     anon = StatsPage(stats=FinishStats(2, 1, 2), page_name=None)
-    assert _identity_verified("Anna Melisano", anon, ufc_confirmed=True, nickname=None)
-    assert not _identity_verified("Anna Melisano", anon, ufc_confirmed=False, nickname=None)
+    assert not _page_identity_verified("Anna Melisano", anon.page_name, nickname=None)
 
 
 def test_identity_guard_accepts_hero_name_equal_to_nickname():
     # Real case fighters.id=9132: ufc.com renders 'Tina Black' on Valesca
     # Machado's canonical page. Exact nickname -> verified; anything looser not.
     page = StatsPage(stats=FinishStats(1, 0, 1), page_name="Tina Black")
-    assert _identity_verified("Valesca Machado", page, ufc_confirmed=False, nickname="Tina Black")
-    assert _identity_verified("Valesca Machado", page, ufc_confirmed=False, nickname="Tína BLACK")
-    assert not _identity_verified("Joe Smith", page, ufc_confirmed=False, nickname=None)
-    assert not _identity_verified("Valesca Machado", page, ufc_confirmed=False, nickname="Black")
-    assert not _identity_verified(
-        "Valesca Machado", page, ufc_confirmed=False, nickname="Tina Black Jr"
+    assert _page_identity_verified("Valesca Machado", page.page_name, nickname="Tina Black")
+    assert _page_identity_verified("Valesca Machado", page.page_name, nickname="Tína BLACK")
+    assert not _page_identity_verified("Joe Smith", page.page_name, nickname=None)
+    assert not _page_identity_verified("Valesca Machado", page.page_name, nickname="Black")
+    assert not _page_identity_verified(
+        "Valesca Machado", page.page_name, nickname="Tina Black Jr"
     )
 
 
 def test_identity_guard_without_page_name_ignores_nickname():
     anon = StatsPage(stats=FinishStats(1, 0, 1), page_name=None)
-    assert _identity_verified("Valesca Machado", anon, ufc_confirmed=True, nickname="Tina Black")
-    assert not _identity_verified(
-        "Valesca Machado", anon, ufc_confirmed=False, nickname="Tina Black"
+    assert not _page_identity_verified(
+        "Valesca Machado", anon.page_name, nickname="Tina Black"
     )
+
+
+def test_backfill_never_writes_a_page_without_a_hero_name(fakedb):
+    conn = fakedb.Connection(_responder(update_result=[(1,)]))
+    counts = enrich_athlete_stats.backfill(
+        conn,
+        resolver=lambda session, name: StatsPage(stats=FinishStats(2, 1, 2), page_name=None),
+        sleeper=lambda _s: None,
+    )
+    assert counts["name_mismatch"] == 1
+    assert fakedb.mutating_statements(conn) == []
 
 
 # ------------------------------------------------------------------- backfill
 
 
-_ANNA = (1, "Anna Melisano", None, False)  # (id, name, nickname, ufc_confirmed)
+_ANNA = (1, "Anna Melisano", None)  # (id, name, nickname)
 
 
 def _responder(update_result=None, target=_ANNA):
@@ -203,7 +212,7 @@ def test_backfill_name_mismatch_never_writes(fakedb):
 
 
 def test_backfill_writes_stats_for_fighter_published_under_nickname(fakedb, caplog):
-    target = (9132, "Valesca Machado", "Tina Black", False)
+    target = (9132, "Valesca Machado", "Tina Black")
     conn = fakedb.Connection(_responder(update_result=[(1,)], target=target))
     with caplog.at_level("INFO", logger="src.scrapers.enrich_athlete_stats"):
         counts = enrich_athlete_stats.backfill(
@@ -255,7 +264,7 @@ _NEON_SCENARIOS = {
 
 def _neon_targets(total):
     # Ids from 101 so they never collide with the stat values in UPDATE params.
-    return [(100 + i, f"Fighter Number{i}", None, False) for i in range(1, total + 1)]
+    return [(100 + i, f"Fighter Number{i}", None) for i in range(1, total + 1)]
 
 
 def _neon_responder(targets, stored_ids):
@@ -346,23 +355,23 @@ def test_target_selection_scopes_and_homonym_safe(fakedb):
 
 
 def test_target_selection_brings_the_nickname_in_both_scopes(fakedb):
-    # Rows are unpacked by POSITION as (id, name, nickname, ufc_confirmed): pin
+    # Rows are unpacked by POSITION as (id, name, nickname): pin
     # the exact SELECT list so a reordered column fails here, not in production.
     nickname = _unique_nickname_sql("f.nickname")
-    columns = f"f.id, f.name, {nickname}, (f.headshot_url ILIKE %s) AS ufc_confirmed"
+    columns = f"f.id, f.name, {nickname}"
     expected = {
         True: f"SELECT {columns} FROM fighters f WHERE ",
         False: f"SELECT DISTINCT {columns} FROM fighters f JOIN fights fi ",
     }
-    rows = [(9132, "Valesca Machado", "Tina Black", False), (1, "Anna Melisano", "", True)]
+    rows = [(9132, "Valesca Machado", "Tina Black"), (1, "Anna Melisano", "")]
     for all_scope in (True, False):
         conn = fakedb.Connection(lambda sql, params=None: rows)
         targets = enrich_athlete_stats._get_target_fighters(conn, all_scope=all_scope)
         flat = " ".join(conn.cursors[0].executed[0][0].split())
         assert flat.startswith(expected[all_scope])
         assert targets == [
-            (9132, "Valesca Machado", "Tina Black", False),
-            (1, "Anna Melisano", None, True),
+            (9132, "Valesca Machado", "Tina Black"),
+            (1, "Anna Melisano", None),
         ]
 
 
@@ -372,7 +381,7 @@ def test_target_selection_supports_limit_and_offset(fakedb):
     sql = " ".join(conn.cursors[0].executed[0][0].split())
     params = conn.cursors[0].executed[0][1]
     assert "LIMIT %s" in sql and "OFFSET %s" in sql
-    assert params == ("%ufc.com%", 1000, 2000)
+    assert params == (1000, 2000)
 
 
 # ------------------------------------------------------------------ repository
@@ -415,7 +424,7 @@ def test_update_finish_stats_zero_triple_is_written(fakedb):
 
 # ------------------------------------------------- social links (migration 032)
 
-_VOLK = (7029, "Alexander Volkanovski", None, False)
+_VOLK = (7029, "Alexander Volkanovski", None)
 _VOLK_LINKS = SocialLinks(
     instagram_url="https://www.instagram.com/alexvolkanovski/",
     x_url="https://x.com/alexvolkanovski",
@@ -545,7 +554,7 @@ def test_backfill_unreadable_network_is_kept_not_deleted(fakedb, caplog):
 def _brake_run(fakedb, pages, **kwargs):
     """Run the backfill over one target per page (page i for target i)."""
     targets = _neon_targets(len(pages))
-    by_name = {name: page for (_, name, _, _), page in zip(targets, pages)}
+    by_name = {name: page for (_, name, _), page in zip(targets, pages)}
     conn = fakedb.Connection(
         _social_responder(update_result=[(1,)], targets=targets, **kwargs.pop("responder", {}))
     )

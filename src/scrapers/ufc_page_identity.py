@@ -4,7 +4,7 @@ A page reached by a slug guessed from the name (or by any link) can belong to
 somebody else, so nothing it says is stored until its hero name is checked
 against our fighter. It lives here, and not in enrich_fullbody where it was
 born, because enrich_photos_ufc needs it too and enrich_fullbody imports that
-module: this one imports neither at run time.
+module: this one imports neither.
 """
 
 from __future__ import annotations
@@ -12,10 +12,6 @@ from __future__ import annotations
 import re
 import unicodedata
 from html import unescape
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from .enrich_photos_ufc import AthleteData
 
 
 def _unique_nickname_sql(column: str) -> str:
@@ -124,18 +120,15 @@ def _accepted_by_nickname(db_name: str, page_name: str | None) -> bool:
 
 
 def _page_identity_verified(
-    db_name: str, data: AthleteData, ufc_confirmed: bool, *, nickname: str | None
+    db_name: str, page_name: str | None, *, nickname: str | None
 ) -> bool:
     """Anti-homonym guard: the resolved page must belong to this DB fighter.
 
-    When the page renders a hero name, it must match the DB name or be exactly
-    the fighter's nickname (``_hero_name_matches``; all fighters, confirmed or
-    not — the check is free and catches slug redirects). When the page has no
-    hero name, only fighters already confirmed on ufc.com (their stored headshot
-    came from there) are trusted; the nickname plays no part there.
-    enrich_photos_ufc passes its own proof as ``ufc_confirmed``: the slug came
-    from the event card and not from guessing.
+    Its hero name must match the DB name or be exactly the fighter's nickname
+    (``_hero_name_matches``). A page without one proves nothing, not even for a
+    fighter whose stored headshot is from ufc.com: that says nothing about where
+    the guessed slug leads today, and the headshot itself may be somebody else's
+    (Soldic had Khaos Williams'). Only enrich_photos_ufc has another proof, the
+    link on the event card (_page_is_his).
     """
-    if data.page_name is None:
-        return ufc_confirmed
-    return _hero_name_matches(db_name, nickname, data.page_name)
+    return page_name is not None and _hero_name_matches(db_name, nickname, page_name)

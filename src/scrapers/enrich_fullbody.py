@@ -29,9 +29,8 @@ some fighters under their nickname (fighters.id=9132 'Valesca Machado' renders
 as 'Tina Black'). Every acceptance by nickname is counted (``nickname_match``)
 and logged at INFO. The guard runs for ALL
 resolved pages — it is a regex over HTML already in memory, so it is free, and
-it also protects previously-confirmed fighters against slug redirects — but a
-page WITHOUT a hero name is only trusted for fighters whose ufc.com headshot
-already proved the page is theirs. Mismatches are skipped and counted as
+it also protects fighters with a ufc.com headshot against slug redirects. A
+page WITHOUT a hero name is never trusted: the slug is a guess. Mismatches are skipped and counted as
 ``name_mismatch`` (warning logged with both names).
 
 WRITE POLICY — writes by default, like the other enrich_* passes
@@ -83,12 +82,9 @@ PROGRESS_EVERY = 25
 # resolver(session, name) -> AthleteData | None. Injected in tests.
 Resolver = Callable[[requests.Session, str], AthleteData | None]
 
-# Target row: (fighter_id, name, nickname, ufc_confirmed) — nickname (None when
-# empty or shared with another fighter) is the guard's second way to recognize
-# the hero name; ufc_confirmed is True when the stored headshot already comes
-# from ufc.com (page identity proven by the previous pass), which relaxes the
-# guard only when the page has no hero name.
-Target = tuple[int, str, str | None, bool]
+# Target row: (fighter_id, name, nickname) — nickname (None when empty or shared
+# with another fighter) is the guard's second way to recognize the hero name.
+Target = tuple[int, str, str | None]
 
 
 def _get_target_fighters(
@@ -104,7 +100,7 @@ def _get_target_fighters(
     if solo_ufc:
         nickname = _unique_nickname_sql("nickname")
         sql = f"""
-            SELECT id, name, {nickname}, TRUE AS ufc_confirmed
+            SELECT id, name, {nickname}
             FROM fighters
             WHERE headshot_url ILIKE %s
               AND (full_body_url IS NULL OR leg_reach_cm IS NULL OR trains_at IS NULL)
@@ -114,7 +110,7 @@ def _get_target_fighters(
     else:
         nickname = _unique_nickname_sql("f.nickname")
         sql = f"""
-            SELECT f.id, f.name, {nickname}, (f.headshot_url ILIKE %s) AS ufc_confirmed
+            SELECT f.id, f.name, {nickname}
             FROM fighters f
             WHERE f.name IS NOT NULL AND f.name <> ''
               AND (f.full_body_url IS NULL OR f.leg_reach_cm IS NULL OR f.trains_at IS NULL)
@@ -133,14 +129,14 @@ def _get_target_fighters(
                 (NULLIF(f.headshot_url, '') IS NOT NULL) DESC,
                 f.name
         """
-        params = ["%ufc.com%"]
+        params = []
     if limit is not None:
         sql += " LIMIT %s"
         params.append(limit)
     with connection.cursor() as cursor:
         cursor.execute(sql, tuple(params))
         return [
-            (int(row[0]), str(row[1]), row[2] or None, bool(row[3]))
+            (int(row[0]), str(row[1]), row[2] or None)
             for row in cursor.fetchall()
         ]
 
@@ -164,14 +160,14 @@ def backfill(
         "solo-ufc" if solo_ufc else "all", total,
     )
 
-    for idx, (fighter_id, name, nickname, ufc_confirmed) in enumerate(targets, 1):
+    for idx, (fighter_id, name, nickname) in enumerate(targets, 1):
         data = resolver(session, name)
         sleeper(REQUEST_DELAY_SECONDS)
         if data is None:
             # Includes ufc.com 404s (historical fighters without a page):
             # expected, counted, never an error.
             counts["unresolved"] += 1
-        elif not _page_identity_verified(name, data, ufc_confirmed, nickname=nickname):
+        elif not _page_identity_verified(name, data.page_name, nickname=nickname):
             counts["name_mismatch"] += 1
             LOGGER.warning(
                 "Name mismatch for fighter id=%d %r: page renders %r — skipping",

@@ -17,10 +17,10 @@ PARSING — Drupal field classes are the stable selectors (never the positional
 Fighters without the block simply have no nodes -> skipped as ``no_content``.
 
 ANTI-HOMONYM GUARD — same policy as enrich_fullbody (shared
-enrich_fullbody._hero_name_matches): the hero-profile name the page renders must
+ufc_page_identity._page_identity_verified): the hero-profile name the page renders must
 match the DB fighter's name, or be exactly their nickname (2+ words, shared by no
 other fighter; counted as ``nickname_match`` and logged); a page
-without a hero name is only trusted when the stored headshot already comes from ufc.com.
+without a hero name is never trusted.
 
 WRITE POLICY — additive-only via update_fighter_facts (COALESCE on JSONB): a
 fighter already populated is NEVER re-translated (no tokens re-spent, no data
@@ -59,10 +59,14 @@ from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 from .config import get_settings
 from .db import connect
-from .enrich_fullbody import _accepted_by_nickname, _hero_name_matches, _unique_nickname_sql
 from .enrich_photos_ufc import ATHLETE_URL, REQUEST_DELAY_SECONDS, _HEADERS, _HERO_NAME_RE, slugify
 from .logging_config import configure_logging
 from .repositories.fighters import update_fighter_facts
+from .ufc_page_identity import (
+    _accepted_by_nickname,
+    _page_identity_verified,
+    _unique_nickname_sql,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -85,8 +89,8 @@ Resolver = Callable[[requests.Session, str], "FactsPage | None"]
 # translator(facts, qa) -> (facts_es, qa_es). Injected in tests (no network).
 Translator = Callable[[list[str], list[dict[str, str]]], "tuple[list[str], list[dict[str, str]]]"]
 
-# Target row: (fighter_id, name, nickname, ufc_confirmed) — same semantics as enrich_fullbody.
-Target = tuple[int, str, str | None, bool]
+# Target row: (fighter_id, name, nickname) — same semantics as enrich_fullbody.
+Target = tuple[int, str, str | None]
 
 
 def _clean_text(text: str) -> str:
@@ -209,15 +213,6 @@ def resolve_facts(session: requests.Session, name: str) -> FactsPage | None:
     )
 
 
-def _identity_verified(
-    db_name: str, page: FactsPage, ufc_confirmed: bool, *, nickname: str | None
-) -> bool:
-    """Same anti-homonym policy as enrich_fullbody._page_identity_verified."""
-    if page.page_name is None:
-        return ufc_confirmed
-    return _hero_name_matches(db_name, nickname, page.page_name)
-
-
 def _extract_json(text: str) -> dict:
     text = text.strip()
     if text.startswith("```"):
@@ -311,7 +306,7 @@ def _get_target_fighters(
     nickname = _unique_nickname_sql("f.nickname")
     if all_scope:
         sql = f"""
-            SELECT f.id, f.name, {nickname}, (f.headshot_url ILIKE %s) AS ufc_confirmed
+            SELECT f.id, f.name, {nickname}
             FROM fighters f
             WHERE f.name IS NOT NULL AND f.name <> ''
               AND (f.fighter_facts IS NULL OR f.fighter_qa IS NULL)
@@ -333,7 +328,7 @@ def _get_target_fighters(
         """
     else:
         sql = f"""
-            SELECT DISTINCT f.id, f.name, {nickname}, (f.headshot_url ILIKE %s) AS ufc_confirmed
+            SELECT DISTINCT f.id, f.name, {nickname}
             FROM fighters f
             JOIN fights fi ON fi.fighter_red_id = f.id OR fi.fighter_blue_id = f.id
             JOIN events e ON e.id = fi.event_id
@@ -343,14 +338,14 @@ def _get_target_fighters(
               {homonym_free}
             ORDER BY f.name
         """
-    params: list = ["%ufc.com%"]
+    params: list = []
     if limit is not None:
         sql += " LIMIT %s"
         params.append(limit)
     with connection.cursor() as cursor:
         cursor.execute(sql, tuple(params))
         return [
-            (int(row[0]), str(row[1]), row[2] or None, bool(row[3]))
+            (int(row[0]), str(row[1]), row[2] or None)
             for row in cursor.fetchall()
         ]
 
@@ -381,13 +376,13 @@ def backfill(
         "all" if all_scope else "upcoming", total,
     )
 
-    for idx, (fighter_id, name, nickname, ufc_confirmed) in enumerate(targets, 1):
+    for idx, (fighter_id, name, nickname) in enumerate(targets, 1):
         page = resolver(session, name)
         sleeper(REQUEST_DELAY_SECONDS)
         if page is None:
             # Includes ufc.com 404s (fighters without a page): expected, never an error.
             counts["unresolved"] += 1
-        elif not _identity_verified(name, page, ufc_confirmed, nickname=nickname):
+        elif not _page_identity_verified(name, page.page_name, nickname=nickname):
             counts["name_mismatch"] += 1
             LOGGER.warning(
                 "Name mismatch for fighter id=%d %r: page renders %r — skipping",
