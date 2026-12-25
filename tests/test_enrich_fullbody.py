@@ -11,6 +11,8 @@ shared fakedb recorder.
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from src.scrapers import enrich_fullbody
 from src.scrapers.enrich_photos_ufc import (
     AthleteData,
@@ -376,7 +378,7 @@ def test_backfill_never_writes_the_page_date_through_the_default_resolver(
     #    date never reaches the UPDATE.
     page = ATHLETE_HTML.replace("Nov. 15, 2014", "Oct. 20, 2026")
     _fake_network(monkeypatch, page, SERVED_ROQUE)
-    rows = [(6414, "Marlon Vera", None, True)]
+    rows = [(6414, "Marlon Vera", None)]
     conn = fakedb.Connection(_responder(update_result=[(1,)], target_rows=rows))
     counts = enrich_fullbody.backfill(conn, dry_run=False, sleeper=lambda _s: None)
     assert counts["updated"] == 1
@@ -386,8 +388,9 @@ def test_backfill_never_writes_the_page_date_through_the_default_resolver(
     assert date(2026, 10, 20) not in params[0]
     # 2) The real Roque Conceição block, whose only "news" is the page date:
     #    nothing is left to write, so no UPDATE at all.
-    _fake_network(monkeypatch, EMPTY_DEBUT_HTML, SERVED_ROQUE)
-    rows = [(6806, "Roque Conceição", None, True)]
+    hero = '<h1 class="hero-profile__name">Roque Conceição</h1>'  # not in the excerpt
+    _fake_network(monkeypatch, hero + EMPTY_DEBUT_HTML, SERVED_ROQUE)
+    rows = [(6806, "Roque Conceição", None)]
     conn = fakedb.Connection(_responder(update_result=[(1,)], target_rows=rows))
     counts = enrich_fullbody.backfill(conn, dry_run=False, sleeper=lambda _s: None)
     assert counts["resolved"] == 1
@@ -459,9 +462,8 @@ def test_update_with_all_null_new_values_updates_nothing(fakedb):
 # ------------------------------------------------------------------- backfill
 
 
-# Rows as the query returns them: (id, name, nickname, ufc_confirmed).
-# ufc_confirmed=True: both already carried a ufc.com headshot (old behaviour).
-_TARGET_ROWS = [(1, "Marlon Vera", None, True), (2, "Jon Jones", "Bones", True)]
+# Rows as the query returns them: (id, name, nickname).
+_TARGET_ROWS = [(1, "Marlon Vera", None), (2, "Jon Jones", "Bones")]
 
 
 def _responder(update_result, target_rows=_TARGET_ROWS):
@@ -512,7 +514,7 @@ def test_backfill_writes_and_commits_per_updated_fighter(fakedb):
 def test_backfill_skips_update_when_page_has_no_new_data(fakedb):
     conn = fakedb.Connection(_responder(update_result=[(1,)]))
     counts = enrich_fullbody.backfill(
-        conn, dry_run=False, resolver=lambda s, n: AthleteData(), sleeper=lambda _s: None
+        conn, dry_run=False, resolver=lambda s, n: AthleteData(page_name=n), sleeper=lambda _s: None
     )
     assert counts["resolved"] == 2
     assert counts["updated"] == 0
@@ -543,14 +545,12 @@ def test_targets_default_scope_is_all_fighters_missing_any_field(fakedb):
     sql, params = conn.cursors[0].executed[0]
     flat = " ".join(sql.split())
     # No ufc.com WHERE filter any more: every fighter missing one of the three
-    # columns is a target; ufc.com only qualifies the confirmation flag.
-    where = flat.split("WHERE", 1)[1]
-    assert "ILIKE" not in where.split("ORDER BY")[0]
+    # columns is a target.
+    assert "ILIKE" not in flat
     assert "(f.full_body_url IS NULL OR f.leg_reach_cm IS NULL OR f.trains_at IS NULL)" in flat
-    assert "(f.headshot_url ILIKE %s) AS ufc_confirmed" in flat
-    assert params == ("%ufc.com%",)
-    # Rows come back typed as (id, name, nickname, ufc_confirmed).
-    assert targets == [(1, "Marlon Vera", None, True), (2, "Jon Jones", "Bones", True)]
+    assert params == ()
+    # Rows come back typed as (id, name, nickname).
+    assert targets == [(1, "Marlon Vera", None), (2, "Jon Jones", "Bones")]
 
 
 def test_targets_ordered_ranked_then_upcoming_then_headshot_then_rest(fakedb):
@@ -577,29 +577,27 @@ def test_targets_solo_ufc_restores_old_filter(fakedb):
     assert "WHERE headshot_url ILIKE %s" in flat
     assert "(full_body_url IS NULL OR leg_reach_cm IS NULL OR trains_at IS NULL)" in flat
     assert params == ("%ufc.com%",)
-    assert targets == [(1, "Marlon Vera", None, True), (2, "Jon Jones", "Bones", True)]
+    assert targets == [(1, "Marlon Vera", None), (2, "Jon Jones", "Bones")]
 
 
 def test_targets_select_exact_columns_in_both_scopes(fakedb):
-    # The rows are unpacked by POSITION as (id, name, nickname, ufc_confirmed),
+    # The rows are unpacked by POSITION as (id, name, nickname),
     # so the SELECT list is pinned exactly: a reordered column or a
     # 'NULL AS nickname' must fail here instead of silently in production.
     # An empty-string nickname comes back as None (no identity to match).
     nickname = enrich_fullbody._unique_nickname_sql
     expected = {
-        False: f"SELECT f.id, f.name, {nickname('f.nickname')}, "
-        "(f.headshot_url ILIKE %s) AS ufc_confirmed FROM fighters f WHERE ",
-        True: f"SELECT id, name, {nickname('nickname')}, TRUE AS ufc_confirmed "
-        "FROM fighters WHERE ",
+        False: f"SELECT f.id, f.name, {nickname('f.nickname')} FROM fighters f WHERE ",
+        True: f"SELECT id, name, {nickname('nickname')} FROM fighters WHERE ",
     }
-    rows = [(9132, "Valesca Machado", "Tina Black", False), (1, "Marlon Vera", "", True)]
+    rows = [(9132, "Valesca Machado", "Tina Black"), (1, "Marlon Vera", "")]
     for solo_ufc in (False, True):
         conn = fakedb.Connection(_responder(update_result=[], target_rows=rows))
         targets = enrich_fullbody._get_target_fighters(conn, solo_ufc=solo_ufc)
         assert _selected_sql(conn).startswith(expected[solo_ufc])
         assert targets == [
-            (9132, "Valesca Machado", "Tina Black", False),
-            (1, "Marlon Vera", None, True),
+            (9132, "Valesca Machado", "Tina Black"),
+            (1, "Marlon Vera", None),
         ]
 
 
@@ -719,28 +717,19 @@ def test_hero_name_name_path_is_unchanged():
 
 
 def test_page_identity_verified_accepts_exact_nickname():
-    data = AthleteData(full_body_url="https://x.png", page_name="Tina Black")
-    assert enrich_fullbody._page_identity_verified(
-        "Valesca Machado", data, False, nickname="Tina Black"
-    )
-    assert not enrich_fullbody._page_identity_verified("Joe Smith", data, False, nickname=None)
-    assert not enrich_fullbody._page_identity_verified(
-        "Valesca Machado", data, False, nickname="Black"
-    )
+    assert enrich_fullbody._page_identity_verified("Valesca Machado", "Tina Black", nickname="Tina Black")
+    assert not enrich_fullbody._page_identity_verified("Joe Smith", "Tina Black", nickname=None)
+    assert not enrich_fullbody._page_identity_verified("Valesca Machado", "Tina Black", nickname="Black")
 
 
-def test_page_identity_verified_without_page_name_still_depends_only_on_confirmation():
-    anon = AthleteData(full_body_url="https://x.png", page_name=None)
-    assert enrich_fullbody._page_identity_verified("Valesca Machado", anon, True, nickname="Tina Black")
-    assert not enrich_fullbody._page_identity_verified(
-        "Valesca Machado", anon, False, nickname="Tina Black"
-    )
+def test_page_identity_verified_never_accepts_a_page_without_a_name():
+    assert not enrich_fullbody._page_identity_verified("Valesca Machado", None, nickname="Tina Black")
 
 
 def test_backfill_accepts_page_rendering_the_fighters_nickname(fakedb):
     # Valesca Machado is published under her nickname; a fighter WITHOUT that
     # nickname landing on the same hero name is still a mismatch.
-    rows = [(9132, "Valesca Machado", "Tina Black", False), (2, "Joe Smith", None, False)]
+    rows = [(9132, "Valesca Machado", "Tina Black"), (2, "Joe Smith", None)]
     conn = fakedb.Connection(_responder(update_result=[(1,)], target_rows=rows))
     counts = enrich_fullbody.backfill(
         conn,
@@ -762,7 +751,7 @@ def test_backfill_counts_and_logs_every_acceptance_by_nickname(fakedb, caplog):
     # The nickname path is looser than the old guard, so every page it lets in
     # leaves a trace: its own counter plus an INFO line with both names. A page
     # accepted by NAME never counts there.
-    rows = [(9132, "Valesca Machado", "Tina Black", False), (1, "Marlon Vera", "Chito", True)]
+    rows = [(9132, "Valesca Machado", "Tina Black"), (1, "Marlon Vera", "Chito")]
     conn = fakedb.Connection(_responder(update_result=[(1,)], target_rows=rows))
     hero = {"Valesca Machado": "Tina Black", "Marlon Vera": "Marlon Vera"}
     with caplog.at_level("INFO", logger="src.scrapers.enrich_fullbody"):
@@ -783,9 +772,9 @@ def test_backfill_counts_and_logs_every_acceptance_by_nickname(fakedb, caplog):
 
 
 def test_backfill_skips_and_counts_name_mismatch_without_writing(fakedb):
-    # Guessed slug (ufc_confirmed=False) landing on a namesake's page: the hero
+    # Guessed slug landing on a namesake's page: the hero
     # name disagrees with the DB name -> skip, count, and never touch the DB.
-    rows = [(1, "Joe Smith", None, False)]
+    rows = [(1, "Joe Smith", None)]
     conn = fakedb.Connection(_responder(update_result=[(1,)], target_rows=rows))
     homonym = lambda _s, _n: AthleteData(  # noqa: E731
         full_body_url="https://www.ufc.com/images/styles/athlete_bio_full_body/s3/SMITH_JOHN.png",
@@ -800,14 +789,15 @@ def test_backfill_skips_and_counts_name_mismatch_without_writing(fakedb):
     assert fakedb.mutating_statements(conn) == []
 
 
-def test_backfill_guard_applies_even_to_confirmed_fighters(fakedb):
+def test_backfill_guard_applies_in_the_solo_ufc_scope_too(fakedb):
     # The guard is free (the HTML is already in memory), so it also protects
-    # confirmed fighters against slug redirects landing on someone else's page.
-    rows = [(1, "Joe Smith", None, True)]
+    # fighters with a ufc.com headshot against slug redirects.
+    rows = [(1, "Joe Smith", None)]
     conn = fakedb.Connection(_responder(update_result=[(1,)], target_rows=rows))
     counts = enrich_fullbody.backfill(
         conn,
         dry_run=False,
+        solo_ufc=True,
         resolver=lambda _s, _n: AthleteData(full_body_url="https://x.png", page_name="John Smith"),
         sleeper=lambda _s: None,
     )
@@ -816,7 +806,7 @@ def test_backfill_guard_applies_even_to_confirmed_fighters(fakedb):
 
 
 def test_backfill_accepts_guessed_slug_when_page_name_has_extra_token(fakedb):
-    rows = [(1, "Jose Aldo", None, False)]
+    rows = [(1, "Jose Aldo", None)]
     conn = fakedb.Connection(_responder(update_result=[(1,)], target_rows=rows))
     counts = enrich_fullbody.backfill(
         conn,
@@ -829,18 +819,19 @@ def test_backfill_accepts_guessed_slug_when_page_name_has_extra_token(fakedb):
     assert counts["updated"] == 1
 
 
-def test_backfill_missing_page_name_trusts_only_confirmed_fighters(fakedb):
-    # A page without hero-profile__name cannot be verified: proceed only for
-    # fighters whose ufc.com headshot already proved the page is theirs.
-    rows = [(1, "Marlon Vera", None, True), (2, "Conor McGregor", "The Notorious", False)]
+@pytest.mark.parametrize("solo_ufc", [False, True])
+def test_backfill_never_writes_a_page_without_a_hero_name(fakedb, solo_ufc):
+    # It cannot be verified, and the slug is a guess. A stored ufc.com headshot
+    # (solo_ufc) is no proof either: Soldic's was Khaos Williams' [i1].
+    rows = [(9137, "Roberto Soldić", None)]
     conn = fakedb.Connection(_responder(update_result=[(1,)], target_rows=rows))
     counts = enrich_fullbody.backfill(
         conn,
         dry_run=False,
+        solo_ufc=solo_ufc,
         resolver=lambda _s, _n: AthleteData(full_body_url="https://x.png", page_name=None),
         sleeper=lambda _s: None,
     )
-    assert counts["resolved"] == 1
+    assert counts["resolved"] == 0
     assert counts["name_mismatch"] == 1
-    assert counts["updated"] == 1
-    assert len(fakedb.mutating_statements(conn)) == 1
+    assert fakedb.mutating_statements(conn) == []

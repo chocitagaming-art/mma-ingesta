@@ -17,10 +17,10 @@ ignored. A page without the block (historical fighters, 404) yields None and is
 skipped — never written as a spurious 0/0/0.
 
 ANTI-HOMONYM GUARD — same policy as enrich_facts / enrich_fullbody (shared
-enrich_fullbody._hero_name_matches): the hero name the page renders must match
+ufc_page_identity._page_identity_verified): the hero name the page renders must match
 the DB fighter's name, or be exactly their nickname (2+ words, shared by no other
 fighter; counted as ``nickname_match`` and logged); a page with no
-hero name is only trusted when the stored headshot already comes from ufc.com. Exact
+hero name is never trusted. Exact
 duplicate names in the DB (the two Bruno Silva) share a slug and would cross-
 attribute, so they are excluded from the scope.
 
@@ -78,7 +78,6 @@ from bs4 import BeautifulSoup
 
 from .config import get_settings
 from .db import connect
-from .enrich_fullbody import _accepted_by_nickname, _hero_name_matches, _unique_nickname_sql
 from .enrich_photos_ufc import ATHLETE_URL, REQUEST_DELAY_SECONDS, _HEADERS, _HERO_NAME_RE, slugify
 from .logging_config import configure_logging
 from .repositories.fighters import (
@@ -87,6 +86,11 @@ from .repositories.fighters import (
     fighter_social_columns_present,
     update_fighter_finish_stats,
     update_fighter_social_links,
+)
+from .ufc_page_identity import (
+    _accepted_by_nickname,
+    _page_identity_verified,
+    _unique_nickname_sql,
 )
 from .ufc_social import SocialLinks, extract_social_links
 
@@ -133,8 +137,8 @@ class StatsPage:
 
 # resolver(session, name) -> StatsPage | None. Injected in tests (no network).
 Resolver = Callable[[requests.Session, str], "StatsPage | None"]
-# Target row: (fighter_id, name, nickname, ufc_confirmed) — same shape as enrich_facts.
-Target = tuple[int, str, str | None, bool]
+# Target row: (fighter_id, name, nickname) — same shape as enrich_facts.
+Target = tuple[int, str, str | None]
 
 
 def _clean_text(text: str) -> str:
@@ -195,8 +199,8 @@ def resolve_stats(session: requests.Session, name: str) -> StatsPage | None:
     if not response.ok:
         return None
     # An unknown slug does not 404: ufc.com redirects to /search with a 200 (see
-    # enrich_photos_ufc.resolve_athlete). That page has no hero name, so the
-    # guard would trust it for an ufc_confirmed fighter: count it as unresolved.
+    # enrich_photos_ufc.resolve_athlete). That is "no page", not somebody
+    # else's: count it as unresolved.
     if "/search" in urlsplit(getattr(response, "url", "") or "").path:
         return None
     html = response.text
@@ -208,15 +212,6 @@ def resolve_stats(session: requests.Session, name: str) -> StatsPage | None:
         page_name=page_name,
         socials=extract_social_links(soup),
     )
-
-
-def _identity_verified(
-    db_name: str, page: StatsPage, ufc_confirmed: bool, *, nickname: str | None
-) -> bool:
-    """Same anti-homonym policy as enrich_facts._identity_verified."""
-    if page.page_name is None:
-        return ufc_confirmed
-    return _hero_name_matches(db_name, nickname, page.page_name)
 
 
 def _get_target_fighters(
@@ -243,7 +238,7 @@ def _get_target_fighters(
     nickname = _unique_nickname_sql("f.nickname")
     if all_scope:
         sql = f"""
-            SELECT f.id, f.name, {nickname}, (f.headshot_url ILIKE %s) AS ufc_confirmed
+            SELECT f.id, f.name, {nickname}
             FROM fighters f
             WHERE f.name IS NOT NULL AND f.name <> ''
               {homonym_free}
@@ -264,7 +259,7 @@ def _get_target_fighters(
         """
     else:
         sql = f"""
-            SELECT DISTINCT f.id, f.name, {nickname}, (f.headshot_url ILIKE %s) AS ufc_confirmed
+            SELECT DISTINCT f.id, f.name, {nickname}
             FROM fighters f
             JOIN fights fi ON fi.fighter_red_id = f.id OR fi.fighter_blue_id = f.id
             JOIN events e ON e.id = fi.event_id
@@ -273,7 +268,7 @@ def _get_target_fighters(
               {homonym_free}
             ORDER BY f.name, f.id
         """
-    params: list = ["%ufc.com%"]
+    params: list = []
     if limit is not None:
         sql += " LIMIT %s"
         params.append(limit)
@@ -283,7 +278,7 @@ def _get_target_fighters(
     with connection.cursor() as cursor:
         cursor.execute(sql, tuple(params))
         return [
-            (int(row[0]), str(row[1]), row[2] or None, bool(row[3]))
+            (int(row[0]), str(row[1]), row[2] or None)
             for row in cursor.fetchall()
         ]
 
@@ -325,13 +320,13 @@ def backfill(
         "all" if all_scope else "upcoming", total,
     )
 
-    for idx, (fighter_id, name, nickname, ufc_confirmed) in enumerate(targets, 1):
+    for idx, (fighter_id, name, nickname) in enumerate(targets, 1):
         page = resolver(session, name)
         sleeper(REQUEST_DELAY_SECONDS)
         if page is None:
             # Includes ufc.com 404s (fighters without a page): expected.
             counts["unresolved"] += 1
-        elif not _identity_verified(name, page, ufc_confirmed, nickname=nickname):
+        elif not _page_identity_verified(name, page.page_name, nickname=nickname):
             counts["name_mismatch"] += 1
             LOGGER.warning(
                 "Name mismatch for fighter id=%d %r: page renders %r — skipping",
