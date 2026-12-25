@@ -9,6 +9,10 @@ of birth — plus (Phase 2) the full-body hero photo, leg reach and gym
 ONLY empty fields (COALESCE for photo/measures/nationality; record only when it
 is currently 0-0-0) so nothing already populated is overwritten.
 
+IDENTITY GUARD: nothing is written unless the page is provably the fighter's
+(ufc_page_identity, shared with enrich_fullbody; see _page_is_his). Skipped
+pages are counted as ``name_mismatch`` and logged with both names.
+
 Usage:
     python -m src.scrapers.enrich_photos_ufc --probe "Jon Jones" "Ilia Topuria"  # no DB, just test
     python -m src.scrapers.enrich_photos_ufc --dry-run            # report, no writes (upcoming-event fighters)
@@ -38,6 +42,13 @@ from .db import connect
 from .identity import BOT_USER_AGENT
 from .logging_config import configure_logging
 from .repositories.fighters import update_fighter_enrichment, update_fighter_record
+from .ufc_page_identity import (
+    _accepted_by_nickname,
+    _hero_name_matches,
+    _names_match,
+    _page_identity_verified,
+    _unique_nickname_sql,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -74,7 +85,7 @@ _HERO_IMG_TAG_RE = re.compile(r"<img[^>]*\bhero-profile__image\b[^>]*>", re.IGNO
 _SRC_RE = re.compile(r"""\bsrc\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 
 # <h1 class="hero-profile__name">Conor McGregor</h1> — the athlete's own name as
-# the page renders it. Consumed by enrich_fullbody's anti-homonym guard: when a
+# the page renders it. Consumed by the guard in ufc_page_identity: when a
 # slug is guessed from a DB name, this is the proof the page belongs to that
 # fighter and not to a namesake.
 _HERO_NAME_RE = re.compile(r"hero-profile__name\b[^>]*>\s*([^<]+?)\s*<", re.IGNORECASE)
@@ -174,6 +185,15 @@ EVENT_URL = "https://www.ufc.com/event/{slug}"
 _ATHLETE_HREF_RE = re.compile(r"/athlete/([^/?#]+)")
 
 
+@dataclass(frozen=True)
+class CardCorner:
+    """One corner of a bout as the event page renders it."""
+
+    slug: str
+    name: str | None = None
+    rival_name: str | None = None
+
+
 def athlete_slugs_from_event_html(html: str) -> dict[tuple[str, str], str]:
     """Real ufc.com slugs from an event page, keyed by (fight id, corner).
 
@@ -197,21 +217,30 @@ def athlete_slugs_from_event_html(html: str) -> dict[tuple[str, str], str]:
     "Ce Liu" and "Cameron Nelson", and data-fmid maps straight onto
     `fights.source_id`.
     """
+    return {key: corner.slug for key, corner in _card_corners(html).items()}
+
+
+def _card_corners(html: str) -> dict[tuple[str, str], CardCorner]:
+    """athlete_slugs_from_event_html plus the names printed on the card."""
     soup = BeautifulSoup(html, "html.parser")
-    slugs: dict[tuple[str, str], str] = {}
+    corners: dict[tuple[str, str], CardCorner] = {}
     for bout in soup.select(".c-listing-fight"):
         fmid = (bout.get("data-fmid") or "").strip()
         if not fmid:
             continue
+        names: dict[str, str | None] = {}
         for corner in ("red", "blue"):
+            el = bout.select_one(f".c-listing-fight__corner-name--{corner}")
+            names[corner] = (el.get_text(" ", strip=True) or None) if el else None
+        for corner, rival in (("red", "blue"), ("blue", "red")):
             link = bout.select_one(f".c-listing-fight__corner-name--{corner} a[href]")
             if link is None:
                 container = bout.select_one(f".c-listing-fight__corner--{corner}")
                 link = container.select_one('a[href*="/athlete/"]') if container else None
             match = _ATHLETE_HREF_RE.search(link.get("href") or "") if link else None
             if match:
-                slugs[(fmid, corner)] = match.group(1)
-    return slugs
+                corners[(fmid, corner)] = CardCorner(match.group(1), names[corner], names[rival])
+    return corners
 
 
 def _normalize_ufc_url(url: str | None) -> str | None:
@@ -462,11 +491,6 @@ def resolve_athlete(
     )
 
 
-def resolve_headshot(session: requests.Session, name: str) -> str | None:
-    data = resolve_athlete(session, name)
-    return data.headshot_url if data else None
-
-
 @dataclass(frozen=True)
 class GapFighter:
     """A fighter to look up, plus where to find his REAL ufc.com slug.
@@ -475,6 +499,10 @@ class GapFighter:
     that is the one that can point at a live event page. The whole-table scope
     (`--all`) leaves them None and keeps guessing the slug from the name, which
     is all we have for a fighter who is not booked.
+
+    `card_name` is the ufc.com name stored for that corner when `fights` was
+    last written: it tells whether the card still has HIM there. `nickname` is
+    None when empty or shared with another fighter (_unique_nickname_sql).
     """
 
     fighter_id: int
@@ -482,18 +510,23 @@ class GapFighter:
     event_slug: str | None = None
     fmid: str | None = None
     corner: str | None = None
+    card_name: str | None = None
+    nickname: str | None = None
 
 
 def _get_upcoming_gap_fighters(connection) -> list[GapFighter]:
     with connection.cursor() as cursor:
         cursor.execute(
-            """
+            f"""
             SELECT DISTINCT ON (f.id)
                    f.id,
                    f.name,
                    e.source_id AS event_slug,
                    fi.source_id AS fmid,
-                   CASE WHEN fi.fighter_red_id = f.id THEN 'red' ELSE 'blue' END AS corner
+                   CASE WHEN fi.fighter_red_id = f.id THEN 'red' ELSE 'blue' END AS corner,
+                   CASE WHEN fi.fighter_red_id = f.id
+                        THEN fi.fighter_red_name ELSE fi.fighter_blue_name END AS card_name,
+                   {_unique_nickname_sql("f.nickname")}
             FROM events e
             JOIN fights fi ON fi.event_id = e.id
             JOIN fighters f
@@ -520,6 +553,8 @@ def _get_upcoming_gap_fighters(connection) -> list[GapFighter]:
                 event_slug=row[2],
                 fmid=str(row[3]) if row[3] is not None else None,
                 corner=row[4],
+                card_name=row[5],
+                nickname=row[6] or None,
             )
             for row in cursor.fetchall()
         ]
@@ -533,8 +568,8 @@ def _get_all_gap_fighters(connection) -> list[GapFighter]:
     """Every fighter missing a photo OR with an empty 0-0-0 record."""
     with connection.cursor() as cursor:
         cursor.execute(
-            """
-            SELECT id, name
+            f"""
+            SELECT id, name, {_unique_nickname_sql("nickname")}
             FROM fighters
             WHERE name IS NOT NULL AND name <> ''
               AND (
@@ -544,37 +579,78 @@ def _get_all_gap_fighters(connection) -> list[GapFighter]:
             ORDER BY name
             """
         )
-        return [GapFighter(fighter_id=int(row[0]), name=str(row[1])) for row in cursor.fetchall()]
+        return [
+            GapFighter(fighter_id=int(row[0]), name=str(row[1]), nickname=row[2] or None)
+            for row in cursor.fetchall()
+        ]
 
 
-def _event_slug_lookup(
-    session: requests.Session, cache: dict[str, dict[tuple[str, str], str]], event_slug: str
-) -> dict[tuple[str, str], str]:
-    """Slugs of one event page, fetched at most once per run (empty on failure)."""
+def _event_card_lookup(
+    session: requests.Session, cache: dict[str, dict[tuple[str, str], CardCorner]], event_slug: str
+) -> dict[tuple[str, str], CardCorner]:
+    """Corners of one event page, fetched at most once per run (empty on failure)."""
     if event_slug in cache:
         return cache[event_slug]
     url = EVENT_URL.format(slug=event_slug)
-    slugs: dict[tuple[str, str], str] = {}
+    corners: dict[tuple[str, str], CardCorner] = {}
     try:
         response = session.get(url, headers=_HEADERS, timeout=15)
         if response.ok:
-            slugs = athlete_slugs_from_event_html(response.text)
+            corners = _card_corners(response.text)
         else:
             LOGGER.info("HTTP %s for event page %s", response.status_code, url)
     except Exception as exc:  # noqa: BLE001 - a missing map only costs us the guess
         LOGGER.warning("Could not read event page %s: %s", url, exc)
-    LOGGER.info("Event %s: %d athlete slugs read from the card", event_slug, len(slugs))
-    cache[event_slug] = slugs
-    return slugs
+    LOGGER.info("Event %s: %d athlete slugs read from the card", event_slug, len(corners))
+    cache[event_slug] = corners
+    return corners
 
 
-def _slug_for(
-    session: requests.Session, cache: dict[str, dict[tuple[str, str], str]], gap: GapFighter
-) -> str | None:
-    """The slug ufc.com publishes for this fighter, or None to fall back to the guess."""
+def _corner_is_his(gap: GapFighter, corner: CardCorner) -> bool:
+    """True when the card still prints this fighter in that corner: under the
+    ufc.com name we stored for it, or under ours.
+
+    (fmid, corner) alone is NOT that proof. `fights` is a photo of the card as
+    of the last scrape: if ufc.com has since swapped the corners or replaced
+    him, the same key leads to his opponent or to the substitute."""
+    if corner.name is None:
+        return False
+    return any(
+        _names_match(ours, corner.name) for ours in (gap.card_name, gap.name) if ours
+    )
+
+
+def _card_corner_for(
+    session: requests.Session, cache: dict[str, dict[tuple[str, str], CardCorner]], gap: GapFighter
+) -> CardCorner | None:
+    """This fighter's corner on the card, or None to fall back to the guess."""
     if not (gap.event_slug and gap.fmid and gap.corner):
         return None
-    return _event_slug_lookup(session, cache, gap.event_slug).get((gap.fmid, gap.corner))
+    corner = _event_card_lookup(session, cache, gap.event_slug).get((gap.fmid, gap.corner))
+    if corner and corner.name and gap.card_name and not _corner_is_his(gap, corner):
+        LOGGER.warning(
+            "Card %s now has %r where fighter id=%d %r was: not using its slug %s",
+            gap.event_slug, corner.name, gap.fighter_id, gap.name, corner.slug,
+        )
+        return None
+    return corner
+
+
+def _page_is_his(gap: GapFighter, data: AthleteData, corner: CardCorner | None) -> bool:
+    """Identity guard: may this page be stored on this fighter?
+
+    By name or nickname, like every ufc.com enricher (_page_identity_verified).
+    Failing that, by the card: ufc.com itself linked the page from his corner,
+    which is what lets "Cam Nelson" fill our "Cameron Nelson" and what vouches
+    for a page without a name (a guessed slug never does). Except when the page
+    carries the name of his opponent on that same card: then the link is wrong.
+    """
+    from_card = corner is not None and _corner_is_his(gap, corner)
+    if _page_identity_verified(gap.name, data, from_card, nickname=gap.nickname):
+        return True
+    if not from_card or data.page_name is None:
+        return False
+    return not (corner.rival_name and _names_match(corner.rival_name, data.page_name))
 
 
 def enrich(dry_run: bool = False, scope: str = "upcoming", limit: int | None = None) -> Counter:
@@ -590,11 +666,12 @@ def enrich(dry_run: bool = False, scope: str = "upcoming", limit: int | None = N
         counts["gap_fighters"] = total
         LOGGER.info("Processing %d this run", total)
 
-        slug_cache: dict[str, dict[tuple[str, str], str]] = {}
+        card_cache: dict[str, dict[tuple[str, str], CardCorner]] = {}
 
         for idx, gap in enumerate(gaps, 1):
             fighter_id, name = gap.fighter_id, gap.name
-            slug = _slug_for(session, slug_cache, gap)
+            corner = _card_corner_for(session, card_cache, gap)
+            slug = corner.slug if corner else None
             if slug:
                 counts["slug_from_card"] += 1
                 if slug != slugify(name):
@@ -608,7 +685,26 @@ def enrich(dry_run: bool = False, scope: str = "upcoming", limit: int | None = N
             if data is None:
                 counts["unresolved"] += 1
                 continue
+            if not _page_is_his(gap, data, corner):
+                counts["name_mismatch"] += 1
+                LOGGER.warning(
+                    "Name mismatch for fighter id=%d %r: page %s renders %r — skipping",
+                    fighter_id, name, slug or slugify(name), data.page_name,
+                )
+                continue
             counts["resolved"] += 1
+            if data.page_name is None or not _hero_name_matches(name, gap.nickname, data.page_name):
+                counts["card_match"] += 1
+                LOGGER.info(
+                    "Accepted by the event card: fighter id=%d %r — page %s renders %r",
+                    fighter_id, name, slug, data.page_name,
+                )
+            elif _accepted_by_nickname(name, data.page_name):
+                counts["nickname_match"] += 1
+                LOGGER.info(
+                    "Accepted by nickname: fighter id=%d %r (nickname %r) — page renders %r",
+                    fighter_id, name, gap.nickname, data.page_name,
+                )
             if data.headshot_url:
                 counts["with_photo"] += 1
             if data.has_record:
@@ -678,6 +774,7 @@ def main() -> None:
     keys = [
         "gap_fighters", "resolved", "with_photo", "with_record", "updated",
         "record_filled", "unresolved", "slug_from_card", "slug_guess_was_wrong",
+        "name_mismatch", "nickname_match", "card_match",
     ]
     print(json.dumps({key: counts.get(key, 0) for key in keys}, indent=2))
 

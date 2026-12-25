@@ -37,7 +37,7 @@ import pytest
 
 from src.scrapers.enrich_photos_ufc import (
     GapFighter,
-    _slug_for,
+    _card_corner_for,
     athlete_slugs_from_event_html,
     resolve_athlete,
     slugify,
@@ -183,8 +183,8 @@ def test_slug_for_uses_the_card_and_caches_the_page_for_the_whole_event():
     santiago = GapFighter(9123, "Hector Santiago", "ufc-fight-night-august-29-2026", "13083", "blue")
     nelson = GapFighter(9125, "Cameron Nelson", "ufc-fight-night-august-29-2026", "13084", "blue")
 
-    assert _slug_for(session, cache, santiago) == "hector-de-sousa-santiago"
-    assert _slug_for(session, cache, nelson) == "cam-nelson"
+    assert _card_corner_for(session, cache, santiago).slug == "hector-de-sousa-santiago"
+    assert _card_corner_for(session, cache, nelson).slug == "cam-nelson"
     # One card, one fetch: 26 fighters must not mean 26 downloads of the same page.
     assert len(session.requested) == 1
 
@@ -200,18 +200,18 @@ def test_slug_for_uses_the_card_and_caches_the_page_for_the_whole_event():
 def test_without_full_context_it_falls_back_to_the_guess(gap):
     """`--all` scope and any half-filled row: None means 'guess from the name'."""
     session = _RecordingSession(text=EVENT_CARD_HTML)
-    assert _slug_for(session, {}, gap) is None
+    assert _card_corner_for(session, {}, gap) is None
     assert session.requested == []  # and it does not waste a request finding out
 
 
 def test_a_fighter_not_on_the_card_gets_no_slug_rather_than_a_wrong_one():
     session = _RecordingSession(text=EVENT_CARD_HTML)
     unknown = GapFighter(1, "Nadie", "ufc-fight-night-august-29-2026", "99999", "red")
-    assert _slug_for(session, {}, unknown) is None
+    assert _card_corner_for(session, {}, unknown) is None
 
 
 def test_an_unreachable_event_page_degrades_to_the_guess_instead_of_failing():
     """ufc.com 403s the GitHub runners (measured 28-ago). That must not abort."""
     session = _RecordingSession(text="", status_code=403)
     gap = GapFighter(9123, "Hector Santiago", "ufc-fight-night-august-29-2026", "13083", "blue")
-    assert _slug_for(session, {}, gap) is None
+    assert _card_corner_for(session, {}, gap) is None
