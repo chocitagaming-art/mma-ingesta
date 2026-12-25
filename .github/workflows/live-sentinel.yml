@@ -1,4 +1,7 @@
 name: Live sentinel (arranca el directo solo)
+# Los ensayos, marcados en el titulo: es lo unico por lo que notify-on-failure.yml
+# puede distinguirlos (los inputs no le llegan) y no abrir ni cerrar avisos.
+run-name: ${{ inputs.dry_run && '[ENSAYO] Live sentinel (arranca el directo solo)' || 'Live sentinel (arranca el directo solo)' }}
 
 # EL AGUJERO: `live-event-loop.yml` solo tiene dos crons de sabado (20:45 y
 # 00:45 UTC). De los 8 eventos futuros con hora, esos slots no cubren ni el 1063
@@ -14,7 +17,10 @@ name: Live sentinel (arranca el directo solo)
 #
 # ANTI-DUPLICADO, Y POR QUE VA DESPUES DEL SUENO: comprobar antes de dormir es
 # TOCTOU puro — entre la comprobacion y el disparo pasan horas. El 11-jul un
-# dispatch de mas canceló un relevo, que es el modo de fallo real que esto evita.
+# dispatch de mas canceló un relevo. Desde el 14-dic-2026 el bucle y la captura
+# llevan `queue: max` y ya no pasa: en los segundos que hay entre contar y lanzar
+# aun puede colarse otro, pero se pone a la cola. El recuento sigue haciendo
+# falta para no lanzar horas de bucle de mas en cada pasada.
 #
 # El 95 % de las ejecuciones salen verdes en segundos: no hay velada.
 
@@ -22,8 +28,9 @@ on:
   # ACTIVADO EL 1-AGO-2026, despues de que la velada del 1063 se perdiera entera
   # por no lanzarlo a mano. El motivo por el que estuvo apagado ya no existe: se
   # apago para que no coincidiera con el lanzamiento manual del 1-ago (un
-  # dispatch de mas no se encola, CANCELA el relevo — el fallo del 11-jul), y a
-  # partir de ahora NO habra lanzamiento manual. Es este o nada.
+  # dispatch de mas no se encolaba, CANCELABA el relevo — el fallo del 11-jul,
+  # cerrado el 14-dic-2026 con `queue: max`), y a partir de ahora NO habra
+  # lanzamiento manual. Es este o nada.
   #
   # HORARIO, no cada 2 h como decia el plan original. El motivo es aritmetico:
   # el `lookahead` es de 5 h y esta MEDIDO que el scheduler de GitHub sirve los
@@ -32,6 +39,13 @@ on:
   # cron cada 2 h, un hueco de 3h33 mas las 2 h nominales deja fuera la ventana
   # de 5 h y la velada se pierde. Pidiendo cada hora, el peor caso sigue
   # cayendo dentro. Sale gratis: sin velada el run muere en verde en segundos.
+  #
+  # DESDE DICIEMBRE DE 2026 LO LANZA EL DESPERTADOR (despertador/worker.js, sola-2):
+  # un workflow_dispatch sin inputs en el minuto 0 de cada hora, porque GitHub
+  # sirve este cron de 1 a 3 veces al dia (medido en diciembre). El cron se queda
+  # de respaldo. Los dos hacen lo mismo: ningun paso mira el evento, y los
+  # valores por defecto de los inputs son los del cron. Lo fija
+  # tests/test_workflow_guards.py.
   #
   # NO subir `lookahead_hours` de 5: live_sentinel.py acota el sueno a
   # SUENO_MAXIMO_MINUTOS = 300, asi que con mas lookahead el centinela
@@ -55,13 +69,17 @@ permissions:
 concurrency:
   # Grupo propio: si un centinela ya esta durmiendo, el siguiente espera en vez
   # de ponerse a dormir en paralelo y disparar por duplicado.
+  # SIN `queue: max` A PROPOSITO, al reves que el bucle: aqui se quiere la cola de
+  # uno. Mientras uno duerme, cada centinela nuevo sustituye al que espera, y ese
+  # sale en `cancelled`: es lo normal y notify-on-failure.yml no avisa de el.
   group: live-sentinel
   cancel-in-progress: false
 
 jobs:
   centinela:
     runs-on: ubuntu-latest
-    # Sueno maximo 300 min + margen para instalar y disparar. Tope duro: 360.
+    # Sueno maximo 300 min + margen para instalar y disparar: con GitHub fallando,
+    # los dos relevos pueden gastar unos 13 min. Tope duro: 360.
     timeout-minutes: 330
     steps:
       - uses: actions/checkout@v5
@@ -79,9 +97,13 @@ jobs:
         id: plan
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          HORAS: ${{ inputs.lookahead_hours || '5' }}
         run: |
-          PLAN=$(python -m scripts.live_sentinel \
-            --lookahead-hours "${{ inputs.lookahead_hours || '5' }}" --json)
+          if ! [[ "$HORAS" =~ ^[0-9]+$ ]]; then
+            echo "::error::lookahead_hours tiene que ser un numero entero."
+            exit 1
+          fi
+          PLAN=$(python -m scripts.live_sentinel --lookahead-hours "$HORAS" --json)
           echo "$PLAN"
           echo "plan=$PLAN" >> "$GITHUB_OUTPUT"
           echo "hay_evento=$(echo "$PLAN" | python -c 'import json,sys; print(str(json.load(sys.stdin)["hay_evento"]).lower())')" >> "$GITHUB_OUTPUT"
@@ -127,9 +149,10 @@ jobs:
 
       - name: Ya hay un bucle corriendo?
         # DESPUES del sueno, nunca antes: entre la comprobacion y el disparo han
-        # pasado horas y el estado pudo cambiar. Ademas GitHub solo mantiene UN
-        # run pendiente por grupo de concurrency: un dispatch de mas no se
-        # encola, CANCELA el relevo. Paso el 11-jul.
+        # pasado horas y el estado pudo cambiar. Un dispatch de mas cancelaba el
+        # relevo (paso el 11-jul); desde el 14-dic-2026 el bucle lleva
+        # `queue: max` y solo se pondria a la cola, pero seria un A+B entero
+        # corriendo con la velada acabada.
         #
         # `.status != "completed"` Y NO `== "in_progress" or == "queued"`, que
         # es lo que ponia hasta el 16-ago-2026 (mismo cambio, mismo dia, en
@@ -168,11 +191,11 @@ jobs:
         # —2 bucles y 2 capturas— bajo un unico `if` que solo miraba el recuento
         # de BUCLES. La captura no se miraba nunca.
         #
-        # `capture-live-samples.yml` tiene su PROPIO grupo de concurrency
-        # (:45-47, `cancel-in-progress: false`), con la misma regla del unico
-        # pendiente: con captura A en curso y captura B en cola, el primer
-        # dispatch de mas EXPULSA a la B y el segundo expulsa al primero. Se
-        # pierde la captura del estelar, que es el unico plan B real — y no es
+        # `capture-live-samples.yml` tiene su PROPIO grupo de concurrency, y
+        # hasta el 14-dic-2026 con un unico pendiente: con captura A en curso y
+        # captura B en cola, el primer dispatch de mas EXPULSABA a la B y el
+        # segundo expulsaba al primero (con `queue: max` ya solo esperan). Se
+        # perdia la captura del estelar, que es el unico plan B real — y no es
         # teorico: el 15-ago la captura A murio a las 3h26 con "the hosted
         # runner lost communication", sin subir artifact.
         #
@@ -230,12 +253,44 @@ jobs:
           echo "Velada: $NOMBRE — job A $A min, job B $B min"
 
           # A y B al mismo grupo de concurrency: B queda EN COLA y arranca solo
-          # cuando A muere. Son exactamente 1 en curso + 1 pendiente, que es el
-          # maximo que GitHub admite. Un tercero cancelaria el relevo.
+          # cuando A muere. Un tercero esperaria detras de B (`queue: max` desde
+          # el 14-dic-2026; antes cancelaba el relevo).
           gh workflow run live-event-loop.yml -R "${{ github.repository }}" \
             -f duration_minutes="$A" -f interval_seconds=20 -f dates=""
-          gh workflow run live-event-loop.yml -R "${{ github.repository }}" \
-            -f duration_minutes="$B" -f interval_seconds=20 -f dates=""
+          # B, SOLO CUANDO A YA TIENE EL GRUPO. GitHub no garantiza que entren por
+          # orden de disparo: si B llegase primero correria ella sus minutos, y el
+          # cambio de runner caeria en pleno estelar. Se espera como mucho 75 s; si
+          # A no aparece, B sale igual, que es peor quedarse sin relevo.
+          # El recuento de antes dio 0, asi que el primer run que se vea es A.
+          VISTA=no
+          for INTENTO in {1..16}; do
+            N=$(gh run list -R "${{ github.repository }}" -w live-event-loop.yml --limit 20 \
+              --json status --jq '[.[] | select(.status == "queued" or .status == "in_progress")] | length') || N=0
+            if [ "${N:-0}" != "0" ]; then VISTA=si; break; fi
+            if [ "$INTENTO" != 16 ]; then sleep 5; fi
+          done
+          if [ "$VISTA" = no ]; then
+            echo "::warning title=Centinela::Bucle A lanzada, pero no se ve en su grupo tras 75 s. Se lanza B igual: podria entrar antes que A."
+          fi
+
+          # B se reintenta unos 5 min. Si GitHub acepto un intento y aun asi dio
+          # error, sobra un bucle: espera su turno y se para con `gh run cancel`.
+          # RIESGO ACEPTADO (14-dic-2026): A y B no se identifican por velada. Si B
+          # no entra en esos 5 min, A se queda sola, los centinelas siguientes la
+          # cuentan viva y no reponen B hasta que muere: hueco de hasta una hora.
+          # El run sale en rojo, o sea que llega el correo con la velada por delante.
+          for INTENTO in {1..11}; do
+            if gh workflow run live-event-loop.yml -R "${{ github.repository }}" \
+              -f duration_minutes="$B" -f interval_seconds=20 -f dates=""; then
+              break
+            fi
+            if [ "$INTENTO" = 11 ]; then
+              echo "::error title=Centinela::Bucle A sola, sin relevo: GitHub ha rechazado B durante 5 min. Nadie la repone hasta que muera A; puedes lanzarla a mano: gh workflow run live-event-loop.yml -R ${{ github.repository }} -f duration_minutes=$B"
+              exit 1
+            fi
+            echo "B no ha entrado (intento $INTENTO de 11). Otra vez en 30 s."
+            sleep 30
+          done
 
           {
             echo "### Directo lanzado — bucle"
@@ -258,8 +313,32 @@ jobs:
           # ella la serie de la velada se pierde para siempre.
           gh workflow run capture-live-samples.yml -R "${{ github.repository }}" \
             -f duration_minutes="$A" -f interval_seconds=120 -f dates=""
-          gh workflow run capture-live-samples.yml -R "${{ github.repository }}" \
-            -f duration_minutes="$B" -f interval_seconds=120 -f dates=""
+          # B, solo cuando A ya tiene el grupo: el porque, en "Lanzar el bucle".
+          VISTA=no
+          for INTENTO in {1..16}; do
+            N=$(gh run list -R "${{ github.repository }}" -w capture-live-samples.yml --limit 20 \
+              --json status --jq '[.[] | select(.status == "queued" or .status == "in_progress")] | length') || N=0
+            if [ "${N:-0}" != "0" ]; then VISTA=si; break; fi
+            if [ "$INTENTO" != 16 ]; then sleep 5; fi
+          done
+          if [ "$VISTA" = no ]; then
+            echo "::warning title=Centinela::Captura A lanzada, pero no se ve en su grupo tras 75 s. Se lanza B igual: podria entrar antes que A."
+          fi
+
+          # B se reintenta unos 5 min, con el mismo riesgo aceptado que en "Lanzar el
+          # bucle": si no entra, nadie la repone hasta que muera A.
+          for INTENTO in {1..11}; do
+            if gh workflow run capture-live-samples.yml -R "${{ github.repository }}" \
+              -f duration_minutes="$B" -f interval_seconds=120 -f dates=""; then
+              break
+            fi
+            if [ "$INTENTO" = 11 ]; then
+              echo "::error title=Centinela::Captura A sola, sin relevo: GitHub ha rechazado B durante 5 min. Nadie la repone hasta que muera A; puedes lanzarla a mano: gh workflow run capture-live-samples.yml -R ${{ github.repository }} -f duration_minutes=$B"
+              exit 1
+            fi
+            echo "B no ha entrado (intento $INTENTO de 11). Otra vez en 30 s."
+            sleep 30
+          done
 
           {
             echo "### Directo lanzado — captura cruda"
@@ -272,9 +351,17 @@ jobs:
         # corrieron y con que resultado. Si no, un error de comillas en el jq
         # nuevo pasaria el ensayo tan campante.
         if: inputs.dry_run == true
+        # Por `env:`: el plan lleva el nombre de la velada, que viene de ufc.com.
+        env:
+          HAY_EVENTO: ${{ steps.plan.outputs.hay_evento }}
+          PLAN: ${{ steps.plan.outputs.plan }}
+          VIVOS: ${{ steps.guard.outputs.vivos }}
+          VIVAS: ${{ steps.guard_cap.outputs.vivas }}
+          LANZA_BUCLE: ${{ steps.guard.outputs.vivos == '0' }}
+          LANZA_CAPTURA: ${{ steps.guard_cap.outputs.vivas == '0' }}
         run: |
           echo 'ENSAYO — no se ha disparado nada.'
-          echo "hay velada: ${{ steps.plan.outputs.hay_evento }}"
-          echo "el plan era: ${{ steps.plan.outputs.plan }}"
-          echo "runs del bucle vivos: '${{ steps.guard.outputs.vivos }}' -> lanzaria el bucle:   ${{ steps.guard.outputs.vivos == '0' }}"
-          echo "capturas vivas:       '${{ steps.guard_cap.outputs.vivas }}' -> lanzaria la captura: ${{ steps.guard_cap.outputs.vivas == '0' }}"
+          echo "hay velada: $HAY_EVENTO"
+          echo "el plan era: $PLAN"
+          echo "runs del bucle vivos: '$VIVOS' -> lanzaria el bucle:   $LANZA_BUCLE"
+          echo "capturas vivas:       '$VIVAS' -> lanzaria la captura: $LANZA_CAPTURA"

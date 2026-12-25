@@ -506,7 +506,7 @@ def test_fill_event_without_the_label_reason_skips_a_complete_bout(fakedb):
 def _bout_row(*extra):
     return (
         11, 201, 202, "Ciryl Gane", "Josh Hokit", "KO/TKO - Punches",
-        True, True, "Herb Dean", False, None, None, None, None, None, None, *extra,
+        True, True, "Herb Dean", False, None, None, None, None, None, None, 201, *extra,
     )
 
 
@@ -617,3 +617,5 @@ def test_backfill_passes_the_label_to_get_bouts_and_fill_event(
     assert seen["get_bouts"] == ([(5, True)] if expected else [(5,)])
     assert len(seen["fill_event"]) == 1
     assert seen["fill_event"][0]["label_reason"] is expected
+    # Without the date a stale no-contest winner would never be cleared [n-17].
+    assert seen["fill_event"][0]["event_date"] == "2026-12-12"

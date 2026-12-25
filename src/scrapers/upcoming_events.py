@@ -365,7 +365,7 @@ def _parse_detail(soup: BeautifulSoup, event: ParsedEvent) -> None:
     # lo trae el 29-sep-2026), asi que no deja fuera nada legitimo.
     if _meta_content(soup, "og:title") is None:
         raise ValueError(f"la ficha de {event.source_id} no trae og:title")
-    event.name = _build_event_name(soup, event.headliner)
+    event.name = _build_event_name(soup, event.headliner, event.source_id)
     event.tagline = _meta_content(soup, "og:description")
     event.image_url = _parse_detail_image(soup)
     event.broadcast = _derive_broadcast(event.name)
@@ -415,9 +415,22 @@ def _parse_section_times(soup: BeautifulSoup) -> dict[str, datetime]:
     return times
 
 
-def _build_event_name(soup: BeautifulSoup, headliner: str | None) -> str | None:
+def _build_event_name(soup: BeautifulSoup, headliner: str | None, source_id: str) -> str | None:
+    """«<series>: <red> vs. <blue>», the series taken from og:title.
+
+    Every real series says «UFC» («UFC 337», «Road To UFC», «UFC Fight Night»).
+    ufc.com once served event 1111 with «Search results | UFC» and that became its
+    public name. A title without «UFC» is not the event's: a fight night takes the
+    series from its slug; anything else fails the detail (nothing is written), so a
+    numbered slug is never rescued past `_slug_title_mismatch`.
+    """
     title = _meta_content(soup, "og:title") or ""
     series = title.replace("| UFC", "").strip(" |") or "UFC"
+    if "ufc" not in series.lower():
+        if not source_id.startswith("ufc-fight-night-"):
+            raise ValueError(f"la ficha de {source_id} trae un titulo ajeno: {series!r}")
+        LOGGER.warning("%s: titulo ajeno %r; se usa 'UFC Fight Night'", source_id, series)
+        series = "UFC Fight Night"
     if not headliner:
         return series
     headliner_vs = re.sub(r"\bvs\b(?!\.)", "vs.", headliner)

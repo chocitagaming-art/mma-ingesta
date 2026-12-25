@@ -110,6 +110,14 @@ _ALIAS_BOUTS = {
         ("Hecher Sosa", 1.75),
         {"Enrique Hecher Sosa": 1.75, "Abdul Hussein": 2.10},
     ),
+    # Event 1097 (UFC 335, 12-dec-2026): the API spells out "Christopher" and
+    # the bout was the only one of 13 left unpriced. Made-up prices.
+    "ewert": (
+        21458,
+        ("Damian Pinas", 1.55),
+        ("Chris Ewert", 2.50),
+        {"Christopher Ewert": 2.50, "Damian Pinas": 1.55},
+    ),
 }
 
 

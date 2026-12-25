@@ -397,6 +397,15 @@ def bump_fighter_record(
     a record, and a fighter with a gap in our data (prospect ESPN can't resolve)
     is left untouched rather than shrunk. Fills 0-0-0 too (any positive total
     beats zero). Returns True if a row was updated.
+
+    NO COMPONENT EVER DROPS (review 15-dic-2026): wins, losses and draws must each
+    be >= the stored ones, not just the total. The total alone let ESPN 5-2-0
+    overwrite a stored 6-0-0 (7 > 6, a real win erased), and let a write planned
+    from a stale read erase a loss another process had stored in between. The
+    check is in the WHERE clause, so it judges the row as it is at write time.
+    The only door that may lower a component is set_fighter_record_corrected
+    (record_correcciones, by exactly the subtracted bouts); anything else that
+    must go down (an overturn) is a discrepancy for a person.
     """
     if wins < 0 or losses < 0 or draws < 0:
         return False
@@ -407,8 +416,11 @@ def bump_fighter_record(
             SET wins = %s, losses = %s, draws = %s, updated_at = NOW()
             WHERE id = %s
               AND (%s + %s + %s) > (COALESCE(wins, 0) + COALESCE(losses, 0) + COALESCE(draws, 0))
+              AND %s >= COALESCE(wins, 0)
+              AND %s >= COALESCE(losses, 0)
+              AND %s >= COALESCE(draws, 0)
             """,
-            (wins, losses, draws, fighter_id, wins, losses, draws),
+            (wins, losses, draws, fighter_id, wins, losses, draws, wins, losses, draws),
         )
         return cursor.rowcount > 0
 

@@ -19,7 +19,13 @@ def test_bump_updates_when_incoming_total_is_greater(fakedb):
     # Strictly-monotonic guard on the bout count lives in the WHERE clause.
     assert "UPDATE fighters" in flat
     assert "(%s + %s + %s) > (COALESCE(wins, 0) + COALESCE(losses, 0) + COALESCE(draws, 0))" in flat
-    assert params == (18, 7, 0, 7, 18, 7, 0)
+    # ...and no component may drop (review 15-dic): the total alone let ESPN
+    # 5-2-0 overwrite a stored 6-0-0. Checked against the row at write time, so
+    # a concurrent writer is covered too (real Postgres: test_bump_record_pg.py).
+    assert "%s >= COALESCE(wins, 0)" in flat
+    assert "%s >= COALESCE(losses, 0)" in flat
+    assert "%s >= COALESCE(draws, 0)" in flat
+    assert params == (18, 7, 0, 7, 18, 7, 0, 18, 7, 0)
 
 
 def test_bump_reports_no_update_when_guard_rejects(fakedb):
@@ -84,7 +90,7 @@ def test_refresh_updates_only_the_stale_fighter(fakedb):
     assert len(updates) == 1
     _flat, params = updates[0]
     # Applies ESPN 5-3-0 to fighter id 1; params carry the monotonic guard args.
-    assert params == (5, 3, 0, 1, 5, 3, 0)
+    assert params == (5, 3, 0, 1, 5, 3, 0, 5, 3, 0)
     assert conn.commits == 1
 
 
@@ -199,7 +205,7 @@ def test_refresh_name_fallback_applies_only_safe_bumps(fakedb):
         if "UPDATE fighters" in sql
     ]
     assert len(updates) == 1
-    assert updates[0] == (10, 1, 0, 10, 10, 1, 0)  # Wang Cong -> 10-1-0
+    assert updates[0] == (10, 1, 0, 10, 10, 1, 0, 10, 1, 0)  # Wang Cong -> 10-1-0
     assert conn.commits == 1
 
 

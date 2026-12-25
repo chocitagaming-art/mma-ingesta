@@ -15,6 +15,10 @@ ya mostrado. Una vez SELLADA (is_final), la fila es INMUTABLE: el DO UPDATE
 lleva `WHERE NOT is_final`, así que ningún escritor solapado rezagado puede
 pisar el total final bueno con números de mitad de pelea (hallazgo 4 y su
 re-revisión: el sello protege el DATO, no solo el flag).
+
+[n-20] Next to the two fighters, `stats` carries "pause" (bout stopped; written
+by the upserts of the loop) and "judges" (cards; update_live_judges, the only write a
+sealed row accepts). The samples of the film carry neither.
 """
 
 from __future__ import annotations
@@ -46,6 +50,9 @@ from psycopg2.extensions import connection as PgConnection
 # ufcstats, que es la fuente buena. Esto solo mejora el dato PROVISIONAL.
 RESEAL_AFTER_HOURS = 2
 
+# `pause` of a writer that cannot judge it: the stored one stays as it is [n-20].
+KEEP_PAUSE: dict[str, str | int | None] = {"keep": None}
+
 
 def upsert_live_fight_stats(
     connection: PgConnection,
@@ -58,8 +65,13 @@ def upsert_live_fight_stats(
     stats: dict[str, dict[str, int]] | None,
     is_final: bool = False,
     reseal_after_hours: int = RESEAL_AFTER_HOURS,
+    pause: dict[str, str | int | None] | None = None,
 ) -> None:
     """Escribe/pisa la fila viva de una pelea (una fila por fight_id).
+
+    pause [n-20]: {"reason", "round", "clock"} while the bout is stopped. It goes
+    inside `stats`, figures or not, because null is what erases the previous one.
+    Only KEEP_PAUSE leaves the stored value alone.
 
     is_final: solo TRUE cuando el llamador confirmó stats FRESCAS de ambos
     lados en 'post' (ver _process_live_stats). Se guarda con OR sobre el valor
@@ -109,11 +121,40 @@ def upsert_live_fight_stats(
                 status_detail,
                 period,
                 display_clock,
-                json.dumps(stats, ensure_ascii=False) if stats is not None else None,
+                json.dumps(
+                    {**(stats or {}), **({} if pause is KEEP_PAUSE else {"pause": pause})},
+                    ensure_ascii=False,
+                ),
                 is_final,
                 reseal_after_hours,
             ),
         )
+
+
+def update_live_judges(
+    connection: PgConnection, fight_id: int, judges: dict[str, list[int]]
+) -> int:
+    """Judges' cards, {"<fighter_id>": [29, 28, 28], ...}, into the live row [n-20].
+
+    Apart from the upsert because ESPN publishes and REORDERS them after the row
+    is sealed. Both fighters go in one value: ESPN reorders the two lists at
+    once, so one old side next to a new one would pair cards that never existed.
+    It leaves updated_at alone: that is the clock of the reseal window (and of
+    the pruning), and refreshing it here would cancel the cold re-read of the
+    figures. Returns the rows changed (0 when the cards are the stored ones)."""
+    payload = json.dumps(judges)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE live_fight_stats
+            SET stats = COALESCE(stats, '{}'::jsonb)
+                        || jsonb_build_object('judges', %s::jsonb)
+            WHERE fight_id = %s
+              AND (stats -> 'judges') IS DISTINCT FROM %s::jsonb
+            """,
+            (payload, fight_id, payload),
+        )
+        return cursor.rowcount
 
 
 def insert_live_fight_stat_sample(connection: PgConnection, fight_id: int) -> int:
@@ -148,9 +189,16 @@ def insert_live_fight_stat_sample(connection: PgConnection, fight_id: int) -> in
                  display_clock, stats, sampled_at)
             SELECT lfs.fight_id, lfs.state, lfs.status_name, lfs.status_detail,
                    lfs.period, lfs.display_clock, lfs.stats, clock_timestamp()
-            FROM live_fight_stats lfs
-            WHERE lfs.fight_id = %s
-              AND lfs.stats IS NOT NULL
+            FROM (
+                -- The series is the film of the FIGURES: cards and pause stay in
+                -- the live row, and neither the guards nor the dedup see them.
+                SELECT fight_id, state, status_name, status_detail, period,
+                       display_clock,
+                       stats - ARRAY['judges', 'pause'] AS stats
+                FROM live_fight_stats
+                WHERE fight_id = %s
+            ) lfs
+            WHERE lfs.stats IS NOT NULL
               AND lfs.stats <> '{}'::jsonb
               AND COALESCE(lfs.period, 0) >= 1
               AND NOT EXISTS (
@@ -234,8 +282,10 @@ def delete_live_fight_stat_samples(connection: PgConnection, fight_id: int) -> N
         )
 
 
-def last_in_progress_clock(connection: PgConnection, fight_id: int) -> str | None:
-    """Último reloj visto con la pelea EN CURSO, en formato mm:ss.
+def last_in_progress_clock(
+    connection: PgConnection, fight_id: int, final_round: int | None
+) -> str | None:
+    """Último reloj visto EN CURSO dentro del asalto final, en formato mm:ss.
 
     Lo usa `elapsed_end_time` para distinguir la cuenta atrás congelada del
     tiempo transcurrido: una cuenta atrás nunca sube dentro del asalto. Se pide
@@ -244,6 +294,20 @@ def last_in_progress_clock(connection: PgConnection, fight_id: int) -> str | Non
     es que llegamos tarde, y ahí ESPN ya sirve el transcurrido oficial (medido
     el 16-ago-2026 sobre las 12 finalizaciones del evento 1063). Adivinar salía
     mal en las 12.
+
+    STATUS_END_OF_FIGHT does NOT count, although ESPN sends it with state 'in'
+    [n-19]: the fight is over and its clock is as ambiguous as the 'post' one.
+    It may repeat the frozen countdown (Steveson 2:26, fight 21249 4:15) or
+    already carry the official elapsed time (fight 22271, 12-dic-2026: 3:31 left
+    at END_OF_ROUND, then 1:28 at END_OF_FIGHT). In the second case it equalled
+    the 'post' clock, read as "frozen", and 1:28 was published as 3:32. When it
+    is a countdown, the END_OF_ROUND sample before it holds the same clock, so
+    that status must stay.
+
+    Only samples of ``final_round`` count: the clock restarts every round, so the
+    last one of the round before says nothing about the finish. If the bout ended
+    before any running clock of that round was sampled, the answer is None too
+    and ufcstats fills the time, instead of a guess up to 4 minutes off.
     """
     with connection.cursor() as cursor:
         cursor.execute(
@@ -252,11 +316,13 @@ def last_in_progress_clock(connection: PgConnection, fight_id: int) -> str | Non
             FROM live_fight_stat_samples
             WHERE fight_id = %s
               AND state = 'in'
+              AND period = %s
+              AND status_name IS DISTINCT FROM 'STATUS_END_OF_FIGHT'
               AND display_clock ~ '^[0-9]+:[0-9]{2}$'
             ORDER BY sampled_at DESC
             LIMIT 1
             """,
-            (fight_id,),
+            (fight_id, final_round),
         )
         row = cursor.fetchone()
     return row[0] if row else None

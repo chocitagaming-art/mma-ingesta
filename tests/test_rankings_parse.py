@@ -2,11 +2,23 @@
 blocks with identical content). _parse_rankings must collapse those duplicates to one
 division per slug, otherwise it emits duplicate (division, rank_position) rows — the
 root cause of the doubled 2026-06-24 snapshot that violated rankings_slot_key.
+
+[R1] Since 15-dic-2026 the media ranking is read ONLY under its «All Rankings»
+heading (the second block on the page is the Meta ranking, see
+test_rankings_meta.py), so these pages wrap their groupings in that block.
 """
 
 from collections import Counter
 
 from src.scrapers.rankings import _parse_rankings
+
+
+def _media_page(*groupings: str) -> str:
+    """A page with the groupings under the «All Rankings» heading, as ufc.com."""
+    return (
+        '<html><body><div class="block"><h2 class="heading-2">All Rankings</h2>'
+        f'{"".join(groupings)}</div></body></html>'
+    )
 
 
 def _division_html(header: str, champion: str | None, fighters: list[str]) -> str:
@@ -32,7 +44,7 @@ def _division_html(header: str, champion: str | None, fighters: list[str]) -> st
 
 def test_parse_rankings_collapses_duplicate_groupings():
     block = _division_html("Heavyweight", "Tom Aspinall", ["Fighter A", "Fighter B"])
-    html = f"<html><body>{block}{block}</body></html>"  # division rendered twice
+    html = _media_page(block, block)  # division rendered twice
     counts: Counter = Counter()
 
     divisions = _parse_rankings(html, counts)
@@ -50,7 +62,7 @@ def test_parse_rankings_preserves_champion_across_asymmetric_renders():
     and the champion, never dropping rank 0."""
     richer_no_champ = _division_html("Heavyweight", None, ["A", "B", "C"])
     poorer_with_champ = _division_html("Heavyweight", "Tom Aspinall", ["A", "B"])
-    html = f"<html><body>{richer_no_champ}{poorer_with_champ}</body></html>"
+    html = _media_page(richer_no_champ, poorer_with_champ)
     counts: Counter = Counter()
 
     divisions = _parse_rankings(html, counts)
@@ -62,11 +74,9 @@ def test_parse_rankings_preserves_champion_across_asymmetric_renders():
 
 
 def test_parse_rankings_keeps_distinct_divisions():
-    html = (
-        "<html><body>"
-        + _division_html("Heavyweight", "Tom Aspinall", ["A", "B"])
-        + _division_html("Lightweight", "Islam Makhachev", ["C", "D", "E"])
-        + "</body></html>"
+    html = _media_page(
+        _division_html("Heavyweight", "Tom Aspinall", ["A", "B"]),
+        _division_html("Lightweight", "Islam Makhachev", ["C", "D", "E"]),
     )
     counts: Counter = Counter()
 
@@ -144,8 +154,9 @@ def test_rankings_only_read_the_english_ufc_com_page():
 def test_spanish_headers_are_not_mapped_so_ufcespanol_must_stay_out():
     """The reason for the pin above: a Spanish header maps to nothing."""
     counts = Counter()
-    html = _division_html(
+    html = _media_page(_division_html(
         "Peso mosca", "Alexandre Pantoja", ["Brandon Royval", "Manel Kape"]
-    )
+    ))
     assert _parse_rankings(html, counts) == []
+    assert counts["unmapped_divisions"] == 1
     assert counts["unmapped_divisions"] == 1

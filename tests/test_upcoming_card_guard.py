@@ -176,6 +176,46 @@ def test_una_ficha_sin_og_title_es_un_detalle_fallido():
     assert evento.name is None
 
 
+def _evento_sin_rivales(slug: str) -> ue.ParsedEvent:
+    evento = _evento_del_listado(slug)
+    evento.headliner = "TBD vs TBD"
+    return evento
+
+
+def test_un_titulo_ajeno_no_pone_nombre_a_una_fight_night():
+    """El evento 1111 (Nagoya) se guardo como «Search results: TBD vs. TBD»: la
+    ficha de ufc.com salio un dia con ese og:title (lo vio el dueño el 14-dic-2026).
+    En una fight night el nombre de la serie lo dice el slug."""
+    evento = _evento_sin_rivales("ufc-fight-night-march-27-2027")
+    ue._parse_detail(BeautifulSoup(_ficha(og_title="Search results | UFC"), "lxml"), evento)
+    assert evento.name == "UFC Fight Night: TBD vs. TBD"
+
+
+@pytest.mark.parametrize("slug", ["ufc-176", "road-to-ufc-season-5"])
+def test_un_titulo_ajeno_en_otro_evento_es_un_detalle_fallido(slug):
+    """Sin una serie segura que deducir no se inventa (un 'ufc-N' rescatado por el
+    slug se saltaria el guardia del fantasma 'ufc-176', Issue #155)."""
+    evento = _evento_sin_rivales(slug)
+    with pytest.raises(ValueError, match="Search results"):
+        ue._parse_detail(BeautifulSoup(_ficha(og_title="Search results | UFC"), "lxml"), evento)
+    assert evento.name is None
+
+
+@pytest.mark.parametrize(
+    "og_title, serie",
+    [
+        ("UFC Fight Night | UFC", "UFC Fight Night"),
+        ("Polymarket UFC 334 | UFC", "Polymarket UFC 334"),
+        ("Road To UFC Season 5 | UFC", "Road To UFC Season 5"),
+        ("UFC", "UFC"),
+    ],
+)
+def test_los_titulos_de_siempre_no_cambian(og_title, serie):
+    evento = _evento_sin_rivales("ufc-fight-night-march-27-2027")
+    ue._parse_detail(BeautifulSoup(_ficha(og_title=og_title), "lxml"), evento)
+    assert evento.name == f"{serie}: TBD vs. TBD"
+
+
 def test_fetch_details_un_detalle_caido_solo_marca_a_ese_evento(monkeypatch):
     """Camino (a): el 503 cuenta como detail_error y deja ESE evento sin detalle."""
     fichas = {

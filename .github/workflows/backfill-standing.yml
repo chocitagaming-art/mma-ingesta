@@ -120,10 +120,14 @@ jobs:
             # their --limit 40.
             if [ "${{ github.event.schedule }}" = "40 20 * * 4,5" ]; then ARGS="--upcoming"; fi
           else
-            if [ -n "${{ inputs.limit || '' }}" ]; then ARGS="$ARGS --limit ${{ inputs.limit }}"; fi
+            if [ -n "$IN_LIMIT" ]; then
+              if ! [[ "$IN_LIMIT" =~ ^[0-9]+$ ]]; then echo "::error::limit solo admite un número"; exit 1; fi
+              ARGS="$ARGS --limit $IN_LIMIT"
+            fi
             if [ "${{ inputs.dry_run || false }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
             if [ "${{ inputs.upcoming || false }}" = "true" ]; then ARGS="$ARGS --upcoming"; fi
           fi
           python -m src.scrapers.backfill_standing_photos $ARGS
         env:
+          IN_LIMIT: ${{ inputs.limit }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}

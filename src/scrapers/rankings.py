@@ -1,6 +1,29 @@
 """Scrape the official UFC rankings (pound-for-pound + per-division top 15 + champions)
 and load them into the `rankings` table.
 
+Two tables, each read by its NAME [R1]
+--------------------------------------
+Since December 2026 ufc.com/rankings carries two blocks:
+  - «All Rankings»: the media-panel ranking (13 divisions with the two P4P).
+    It goes to `rankings`, as it always did, and it is what the whole project
+    reads (champion, fighter page, prediction model...).
+  - «All Meta Rankings»: ufc.com's math-model ranking, shown by default
+    (11 divisions, no P4P). It goes to its own table, `rankings_meta`
+    (migration 040), and nothing else reads it.
+Each block is found by its heading, never by "the one with more rows": the old
+parser took the 24 groupings for desktop + mobile duplicates and kept the
+richer one per division, so a Meta table one row longer would have replaced
+the media ranking without anyone noticing (the "Lopes nº1 lightweight" rumour
+was the Meta table).
+
+A run whose content equals the last snapshot of the same table writes nothing
+("sin cambios"): the alarm clock runs this cron several times a week.
+
+Each table also keeps its tab's footer, ufc.com's own date («Last updated:
+Tuesday, Dec. 08»): rankings_meta.ufc_updated_text (040) and, for the media
+table, rankings.ufc_updated_text (041, dat-5). The web shows that date, not the
+day we collected it. See _media_unchanged for how it enters «sin cambios».
+
 Source note
 -----------
 We read the English ufc.com/rankings page, which is server-rendered HTML (no JS
@@ -50,7 +73,17 @@ from .repositories.rankings import (
     RankingRecord,
     delete_rankings_for_snapshot,
     ensure_ufc_promotion,
+    get_ufc_promotion_id,
     insert_ranking,
+    latest_rankings_snapshot,
+    rankings_have_updated_text,
+)
+from .repositories.rankings_meta import (
+    META_COLUMNS,  # noqa: F401  (re-exported for the migration test)
+    MetaTableMissing,
+    delete_rankings_meta_for_snapshot,
+    insert_ranking_meta,
+    latest_rankings_meta_snapshot,
 )
 
 
@@ -144,6 +177,18 @@ MENS_WEIGHT_SLUGS = {
 }
 MIN_FULL_MENS_DIVISIONS = 7
 
+# [R1] The heading of each block on ufc.com/rankings (measured 15-dic-2026).
+MEDIA_BLOCK_TITLE = "All Rankings"
+META_BLOCK_TITLE = "All Meta Rankings"
+
+# The Meta table: the 11 weight divisions, no P4P. Same guard as the media
+# one, scaled: one division missing is still published (10), and the rows a
+# normal page gives (11 * 15 + 11 champions = 176) with the same margin the
+# media guard has (one division missing plus a women's table at 9 = 154).
+META_DIVISION_SLUGS = frozenset(set(DIVISION_SLUGS.values()) - P4P_SLUGS)
+MIN_META_DIVISIONS = 10
+MIN_META_TOTAL_ROWS = 150
+
 
 @dataclass
 class RankedEntry:
@@ -234,15 +279,146 @@ def _parse_rank_change(cell) -> int | None:
     return None
 
 
-def _parse_rankings(html: str, counts: Counter) -> list[ParsedDivision]:
+def _normalize_title(text: str) -> str:
+    return " ".join(text.replace("’", "'").split()).casefold()
+
+
+def _find_titled_block(soup: BeautifulSoup, title: str):
+    """The block whose heading is exactly `title` (its parent element), or None."""
+    wanted = _normalize_title(title)
+    for heading in soup.find_all(["h2", "h3"]):
+        if _normalize_title(heading.get_text(" ", strip=True)) == wanted:
+            return heading.parent
+    return None
+
+
+# Rank cells: the media table uses views-field-weight-class-rank[-change], the
+# Meta one views-field-meta-weight-class-rank[-change].
+RANK_CELL_SELECTOR = "td.views-field-weight-class-rank, td.views-field-meta-weight-class-rank"
+RANK_CHANGE_CELL_SELECTOR = (
+    "td.views-field-weight-class-rank-change, td.views-field-meta-weight-class-rank-change"
+)
+
+
+# Which table a grouping belongs to is told by THREE independent signals, so a
+# rename on ufc.com of any one of them never lets one table into the other
+# (Codex, 15-dic: with both tabs under one parent, the cell class alone was
+# the only thing keeping the Meta table out of `rankings`):
+#   1. its cells (views-field-meta-weight-class-rank vs views-field-weight-class-rank);
+#   2. the Drupal view it sits in (view-display-id-meta_rankings);
+#   3. the titled heading it comes after in the document.
+# A grouping is read for one table only if NO signal points at the other one;
+# the Meta table also needs at least one signal pointing at it.
+
+
+def _heading_before(grouping) -> str | None:
+    """The table title («All Rankings» / «All Meta Rankings») of the nearest
+    titled heading before the grouping, in document order, or None."""
+    titles = {_normalize_title(MEDIA_BLOCK_TITLE), _normalize_title(META_BLOCK_TITLE)}
+    heading = grouping.find_previous(
+        lambda tag: tag.name in ("h2", "h3")
+        and _normalize_title(tag.get_text(" ", strip=True)) in titles
+    )
+    return None if heading is None else _normalize_title(heading.get_text(" ", strip=True))
+
+
+def _is_meta_grouping(grouping, meta_block) -> bool:
+    """Any signal says Meta."""
+    if meta_block is not None and any(parent is meta_block for parent in grouping.parents):
+        return True
+    return (
+        grouping.select_one("td.views-field-meta-weight-class-rank") is not None
+        or grouping.find_parent(class_="view-display-id-meta_rankings") is not None
+        or _heading_before(grouping) == _normalize_title(META_BLOCK_TITLE)
+    )
+
+
+def _is_media_grouping(grouping) -> bool:
+    """Any signal says media: media cells (and no Meta ones), or it comes after
+    the «All Rankings» heading."""
+    return (
+        grouping.select_one("td.views-field-weight-class-rank") is not None
+        and grouping.select_one("td.views-field-meta-weight-class-rank") is None
+    ) or _heading_before(grouping) == _normalize_title(MEDIA_BLOCK_TITLE)
+
+
+def _parse_rankings(
+    html: str, counts: Counter, *, allow_untitled: bool = False
+) -> list[ParsedDivision]:
+    """The MEDIA ranking: the groupings under the «All Rankings» heading only.
+
+    No heading -> nothing (counts["media_block_missing"]), so the guard trips
+    and the cron goes red instead of guessing which block is which.
+    `allow_untitled` is for rankings_backfill: Wayback pages from before the
+    Meta table have no heading; it reads the whole page, still skipping any
+    Meta grouping.
+    """
     soup = BeautifulSoup(html, "lxml")
-    # ufc.com renders each weight division's view-grouping TWICE (a desktop block and
-    # a mobile block with identical content); the P4P groupings appear once. Parsing
-    # every block verbatim emits duplicate (slug, rank_position) rows — the root cause
-    # of the doubled 2026-06-24 snapshot. We collapse to one division per slug, keeping
-    # the richer block, so the load stays a clean 13 divisions / ~206 rows.
+    block = _find_titled_block(soup, MEDIA_BLOCK_TITLE)
+    if block is not None:
+        # The heading's parent may also hold the Meta tab (both tabs in one
+        # wrapper): its groupings are told apart by cells, view and heading
+        # (see _is_meta_grouping), so «the one with more rows» can never pick
+        # the Meta table.
+        groupings = [
+            g for g in block.select("div.view-grouping") if not _is_meta_grouping(g, None)
+        ]
+    elif allow_untitled:
+        meta_block = _find_titled_block(soup, META_BLOCK_TITLE)
+        groupings = [
+            g for g in soup.select("div.view-grouping") if not _is_meta_grouping(g, meta_block)
+        ]
+    else:
+        counts["media_block_missing"] += 1
+        LOGGER.warning(
+            "No %r block on the page: the media ranking is not read.", MEDIA_BLOCK_TITLE
+        )
+        return []
+    return _parse_groupings(groupings, counts)
+
+
+def _parse_meta_rankings(html: str, counts: Counter) -> list[ParsedDivision]:
+    """The META ranking: the groupings under «All Meta Rankings» only.
+
+    No heading -> [] and counts["block_missing"].
+    """
+    soup = BeautifulSoup(html, "lxml")
+    block = _find_titled_block(soup, META_BLOCK_TITLE)
+    if block is None:
+        counts["block_missing"] += 1
+        return []
+    # A grouping enters only with a POSITIVE Meta signal (cells, view or the
+    # «All Meta Rankings» heading before it) and no media one: "no media signal"
+    # alone let the media tab in when ufc.com renamed both the «All Rankings»
+    # title and the media cells in a shared wrapper (Codex, 15-dic, 2nd round).
+    groupings = [
+        g for g in block.select("div.view-grouping")
+        if _is_meta_grouping(g, None) and not _is_media_grouping(g)
+    ]
+    # The Meta table has no P4P: one showing up here is not a Meta division.
+    return [d for d in _parse_groupings(groupings, counts) if d.slug not in P4P_SLUGS]
+
+
+def _parse_updated_text(html: str, which: str) -> str | None:
+    """The footer of a tab, e.g. "Last updated: Saturday, Dec. 12" (which =
+    "media" or "meta"), or None if the page has none."""
+    soup = BeautifulSoup(html, "lxml")
+    paragraph = soup.select_one(f"p.list-denotions__updated--{which}")
+    if paragraph is None:
+        return None
+    text = " ".join(paragraph.get_text(" ", strip=True).split())
+    return text or None
+
+
+def _parse_groupings(groupings, counts: Counter) -> list[ParsedDivision]:
+    # One division per slug. The "TWICE (desktop + mobile)" this used to blame
+    # was most likely the second block; each block is read on its own now, but
+    # collapsing a repeated slug INSIDE one block stays as a defence: duplicate
+    # (slug, rank_position) rows were the root cause of the doubled 2026-06-24
+    # snapshot. The richer grouping is kept, so the load stays a clean 13
+    # divisions / ~206 rows.
     by_slug: dict[str, ParsedDivision] = {}
-    for grouping in soup.select("div.view-grouping"):
+    for grouping in groupings:
         header_el = grouping.select_one("div.view-grouping-header")
         if header_el is None:
             continue
@@ -270,12 +446,12 @@ def _parse_rankings(html: str, counts: Counter) -> list[ParsedDivision]:
             name = name_cell.get_text(strip=True)
             if not name:
                 continue
-            change_cell = row.select_one("td.views-field-weight-class-rank-change")
+            change_cell = row.select_one(RANK_CHANGE_CELL_SELECTOR)
             # Rank is derived from DOM row order, which is authoritative. The page's
             # printed number is unreliable (ufc.com has duplicated e.g. "6" twice and
             # skipped "7" in some women's divisions); we only use it to flag mismatches.
             position = len(entries) + 1
-            rank_cell = row.select_one("td.views-field-weight-class-rank")
+            rank_cell = row.select_one(RANK_CELL_SELECTOR)
             page_rank = rank_cell.get_text(strip=True) if rank_cell else ""
             if page_rank.isdigit() and int(page_rank) != position:
                 counts["rank_mismatches"] += 1
@@ -438,15 +614,19 @@ def _build_records(
     return records
 
 
-def scrape_rankings(snapshot_date: date | None = None, dry_run: bool = False) -> Counter:
-    settings = get_settings()
-    snapshot = snapshot_date or date.today()
-    counts: Counter = Counter()
-    counts["snapshot_date"] = snapshot.isoformat()
+def _guard_trips(
+    divisions: list[ParsedDivision],
+    counts: Counter,
+    *,
+    expected_slugs: set[str] | frozenset[str],
+    min_divisions: int,
+    min_rows: int,
+) -> bool:
+    """THE GUARD for one table (see MIN_DIVISIONS): True = do not write it.
 
-    html, source_url = _fetch_rankings_html(settings)
-    counts["source_url"] = source_url
-    divisions = _parse_rankings(html, counts)
+    Fills divisions_parsed, rows_parsed, full_mens_divisions and
+    thin_weight_divisions in `counts`.
+    """
     counts["divisions_parsed"] = len(divisions)
     counts["rows_parsed"] = sum(
         len(d.entries) + (1 if d.champion_name else 0) for d in divisions
@@ -459,18 +639,90 @@ def scrape_rankings(snapshot_date: date | None = None, dry_run: bool = False) ->
         1 for d in divisions
         if d.slug not in P4P_SLUGS and len(d.entries) < MIN_RANKED_FLOOR
     )
-    missing_divisions = len(set(DIVISION_SLUGS.values())) - len(divisions)
-    allowed_gaps = len(set(DIVISION_SLUGS.values())) - MIN_DIVISIONS
-
-    if (
-        len(divisions) < MIN_DIVISIONS
+    missing_divisions = len(set(expected_slugs) - {d.slug for d in divisions})
+    allowed_gaps = len(expected_slugs) - min_divisions
+    return (
+        len(divisions) < min_divisions
         or counts["unmapped_divisions"] > 0
-        or counts["rows_parsed"] < MIN_TOTAL_ROWS
+        or counts["rows_parsed"] < min_rows
         or counts["full_mens_divisions"] < MIN_FULL_MENS_DIVISIONS
         or missing_divisions + counts["thin_weight_divisions"] > allowed_gaps
-    ):
+    )
+
+
+def _record_row(record: RankingRecord) -> tuple:
+    """The comparable shape of a row, as latest_rankings_snapshot returns it."""
+    return (
+        record.division,
+        record.rank_position,
+        record.is_champion,
+        record.fighter_name,
+        record.fighter_id,
+        record.rank_change,
+    )
+
+
+def _same_snapshot(rows: list[tuple], latest: list[tuple] | None) -> bool:
+    """True when the content about to be written equals the last snapshot
+    (same positions, champions, names, fighter ids and arrows; for the Meta
+    table also the same "Last updated" text). Order does not matter."""
+    if not latest:
+        return False
+    return Counter(rows) == Counter(tuple(row) for row in latest)
+
+
+def _media_unchanged(
+    records: list[RankingRecord],
+    updated_text: str | None,
+    latest: list[tuple] | None,
+    *,
+    with_text: bool,
+) -> bool:
+    """«Sin cambios» for the media table [dat-5].
+
+    With migration 041 the «Last updated» text is part of the content, as in
+    the Meta table: a stored NULL (every snapshot before 041) against today's
+    text is a change ONCE, and that run stores the text. A page that lost its
+    footer (updated_text None) compares the ranking alone: rewriting it with
+    NULL would make the web date it today. Without 041 (`with_text` False),
+    the old comparison.
+    """
+    rows = [_record_row(r) for r in records]
+    if not with_text:
+        return _same_snapshot(rows, latest)
+    if updated_text is None:
+        return _same_snapshot(rows, None if latest is None else [tuple(row)[:6] for row in latest])
+    return _same_snapshot([(*row, updated_text) for row in rows], latest)
+
+
+# Counters of the Meta table copied to the summary with a "meta_" prefix.
+META_COUNT_KEYS = (
+    "divisions_parsed", "rows_parsed", "full_mens_divisions", "thin_weight_divisions",
+    "unmapped_divisions", "duplicate_groupings", "rank_mismatches",
+    "matched", "matched_folded", "unmatched",
+)
+
+
+def scrape_rankings(snapshot_date: date | None = None, dry_run: bool = False) -> Counter:
+    settings = get_settings()
+    snapshot = snapshot_date or date.today()
+    counts: Counter = Counter()
+    counts["snapshot_date"] = snapshot.isoformat()
+
+    html, source_url = _fetch_rankings_html(settings)
+    counts["source_url"] = source_url
+
+    # ---- media ranking («All Rankings») -> rankings
+    divisions = _parse_rankings(html, counts)
+    media_ok = not _guard_trips(
+        divisions, counts,
+        expected_slugs=set(DIVISION_SLUGS.values()),
+        min_divisions=MIN_DIVISIONS,
+        min_rows=MIN_TOTAL_ROWS,
+    )
+    counts["written"] = 0
+    if not media_ok:
         counts["guarda_rankings"] = 1
-        counts["written"] = 0
         LOGGER.warning(
             "Guarda de rankings: %d divisiones (minimo %d), %d cabeceras sin mapear, "
             "%d filas (minimo %d) y %d divisiones masculinas con %d+ puestos (minimo %d) "
@@ -480,44 +732,162 @@ def scrape_rankings(snapshot_date: date | None = None, dry_run: bool = False) ->
             counts["full_mens_divisions"], MIN_RANKED_PER_DIVISION,
             MIN_FULL_MENS_DIVISIONS, source_url, snapshot.isoformat(),
         )
+
+    # ---- Meta ranking («All Meta Rankings») -> rankings_meta
+    meta_counts: Counter = Counter()
+    meta_divisions = _parse_meta_rankings(html, meta_counts)
+    meta_updated_text = _parse_updated_text(html, "meta")
+    counts["meta_written"] = 0
+    if meta_counts["block_missing"]:
+        meta_ok = False
+        counts["meta_sin_bloque"] = 1
+        LOGGER.warning(
+            "No hay bloque %r (ranking Meta) en %s: se escribe solo el de periodistas "
+            "(rankings) y rankings_meta se queda como estaba.",
+            META_BLOCK_TITLE, source_url,
+        )
+    else:
+        meta_ok = not _guard_trips(
+            meta_divisions, meta_counts,
+            expected_slugs=META_DIVISION_SLUGS,
+            min_divisions=MIN_META_DIVISIONS,
+            min_rows=MIN_META_TOTAL_ROWS,
+        )
+        if not meta_ok:
+            counts["guarda_rankings_meta"] = 1
+            LOGGER.warning(
+                "Guarda del ranking Meta: %d divisiones (minimo %d), %d cabeceras sin "
+                "mapear, %d filas (minimo %d), %d divisiones masculinas llenas (minimo %d). "
+                "No se borra ni se escribe rankings_meta del %s.",
+                meta_counts["divisions_parsed"], MIN_META_DIVISIONS,
+                meta_counts["unmapped_divisions"], meta_counts["rows_parsed"],
+                MIN_META_TOTAL_ROWS, meta_counts["full_mens_divisions"],
+                MIN_FULL_MENS_DIVISIONS, snapshot.isoformat(),
+            )
+
+    if not media_ok and not meta_ok:
+        for key in META_COUNT_KEYS:
+            counts[f"meta_{key}"] = meta_counts[key]
         return counts
 
     with connect(settings.database_url) as connection:
-        promotion_id = ensure_ufc_promotion(connection)
-        connection.commit()
+        # Read first: the upsert is a write, and a dry run or an unchanged
+        # snapshot must write nothing (Codex, 15-dic). Only a real run on a
+        # database without the UFC row creates it.
+        promotion_id = get_ufc_promotion_id(connection)
+        if promotion_id is None and not dry_run:
+            promotion_id = ensure_ufc_promotion(connection)
+            connection.commit()
         fighters = get_all_fighters(connection)
         counts["fighters_in_db"] = len(fighters)
-        records = _build_records(divisions, promotion_id, snapshot, fighters, counts)
-        counts["total_rows"] = len(records)
 
-        if dry_run:
-            LOGGER.info("Dry run: not writing %s rows", len(records))
-            counts["written"] = 0
-            return counts
+        if media_ok:
+            records = _build_records(divisions, promotion_id, snapshot, fighters, counts)
+            counts["total_rows"] = len(records)
+            # [dat-5] ufc.com's own date for this table, kept with each row
+            # (migration 041) so the web shows it instead of the day we collected it.
+            media_updated_text = _parse_updated_text(html, "media")
+            counts["updated_text"] = media_updated_text or ""
+            with_text = rankings_have_updated_text(connection)
+            if not with_text:
+                counts["texto_sin_columna"] = 1
+                LOGGER.warning(
+                    "Falta la columna rankings.ufc_updated_text (migracion 041 sin aplicar): "
+                    "el ranking de periodistas se guarda sin la fecha de ufc.com."
+                )
+            latest = (
+                None if promotion_id is None  # dry run, no UFC row yet: nothing to compare
+                else latest_rankings_snapshot(
+                    connection, promotion_id, snapshot, with_text=with_text
+                )
+            )
+            if _media_unchanged(records, media_updated_text, latest, with_text=with_text):
+                counts["sin_cambios"] = 1
+                LOGGER.info(
+                    "Rankings (periodistas) sin cambios desde el ultimo snapshot: "
+                    "no se escribe el del %s.", snapshot.isoformat(),
+                )
+            elif dry_run:
+                LOGGER.info("Dry run: not writing %s rows", len(records))
+            else:
+                try:
+                    deleted = delete_rankings_for_snapshot(connection, promotion_id, snapshot)
+                    counts["deleted_existing"] = deleted
+                    for record in records:
+                        if with_text:
+                            insert_ranking(
+                                connection, record,
+                                with_text=True, ufc_updated_text=media_updated_text,
+                            )
+                        else:
+                            insert_ranking(connection, record)
+                    connection.commit()
+                    counts["written"] = len(records)
+                except Exception:
+                    connection.rollback()
+                    raise
 
-        try:
-            deleted = delete_rankings_for_snapshot(connection, promotion_id, snapshot)
-            counts["deleted_existing"] = deleted
-            for record in records:
-                insert_ranking(connection, record)
-            connection.commit()
-            counts["written"] = len(records)
-        except Exception:
-            connection.rollback()
-            raise
+        if meta_ok:
+            meta_records = _build_records(
+                meta_divisions, promotion_id, snapshot, fighters, meta_counts
+            )
+            counts["meta_total_rows"] = len(meta_records)
+            counts["meta_updated_text"] = meta_updated_text or ""
+            meta_rows = [(*_record_row(r), meta_updated_text) for r in meta_records]
+            try:
+                latest_meta = latest_rankings_meta_snapshot(connection, snapshot)
+                if _same_snapshot(meta_rows, latest_meta):
+                    counts["meta_sin_cambios"] = 1
+                    LOGGER.info(
+                        "Ranking Meta sin cambios desde el ultimo snapshot: "
+                        "no se escribe el del %s.", snapshot.isoformat(),
+                    )
+                elif dry_run:
+                    LOGGER.info("Dry run: not writing %s Meta rows", len(meta_records))
+                else:
+                    counts["meta_deleted_existing"] = delete_rankings_meta_for_snapshot(
+                        connection, snapshot
+                    )
+                    for record in meta_records:
+                        insert_ranking_meta(connection, record, meta_updated_text)
+                    connection.commit()
+                    counts["meta_written"] = len(meta_records)
+            except MetaTableMissing as exc:
+                # The media ranking is already committed; this one waits for
+                # migration 040. Red on purpose (see main), not a crash.
+                connection.rollback()
+                counts["meta_tabla_ausente"] = 1
+                LOGGER.warning(
+                    "Falta la tabla rankings_meta (migracion 040 sin aplicar): el ranking "
+                    "Meta no se guarda. %s", exc,
+                )
+            except Exception:
+                connection.rollback()
+                raise
+
+    for key in META_COUNT_KEYS:
+        counts[f"meta_{key}"] = meta_counts[key]
     return counts
 
 
 def _build_summary(counts: Counter) -> str:
     keys = [
-        "snapshot_date", "source_url", "guarda_rankings", "divisions_parsed",
+        "snapshot_date", "source_url", "guarda_rankings", "media_block_missing",
+        "divisions_parsed",
         "rows_parsed", "full_mens_divisions", "thin_weight_divisions",
         "divisions", "champions", "ranked",
         "total_rows", "matched", "matched_folded", "unmatched", "fighters_in_db",
         "unmapped_divisions", "duplicate_groupings", "rank_mismatches",
         "correcciones_aplicadas", "correcciones_ya_no_necesarias",
         "correcciones_sin_efecto", "correcciones_caducadas",
-        "deleted_existing", "written",
+        "sin_cambios", "deleted_existing", "written",
+        # [dat-5] ufc.com's «Last updated» of the media tab (migration 041)
+        "updated_text", "texto_sin_columna",
+        # [R1] the Meta table (rankings_meta)
+        "meta_sin_bloque", "guarda_rankings_meta", "meta_tabla_ausente",
+        "meta_updated_text",
+        *(f"meta_{key}" for key in META_COUNT_KEYS),
+        "meta_total_rows", "meta_sin_cambios", "meta_deleted_existing", "meta_written",
     ]
     return json.dumps({key: counts.get(key, 0) for key in keys}, indent=2)
 
@@ -544,6 +914,29 @@ def main() -> None:
             f"{counts.get('rows_parsed', 0)} filas, "
             f"{counts.get('full_mens_divisions', 0)} divisiones masculinas llenas)."
         )
+    if counts.get("guarda_rankings_meta"):
+        # [R1] Same rule for the Meta table: the parser broke, someone must look.
+        sys.exit(
+            "Guarda del ranking Meta: rankings_meta NO reemplazado "
+            f"({counts.get('meta_divisions_parsed', 0)} divisiones, "
+            f"{counts.get('meta_rows_parsed', 0)} filas). El de periodistas si se escribio."
+        )
+    if counts.get("meta_tabla_ausente"):
+        sys.exit(
+            "Falta la tabla rankings_meta: aplicar la migracion 040. "
+            "El ranking de periodistas si se escribio."
+        )
+    if counts.get("texto_sin_columna"):
+        # [dat-5] The ranking itself is fine; the web keeps showing the day we
+        # collected it until someone applies 041. Red so that someone does.
+        media = (
+            "El ranking de periodistas si se escribio, sin la fecha de ufc.com."
+            if counts.get("written")
+            else "El ranking de periodistas estaba sin cambios: no se escribio nada."
+        )
+        sys.exit(f"Falta la columna rankings.ufc_updated_text: aplicar la migracion 041. {media}")
+    # A page without the Meta block (meta_sin_bloque) only warns: ufc.com may
+    # drop the tab, and that is not a broken parser.
 
 
 if __name__ == "__main__":

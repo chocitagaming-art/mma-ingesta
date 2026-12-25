@@ -34,6 +34,16 @@ def _steps() -> list[dict]:
     return _workflow()["jobs"]["ping"]["steps"]
 
 
+def _ping() -> dict:
+    (ping,) = [step for step in _steps() if step.get("id") == "ping"]
+    return ping
+
+
+def _curl_line() -> str:
+    lines = _ping()["run"].splitlines()
+    return next(line for line in lines if "curl -fsS" in line).strip()
+
+
 def _check_step() -> dict:
     matches = [step for step in _steps() if "preUfc" in step.get("run", "")]
     assert len(matches) == 1, "exactly one step must check preUfc"
@@ -60,7 +70,7 @@ def test_cadence_is_unchanged():
 def test_ping_keeps_the_body_without_a_pipe():
     """The body is written to a file by curl itself: a pipe would hand the step
     the exit code of the last command and hide a failed curl."""
-    ping = _steps()[0]["run"]
+    ping = _ping()["run"]
     assert "curl -fsS" in ping
     assert '-o "$RUNNER_TEMP/health.json"' in ping
     assert "|" not in ping.replace("||", "")
@@ -69,15 +79,77 @@ def test_ping_keeps_the_body_without_a_pipe():
 def test_the_curl_line_has_single_spaces():
     """A lost line continuation left a run of spaces in the middle of the curl
     command: bash still runs it, but it reads like a broken command."""
-    ping = _steps()[0]["run"]
-    curl = next(line for line in ping.splitlines() if "curl -fsS" in line).strip()
-    assert "  " not in curl, curl
+    assert "  " not in _curl_line(), _curl_line()
+
+
+def test_a_bad_answer_from_render_does_not_fail_the_run():
+    """s36: a red run mails the owner through notify-on-failure, and most bad
+    answers were blips. The alert is now monitor.yml's, after one hour."""
+    assert _ping()["continue-on-error"] is True
+    last = _steps()[-1]
+    assert last["if"] == "steps.ping.outcome == 'failure'"
+    assert "::warning" in last["run"] and "exit" not in last["run"]
+
+
+def _database_step() -> dict:
+    (step,) = [s for s in _steps() if s["name"] == "Distinguir a Render de su base"]
+    return step
+
+
+def test_render_without_its_database_still_fails_the_run():
+    """/health answers 503 with ?deep=true if Neon does not answer from Render, and
+    monitor.yml only asks for the shallow one: nobody else would raise it."""
+    step = _database_step()
+    assert step["if"] == "env.PROFUNDO == 'true' && steps.ping.outcome == 'failure'"
+    assert "continue-on-error" not in step
+
+
+def test_a_pass_does_not_cancel_the_one_running():
+    """notify-on-failure opens an Issue for a cancelled run: a false alarm."""
+    assert _workflow()["concurrency"] == {
+        "group": "keepalive-prediction", "cancel-in-progress": False,
+    }
+
+
+def test_the_heartbeat_needs_a_good_ping():
+    """With continue-on-error the later steps run even if the ping failed: without
+    this condition /estado would record a heartbeat of a dead service."""
+    heartbeat = next(step for step in _steps() if step["name"] == "Anotar el latido")
+    assert heartbeat["if"] == "env.PROFUNDO == 'true' && steps.ping.outcome == 'success'"
+
+
+def test_an_empty_secret_still_fails_the_run():
+    """continue-on-error would hide it, so it is checked before the ping."""
+    first = _steps()[0]
+    assert first["name"] == "Comprobar que hay direccion"
+    assert "continue-on-error" not in first and "if" not in first
+    assert _steps()[1]["id"] == "ping"
+
+
+def test_the_retries_fit_in_the_job():
+    """--max-time is per attempt. curl starts no retry past --retry-max-time (a
+    longer Retry-After makes it give up), so the worst case is that, plus one
+    delay, plus one full attempt. A job timeout would open a cron-failure Issue."""
+    curl = _curl_line()
+
+    def value(option: str) -> int:
+        return int(re.search(rf"{option} (\d+)", curl).group(1))
+
+    assert value("--retry") == 3
+    worst = value("--retry-max-time") + value("--retry-delay") + value("--max-time")
+    # Then the step that tells Render from its database: two single attempts.
+    database = int(re.search(r"--max-time (\d+)", _database_step()["run"]).group(1))
+    assert worst + 2 * database + 30 <= _workflow()["jobs"]["ping"]["timeout-minutes"] * 60
+    # A cold start takes ~50 s, and a slow first attempt still gets a second one.
+    assert value("--max-time") + value("--retry-delay") <= value("--retry-max-time")
+    assert "MMAStatusBot/1.0 (+https://mmastatus.app)" in curl
 
 
 def test_check_runs_after_the_heartbeat():
     names = [step["name"] for step in _steps()]
     assert names.index(_check_step()["name"]) > names.index("Anotar el latido")
-    assert "if" not in _check_step(), "it runs on every pass, shallow and deep"
+    # On every pass that got an answer, shallow and deep.
+    assert _check_step()["if"] == "steps.ping.outcome == 'success'"
     assert '"$RUNNER_TEMP/health.json"' in _check_step()["run"]
 
 

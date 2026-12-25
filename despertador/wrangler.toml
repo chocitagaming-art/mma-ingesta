@@ -1,7 +1,12 @@
-# Despertador de la cartelera diaria, el careo y el pesaje (x-i11). Ver worker.js.
-# (El centinela NO, de momento: ver el comentario de worker.js.)
+# Despertador de los workflows que no pueden esperar al reloj de GitHub (x-i11 y,
+# desde el 14-dic-2026, sola-1). Que lanza y cuando: cabecera de worker.js.
+# Tambien el centinela y el vigilante del directo, cada hora (sola-2). Al bucle y a
+# la captura, nunca: esos los lanza el centinela.
 #
-# SIN SECRETOS AQUI: este repo es publico. El token va con `wrangler secret put`.
+# Y un ping cada 10 min a la prediccion, para que Render gratis no se duerma (sola-6).
+#
+# SIN SECRETOS AQUI: este repo es publico. El token y la direccion del servicio de
+# prediccion van con `wrangler secret put`.
 #
 # DESPLIEGUE (una vez, desde el PC, con el dueno delante):
 #   1. GitHub (cuenta chocitagaming-art) > Settings > Developer settings >
@@ -12,19 +17,49 @@
 #   2. cd despertador
 #      npx wrangler login                      (cuenta de Cloudflare del dueno)
 #      npx wrangler secret put GITHUB_DISPATCH_TOKEN   (pegar el token)
+#      npx wrangler secret put PREDICTION_SERVICE_URL  (https://..., sin /health; la
+#                                              misma que el secreto de GitHub Actions)
 #      npx wrangler deploy
-#   3. Un solo Cron Trigger (72 disparos al dia, casi todos sin nada que lanzar).
+#   3. Dos Cron Triggers: 72 + 72 = 144 invocaciones al dia, una cada 10 min.
+#   ANTES de poner PREDICTION_SERVICE_URL, mirar en el panel de Render que no haya otro
+#   servicio gratis: son 750 h de instancia al mes para TODA la cuenta, y este despierto
+#   dia y noche gasta 744 en un mes de 31 dias. Si se pasan, Render lo para hasta el mes
+#   siguiente. Para dejar de despertarlo: `npx wrangler secret delete PREDICTION_SERVICE_URL`
+#   (los disparos siguen igual; el registro dira que falta el secreto).
+#   `git push` NO despliega esto: tras cambiar worker.js, `npx wrangler deploy`.
+#   El centinela no se despliega hasta que `queue: max` este en main (worker.js).
+#   Al desplegarlo, la hora (UTC) en DESPLEGADO, en scripts/vigilar_despertador.py,
+#   y subirlo a main: sin eso la alarma de parada no vigila nada.
+#   Los rankings de dom y mar (D1) no se despliegan hasta que R1 este en main
+#   (rankings.py lee Media y Meta por su titulo y no escribe si nada cambio).
+#   Antes de R1, el recogedor junta las dos pestanas de ufc.com y se queda con la
+#   que tenga mas filas: cada pasada de mas puede meter el Meta en `rankings`.
 #   Desplegado el 9-dic-2026 (`npx wrangler deployments list`), token mma-despertador de
-#   chocitagaming-art: caduca el 9-mar-2027. Antes, otro token y `secret put`.
+#   chocitagaming-art: caduca el 9-mar-2027. Antes, otro token y `secret put`, y la
+#   fecha nueva en CADUCA_LLAVE (scripts/vigilar_despertador.py): monitor.yml avisa
+#   14 dias antes, y tambien si el Worker lleva mas de 3 h sin lanzar el centinela
+#   o el vigilante.
 #
 # VERIFICAR EJECUTANDO, NO MIRANDO (despues del deploy):
 #   - Cada dia: `gh run list -R chocitagaming-art/mma-ingesta -w refresh-upcoming.yml`
 #     con un run event=workflow_dispatch hacia las 06:00Z y, detras,
 #     `-w refresh-previews.yml` con event=workflow_run.
+#   - Cada hora: live-sentinel.yml en punto y live-watchdog.yml al :40.
 #   - Viernes de velada desde las 16:00Z: refresh-faceoffs.yml cada 20 min y
 #     refresh-weighins.yml cada hora, event=workflow_dispatch.
+#   - Fin de semana: live-results.yml cada 20 min (sab 00:00Z a dom 08:40Z),
+#     consolidate-results.yml sab 08Z y dom 08/11/15Z, refresh-officials.yml dom
+#     09Z; refresh-bonuses.yml lun 08Z; refresh-odds.yml cada dia 12Z.
+#   - refresh-rankings.yml dom 10Z y mar 22Z (D1, ademas de su cron del miercoles).
 #   - Un fallo de dispatch sale como ejecucion fallida del cron en el panel del
 #     Worker (Logs), con el workflow y el HTTP, nunca el token.
+#   - Ping (sola-6): en Logs, una linea "ping a la predicción" cada 10 min (:00, :10,
+#     :20...) con su HTTP y sus ms. Lo bueno es HTTP 200 en menos de 1 s; de decenas de
+#     segundos, Render estaba dormido. NO pone el cron en rojo: hay que leer la linea.
+#     Contar durante un dia los HTTP 429 (Render ya se los da a GitHub) antes de dar
+#     sola-6 por hecha.
+#   - A los :10, :30 y :50 NO sale ningun workflow_dispatch: el centinela sigue siendo
+#     uno por hora, no dos.
 #
 # Pruebas: `node --test` en esta carpeta (sin red).
 
@@ -36,8 +71,10 @@ compatibility_date = "2025-09-01"
 workers_dev = false
 
 [triggers]
-# Cada 20 min; planDeDisparos() decide que toca en cada disparo.
-crons = ["*/20 * * * *"]
+# El primero, cada 20 min: planDeDisparos() decide que toca, y ademas un ping a la
+# prediccion. El segundo, SOLO ping: es CRON_PING de worker.js, caracter a caracter
+# (si difieren, se lanzaria todo dos veces; lo ata una prueba). Nunca un */10.
+crons = ["*/20 * * * *", "10,30,50 * * * *"]
 
 [observability]
 enabled = true

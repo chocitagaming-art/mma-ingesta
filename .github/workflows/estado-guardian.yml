@@ -16,7 +16,8 @@ name: Guardian del estado
 
 on:
   schedule:
-    # Al minuto 40, lejos del centinela (en punto) y del vigilante (:20).
+    # Al minuto 40. Desde diciembre de 2026 el despertador lanza el vigilante a esa
+    # misma hora; no chocan: este solo lee el panel de la web.
     - cron: "40 * * * *"
   workflow_dispatch:
 

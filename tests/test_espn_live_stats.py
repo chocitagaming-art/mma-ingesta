@@ -228,11 +228,13 @@ def test_upsert_live_fight_stats_merges_per_side_and_sticky_post(fakedb):
     assert params[7] is False  # 'in' nunca sella
 
 
-def test_upsert_live_fight_stats_null_stats_written_as_sql_null(fakedb):
+def test_upsert_live_fight_stats_null_stats_only_write_the_pause(fakedb):
+    # Without figures nothing of either fighter is written, but "pause" always
+    # is: null erases the one of the previous pass [n-20].
     conn = fakedb.Connection(lambda sql, params=None: [])
     upsert_live_fight_stats(conn, 11, "in", None, "Walkouts", 0, "-", None)
     _, params = conn.cursors[0].executed[0]
-    assert params[6] is None
+    assert params[6] == '{"pause": null}'
     assert params[7] is False
 
 
@@ -565,7 +567,7 @@ def test_insert_live_fight_stat_sample_copies_merged_row(fakedb):
     sql, params = conn.cursors[0].executed[0]
     flat = " ".join(sql.split())
     assert "INSERT INTO live_fight_stat_samples" in flat
-    assert "FROM live_fight_stats lfs" in flat
+    assert "FROM live_fight_stats WHERE fight_id = %s ) lfs" in flat
     assert "lfs.stats IS NOT NULL" in flat
     # El merge del upsert convierte NULL||NULL en '{}': tampoco es muestra.
     assert "lfs.stats <> '{}'::jsonb" in flat
@@ -594,8 +596,11 @@ def test_sample_dedup_compares_status_name_so_the_bell_is_kept(fakedb):
     insert_live_fight_stat_sample(conn, 11)
     sql, params = conn.cursors[0].executed[0]
     # Only the Postgres-only bits change; everything else runs as written.
-    lite_sql = sql.replace("'{}'::jsonb", "'{}'").replace("%s", "?")
-    assert "::" not in lite_sql and "%s" not in lite_sql
+    # These polls carry neither cards nor pause, so there is nothing to strip
+    # (that half runs in test_live_cards_and_pause_sql.py).
+    lite_sql = sql.replace("stats - ARRAY['judges', 'pause'] AS stats", "stats")
+    lite_sql = lite_sql.replace("'{}'::jsonb", "'{}'").replace("%s", "?")
+    assert "::" not in lite_sql and "%s" not in lite_sql and "ARRAY" not in lite_sql
 
     db = sqlite3.connect(":memory:")
     ticks = iter(range(1, 1000))

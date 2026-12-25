@@ -42,9 +42,13 @@ permissions:
   contents: read
   issues: write
 
+# `queue: max` desde el 14-dic-2026 (sola-2), como live-event-loop.yml, donde
+# esta el porque largo: con la cola por defecto, un dispatch de mas cancelaba a
+# la captura B que esperaba. No se puede combinar con cancel-in-progress: true.
 concurrency:
   group: capture-live-samples
   cancel-in-progress: false
+  queue: max
 
 jobs:
   capture:
@@ -63,14 +67,27 @@ jobs:
       # importa una pieza más, esto no vuelve a romperse en silencio.
       - run: pip install -r requirements-scrapers.txt
       - name: Capture samples
+        # Las entradas, por `env:` y comprobadas (el porque, en el mismo paso de
+        # live-event-loop.yml). Vacias, que es como llegan por cron, mandan los
+        # valores por defecto del script.
+        env:
+          MINUTOS: ${{ inputs.duration_minutes }}
+          SEGUNDOS: ${{ inputs.interval_seconds }}
+          FECHAS: ${{ inputs.dates }}
         run: |
-          ARGS="--out samples"
-          if [ "${{ github.event_name }}" != "schedule" ]; then
-            if [ -n "${{ inputs.duration_minutes || '' }}" ]; then ARGS="$ARGS --duration-minutes ${{ inputs.duration_minutes }}"; fi
-            if [ -n "${{ inputs.interval_seconds || '' }}" ]; then ARGS="$ARGS --interval-seconds ${{ inputs.interval_seconds }}"; fi
-            if [ -n "${{ inputs.dates || '' }}" ]; then ARGS="$ARGS --dates ${{ inputs.dates }}"; fi
+          if ! [[ "$MINUTOS" =~ ^[0-9]*$ && "$SEGUNDOS" =~ ^[0-9]*$ ]]; then
+            echo "::error::duration_minutes e interval_seconds tienen que ser numeros enteros."
+            exit 1
           fi
-          python -m scripts.capture_live_samples $ARGS
+          if ! [[ "$FECHAS" =~ ^([0-9]{8}(-[0-9]{8})?)?$ ]]; then
+            echo "::error::dates tiene que ser YYYYMMDD o YYYYMMDD-YYYYMMDD."
+            exit 1
+          fi
+          ARGS=(--out samples)
+          if [ -n "$MINUTOS" ]; then ARGS+=(--duration-minutes "$MINUTOS"); fi
+          if [ -n "$SEGUNDOS" ]; then ARGS+=(--interval-seconds "$SEGUNDOS"); fi
+          if [ -n "$FECHAS" ]; then ARGS+=(--dates "$FECHAS"); fi
+          python -m scripts.capture_live_samples "${ARGS[@]}"
       - name: Upload samples artifact
         if: always()
         uses: actions/upload-artifact@v4

@@ -30,8 +30,9 @@ Idempotent: results only fill where method is still NULL — or still one of the
 PROVISIONAL codes the ESPN live updater writes on fight night
 (espn_live_results.ESPN_PROVISIONAL_METHODS): ufcstats is the better source,
 so its detailed method ('U-DEC', 'KO/TKO - Punches', ...) upgrades the generic
-ESPN one, never the other way around. Stats upsert ON CONFLICT. Wired as the
-last step of refresh_upcoming.py, so every daily refresh fully ingests whatever
+ESPN one, never the other way around. One more case is read again: a no-contest
+method stored WITH a winner, which is a contradiction and not a result [n-17].
+Stats upsert ON CONFLICT. Wired as the last step of refresh_upcoming.py, so every daily refresh fully ingests whatever
 just finished — that's how just-completed events get their strike stats without
 the historical re-import.
 
@@ -53,6 +54,7 @@ import sys
 
 import psycopg2
 from collections import Counter
+from datetime import date, datetime, timezone
 
 from .backfill_event_fights import EVENTS_INDEX_URL, _distinctive_name_overlap
 from .config import get_settings
@@ -108,6 +110,13 @@ UFCSTATS_EVENTS_URL = "http://ufcstats.com/statistics/events/completed"
 # can't re-qualify forever and grow the cron's work without limit.
 BACKFILL_WINDOW_DAYS = 60
 
+# How old an event must be before a no contest on UFCStats may ERASE a stored
+# winner [n-17]. Erasing is final: a no contest without a winner counts as
+# settled and is never read again. UFCStats edits its pages for hours after a
+# card (fight 21843 was a 'CNC' that night and a submission in the morning), so
+# until then the contradiction is only asked about again.
+NO_CONTEST_SETTLE_DAYS = 3
+
 
 def _is_decision(method: str | None) -> bool:
     """Whether a stored/scraped method means the fight went to the judges.
@@ -119,13 +128,34 @@ def _is_decision(method: str | None) -> bool:
     return method is not None and "dec" in method.lower()
 
 
+def _is_no_contest(method: str | None) -> bool:
+    """Whether a method says the fight had no result: CNC, NC, Overturned*.
+
+    Same rule as isNoContestMethod in mma-app (src/lib/fight-result.ts).
+    """
+    key = (method or "").strip().lower()
+    return key in ("cnc", "nc") or key.startswith("overturn")
+
+
+def _no_contest_with_winner_sql(table: str) -> str:
+    """SQL twin of _Bout.no_contest_with_winner, for ``table``'s columns.
+
+    No LIKE on purpose: its per-cent sign would be a psycopg2 parameter marker.
+    """
+    return (
+        f"({table}.winner_id IS NOT NULL"
+        f" AND (UPPER({table}.method) IN ('CNC', 'NC')"
+        f" OR SUBSTR(UPPER({table}.method), 1, 8) = 'OVERTURN'))"
+    )
+
+
 class _Bout:
     __slots__ = (
         "id", "red_id", "blue_id", "red_name", "blue_name", "method",
         "has_stats", "has_round_stats",
         "referee", "has_scorecards", "red_source_id", "blue_source_id",
         "red_alt_name", "blue_alt_name", "red_nickname", "blue_nickname",
-        "bout_label",
+        "bout_label", "winner_id",
     )
 
     def __init__(
@@ -133,7 +163,7 @@ class _Bout:
         has_stats=False, has_round_stats=False,
         referee=None, has_scorecards=False, red_source_id=None, blue_source_id=None,
         red_alt_name=None, blue_alt_name=None, red_nickname=None, blue_nickname=None,
-        bout_label=None,
+        bout_label=None, winner_id=None,
     ):
         self.id = id
         self.red_id = red_id
@@ -161,6 +191,7 @@ class _Bout:
         self.blue_nickname = blue_nickname or None
         # fights.bout_label (migration 036); None when not read [codex-c6].
         self.bout_label = bout_label
+        self.winner_id = winner_id
 
     def _names(self, corner: str) -> tuple[str, ...]:
         """Every non-empty name this corner answers to, primary first.
@@ -202,8 +233,20 @@ class _Bout:
 
     def needs_result(self) -> bool:
         """No result yet, or only the PROVISIONAL one the ESPN live updater
-        wrote on fight night — ufcstats detail upgrades that."""
-        return self.method is None or self.method in ESPN_PROVISIONAL_METHODS
+        wrote on fight night — ufcstats detail upgrades that — or a no contest
+        that has a winner, which is not a result at all [n-17]."""
+        return (
+            self.method is None
+            or self.method in ESPN_PROVISIONAL_METHODS
+            or self.no_contest_with_winner()
+        )
+
+    def no_contest_with_winner(self) -> bool:
+        """The contradiction of fight 21843 [n-17]: UFCStats listed it as 'CNC'
+        for a few hours and then corrected it to 'SUB - Kimura', but 'CNC'
+        counted as settled and stayed. A real no contest has no winner and IS
+        settled."""
+        return self.winner_id is not None and _is_no_contest(self.method)
 
     def needs_officials(self, method: str | None = None) -> bool:
         """Referee still missing, or a decision without its judges' scorecards.
@@ -314,6 +357,13 @@ def events_needing_results_sql(
     event every day — bounded by the 60-day window in cron mode, unbounded in
     ``historico``, which is run by hand in batches anyway.
 
+    AND A FIFTH ONE, 12-dic-2026 [n-17]: a no-contest method WITH a winner
+    (fight 21843, 'CNC' while UFCStats was still editing the page) had every
+    branch satisfied, so its event never came back. It gets its own branch. No
+    churn from it: 1 such row among the 35 'CNC' ones that day, and if UFCStats
+    never resolves it the cost is one event page and one fight page per pass
+    until the 60-day window closes. Real no contests (winner NULL) do not match.
+
     ``historico`` drops the source and window filters for a MANUAL batch rescue
     (see the CLI). The daily cron keeps both: the window exists so a bout that
     can never be matched can't re-qualify forever and grow the cron without
@@ -351,6 +401,8 @@ def events_needing_results_sql(
               AND fi.status IS DISTINCT FROM 'cancelled'
               AND (
                 fi.method IS NULL
+                -- a no contest that has a winner is a contradiction [n-17]
+                OR {_no_contest_with_winner_sql("fi")}
                 -- a real bout has 2 fighters -> needs both stat rows
                 OR (SELECT COUNT(*) FROM fight_stats fs WHERE fs.fight_id = fi.id) < 2
                 -- ... and both fighters' per-round rows (migration 012 / BE4)
@@ -428,7 +480,7 @@ def _get_bouts(connection, event_id: int, with_label: bool = False) -> list[_Bou
                            WHERE sc.fight_id = fi.id) AS has_scorecards,
                    red.source_id, blue.source_id,
                    fi.fighter_red_name, fi.fighter_blue_name,
-                   red.nickname, blue.nickname{label_col}
+                   red.nickname, blue.nickname, fi.winner_id{label_col}
             FROM fights fi
             LEFT JOIN fighters red ON red.id = fi.fighter_red_id
             LEFT JOIN fighters blue ON blue.id = fi.fighter_blue_id
@@ -440,7 +492,7 @@ def _get_bouts(connection, event_id: int, with_label: bool = False) -> list[_Bou
             _Bout(
                 int(r[0]), r[1], r[2], r[3], r[4], r[5], bool(r[6]), bool(r[7]),
                 r[8], bool(r[9]), r[10], r[11], r[12], r[13], r[14], r[15],
-                r[16] if with_label else None,
+                r[17] if with_label else None, winner_id=r[16],
             )
             for r in cursor.fetchall()
         ]
@@ -558,7 +610,18 @@ def _winner_name_from_soup(soup) -> str | None:
         clean_text(a.get_text(" ", strip=True)) or ""
         for a in soup.select(".b-fight-details__person-name a[href*='/fighter-details/']")
     ]
-    statuses = [
+    statuses = _person_statuses(soup)
+    if len(names) >= 2 and len(statuses) >= 2:
+        if statuses[0] == "w":
+            return names[0]
+        if statuses[1] == "w":
+            return names[1]
+    return None
+
+
+def _person_statuses(soup) -> list[str]:
+    """The non-empty per-fighter flags of a fight page ('w', 'l', 'd', 'nc')."""
+    return [
         s
         for s in (
             (clean_text(n.get_text(" ", strip=True)) or "").lower()
@@ -566,12 +629,6 @@ def _winner_name_from_soup(soup) -> str | None:
         )
         if s
     ]
-    if len(names) >= 2 and len(statuses) >= 2:
-        if statuses[0] == "w":
-            return names[0]
-        if statuses[1] == "w":
-            return names[1]
-    return None
 
 
 def _winner_id_for(bout: _Bout, winner_name: str | None) -> int | None:
@@ -616,7 +673,7 @@ def _match_fight(bout: _Bout, fights: list[FightPageRecord]) -> FightPageRecord 
 
 def _fill_event(
     connection, client, settings, event_id, bouts, detail_url, counts, dry_run,
-    label_reason: bool = False,
+    label_reason: bool = False, event_date: date | None = None,
 ):
     page = client.fetch(detail_url)
     fights = parse_event_fights(page.soup, settings)
@@ -647,7 +704,11 @@ def _fill_event(
         _fill_bout_label(connection, bout, fight_page.soup, counts, dry_run, has_label_column)
         # Only fill a result when ufcstats actually has a method; writing NULL over
         # NULL is a no-op that re-qualifies the bout forever and inflates the count.
-        if needs_result and fight.method is not None:
+        if bout.no_contest_with_winner():
+            _resolve_no_contest_with_winner(
+                connection, bout, fight, fight_page.soup, counts, dry_run, event_date
+            )
+        elif needs_result and fight.method is not None:
             winner_name = _winner_name_from_soup(fight_page.soup)
             winner_id = _winner_id_for(bout, winner_name)
             LOGGER.info(
@@ -704,6 +765,75 @@ def _fill_event(
         # ufc.com bouts, zero extra fetches).
         if bout.needs_officials(fight.method):
             _fill_officials(connection, bout, fight_page.soup, counts, dry_run)
+
+
+def _no_contest_is_final(event_date: date | None) -> bool:
+    """Whether UFCStats has had time to correct a temporary no contest.
+
+    An unknown date is never old enough: the safe side is keeping the winner.
+    """
+    if event_date is None:
+        return False
+    return (datetime.now(timezone.utc).date() - event_date).days >= NO_CONTEST_SETTLE_DAYS
+
+
+def _resolve_no_contest_with_winner(
+    connection, bout: _Bout, fight: FightPageRecord, fight_page_soup, counts, dry_run,
+    event_date: date | None,
+) -> None:
+    """Second read of a bout stored as a no contest WITH a winner [n-17].
+
+    Writes only when UFCStats settles the contradiction itself:
+      - a real method and a winner -> the whole result is replaced;
+      - a no-contest method AND both fighters flagged NC, on an event at least
+        NO_CONTEST_SETTLE_DAYS old -> the stale winner is cleared. This one
+        cannot be undone, so it asks for all three: a page that failed to parse
+        has no flags, one still being edited may be a temporary CNC, and a real
+        method next to NC flags is UFCStats contradicting itself.
+    Anything else (still CNC with a W/L, unreadable flags, no method, too fresh)
+    leaves the row alone, so the next pass inside the window asks again.
+    """
+    winner_id = _winner_id_for(bout, _winner_name_from_soup(fight_page_soup))
+    if (
+        _is_no_contest(fight.method)
+        and _person_statuses(fight_page_soup) == ["nc", "nc"]
+        and _no_contest_is_final(event_date)
+    ):
+        outcome, method, winner_id = "no_contest_winner_cleared", fight.method, None
+    elif fight.method and not _is_no_contest(fight.method) and winner_id is not None:
+        outcome, method = "no_contest_winner_fixed", fight.method
+    else:
+        counts["no_contest_winner_left"] += 1
+        LOGGER.warning(
+            "  %s vs %s is %s with a winner and ufcstats does not settle it (method=%s)",
+            bout.red_name, bout.blue_name, bout.method, fight.method,
+        )
+        return
+    LOGGER.info(
+        "  %s vs %s: %s with a winner -> winner id=%s method=%s round=%s time=%s",
+        bout.red_name, bout.blue_name, bout.method,
+        winner_id, method, fight.end_round, fight.end_time,
+    )
+    if not dry_run:
+        with connection.cursor() as cursor:
+            # The guard re-checks the contradiction: a row that was fixed after
+            # it was read is never overwritten. winner_id has no COALESCE here,
+            # because clearing it is one of the two outcomes.
+            cursor.execute(
+                f"""
+                UPDATE fights
+                SET winner_id = %s,
+                    method = %s,
+                    end_round = COALESCE(%s, end_round),
+                    end_time = COALESCE(%s, end_time)
+                WHERE id = %s AND {_no_contest_with_winner_sql("fights")}
+                """,
+                (winner_id, method, fight.end_round, fight.end_time, bout.id),
+            )
+            if not cursor.rowcount:
+                return
+    counts[outcome] += 1
+    counts["bouts_filled"] += 1
 
 
 def _fill_scheduled_rounds(connection, bout, fight_page_soup, counts, dry_run) -> None:
@@ -915,7 +1045,7 @@ def backfill(
                 try:
                     _fill_event(
                         connection, client, settings, event_id, bouts, detail_url,
-                        counts, dry_run, label_reason=with_label,
+                        counts, dry_run, label_reason=with_label, event_date=event_date,
                     )
                     if not dry_run:
                         connection.commit()
@@ -977,6 +1107,8 @@ def main() -> None:
         # [b-rotulo-titulo]: bout_label_sin_columna > 0 means migration 036
         # is not applied yet.
         "bout_labels_written", "bout_label_sin_columna", "title_flags_from_ufcstats",
+        # [n-17]: bouts stored as a no contest with a winner, and what happened.
+        "no_contest_winner_fixed", "no_contest_winner_cleared", "no_contest_winner_left",
     ]
     print(json.dumps({k: counts.get(k, 0) for k in keys}, indent=2))
 

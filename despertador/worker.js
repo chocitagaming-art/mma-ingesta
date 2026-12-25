@@ -1,5 +1,6 @@
-// Despertador: a Cloudflare Worker with a Cron Trigger that wakes up three
-// GitHub Actions workflows of this repo on time, via workflow_dispatch.
+// Despertador: a Cloudflare Worker with a Cron Trigger that wakes up the GitHub
+// Actions workflows of this repo that must run on time, via workflow_dispatch.
+// It also keeps the prediction service awake (see THE PING).
 //
 // WHY: GitHub's scheduler serves our crons when it wants. refresh-upcoming.yml
 // (cron 06:00Z) has arrived 7 to 13 h late every day since November, and some
@@ -12,29 +13,74 @@
 //                           follows it by workflow_run, so it needs no dispatch.
 //   - refresh-faceoffs.yml  every 20 min from Friday 16:00Z to Saturday 04:00Z.
 //   - refresh-weighins.yml  every hour in that same window.
-// All three accept a dispatch without inputs and then behave like their cron.
-// All three have `concurrency` with cancel-in-progress: false, so a late GitHub
-// cron on top of a dispatch is one more idempotent pass. ACCEPTED (Codex,
-// 9-dic): GitHub keeps ONE pending run per group, so a manual refresh-upcoming
-// with `forzar_evento` that is still PENDING behind a running pass can be
-// replaced by a later automatic one. That run shows as "cancelled" in
+//   Since 14-dic-2026 (sola-1), at the hours of their own GitHub crons:
+//   - live-results.yml      every 20 min from Saturday 00:00Z to Sunday 08:40Z.
+//   - consolidate-results.yml  Saturday 08:00Z; Sunday 08:00, 11:00, 15:00Z.
+//   - refresh-officials.yml Sunday 09:00Z. Dispatched it looks back 30 days, not
+//                           the 60 of its cron, which still runs, late.
+//   - refresh-bonuses.yml   Monday 08:00Z.
+//   - refresh-odds.yml      every day 12:00Z.
+//   Since 15-dic-2026 (D1), on top of its own Wednesday 14:00Z cron:
+//   - refresh-rankings.yml  Sunday 10:00Z (the morning after the card) and
+//                           Tuesday 22:00Z. ufc.com updates its rankings
+//                           between cards, not on a fixed day. A pass only
+//                           replaces that day's snapshot, and the scraper's
+//                           guard keeps the last good one if the page comes
+//                           back cropped.
+//                           DEPLOY ONLY AFTER R1 IS IN MAIN: before R1 the
+//                           scraper merges ufc.com's Meta and Media tabs and
+//                           keeps whichever has more rows, so every extra pass
+//                           could load the Meta ranking into `rankings`.
+//   Since 14-dic-2026 (sola-2), every hour of every day:
+//   - live-sentinel.yml     at :00. It reads the DB and decides by itself: no
+//                           card within 5 h, it ends green in seconds.
+//   - live-watchdog.yml     at :40, never in the sentinel's slot. A card that has
+//                           just started has no live samples yet: the watchdog
+//                           itself allows for that, whatever the minute.
+// They all accept a dispatch without inputs, and have `concurrency` with
+// cancel-in-progress: false, so a late GitHub cron on top of a dispatch is one
+// more idempotent pass. ACCEPTED (Codex, 9-dic): they keep GitHub's default of
+// ONE pending run per group, so a manual refresh-upcoming with `forzar_evento`
+// that is still PENDING behind a running pass can be replaced by a later
+// automatic one. That run shows as "cancelled" in
 // `gh run list -w refresh-upcoming.yml`: if so, launch the manual one again
 // once the group is idle. Never launch a forced one around 06:00Z.
 //
-// NOT THE SENTINEL (yet): waking live-sentinel.yml every hour was the first
-// design (a0e8711). Codex (9-dic-2026) pointed at a race that already exists
-// with GitHub's own cron: the sentinel counts the live runs and dispatches the
-// loop in two separate steps, so a relay queued in between can be displaced
-// (the 11-jul-2026 trap). Waking it 24 times a day multiplies that window, so
-// it stays out until that race is closed (B90 territory). Until then, on fight
-// night the sentinel is launched by hand if none is running (OPERACIONES §5).
-// The Worker NEVER dispatches live-event-loop.yml or capture-live-samples.yml.
+// THE SENTINEL WAS VETOED UNTIL 14-DIC-2026. It counts the live runs and then
+// dispatches the loop, in two separate steps. With GitHub's default queue of one,
+// a relay queued in between was CANCELLED (the 11-jul-2026 trap), and waking the
+// sentinel 24 times a day multiplied that window (Codex, 9-dic-2026). Since that
+// day the loop and the capture have `queue: max`: an extra dispatch waits in line
+// and the race costs, at worst, a spare loop. DO NOT deploy the sentinel here
+// against a main without that `queue: max`.
+// While one sentinel sleeps, the hourly ones replace each other in its queue and
+// show as "cancelled". Normal: notify-on-failure.yml does not report those.
 //
-// SECRET: GITHUB_DISPATCH_TOKEN, a fine-grained token limited to the
-// mma-ingesta repo with "Actions: read and write" and nothing else, stored with
-// `wrangler secret put GITHUB_DISPATCH_TOKEN`. Never in this file or in
-// wrangler.toml (this repo is public). Logs never carry GitHub's error body or
-// an exception message: only the workflow, the HTTP status and a fixed category.
+// The Worker does NOT compute when a card starts and NEVER dispatches
+// live-event-loop.yml or capture-live-samples.yml: that is the sentinel's job.
+//
+// THE PING (sola-6, dic-2026). The prediction service lives on Render's free
+// plan, which sleeps after 15 min without visits and takes ~55 s to wake up: the
+// first person to ask for a prediction got nothing. GitHub's keep-alive asks for
+// a pass every 10 min and gets one every 1-4 h. So this Worker does one GET to
+// /health every 10 min, from two crons:
+//   - "*/20 * * * *"      the dispatches above, plus a ping.
+//   - "10,30,50 * * * *"  (CRON_PING) a ping and NOTHING else. planDeDisparos
+//                         assumes three slots per hour: with a plain */10 every
+//                         workflow would be dispatched twice.
+// Plain /health, never ?deep=true: that one queries Neon, keeps it awake and ate
+// its quota in August. A failed ping is only logged: it does not stop, delay or
+// redden the dispatches. Render has answered 429 to GitHub; whether it does so to
+// Cloudflare is what the HTTP and the ms of each log line are for.
+//
+// SECRETS, both stored with `wrangler secret put <NAME>`:
+//   - GITHUB_DISPATCH_TOKEN, a fine-grained token limited to the mma-ingesta repo
+//     with "Actions: read and write" and nothing else.
+//   - PREDICTION_SERVICE_URL, the https address of the prediction service, without
+//     /health. Without it there is no ping, and the dispatches go out as usual.
+// Never in this file or in wrangler.toml (this repo is public). Logs never carry
+// a response body, an exception message or the service's address: only the
+// workflow or "ping", the HTTP status, the ms and a fixed category.
 //
 // Deploy and verification steps are at the top of wrangler.toml.
 
@@ -46,17 +92,52 @@ export const USER_AGENT = "MMAStatusBot/1.0 (+https://mmastatus.app)";
 const CARTELERA = "refresh-upcoming.yml";
 const CAREOS = "refresh-faceoffs.yml";
 const PESAJES = "refresh-weighins.yml";
+const RESULTADOS = "live-results.yml";
+const CONSOLIDAR = "consolidate-results.yml";
+const ARBITROS = "refresh-officials.yml";
+const BONUS = "refresh-bonuses.yml";
+const CUOTAS = "refresh-odds.yml";
+const RANKINGS = "refresh-rankings.yml";
+const CENTINELA = "live-sentinel.yml";
+const VIGILANTE = "live-watchdog.yml";
 
 // Whitelist: dispararWorkflow refuses anything that is not here.
-export const PERMITIDOS = Object.freeze([CARTELERA, CAREOS, PESAJES]);
+export const PERMITIDOS = Object.freeze([
+  CENTINELA, VIGILANTE,
+  CARTELERA, CAREOS, PESAJES, RESULTADOS, CONSOLIDAR, ARBITROS, BONUS, CUOTAS,
+  RANKINGS,
+]);
 
+const DOMINGO = 0;
+const LUNES = 1;
+const MARTES = 2;
 const VIERNES = 5;
 const SABADO = 6;
 const INICIO_VENTANA_VIERNES = 16; // Friday 16:00Z, inclusive
 const FIN_VENTANA_SABADO = 4; // Saturday 04:00Z, exclusive
+const FIN_RESULTADOS_DOMINGO = 9; // Sunday 09:00Z, exclusive
 const HORA_CARTELERA = 6; // the 06:00Z slot, like refresh-upcoming's own cron
+const HORA_CUOTAS = 12;
+
+// Weekly tasks, once each in the first slot of the hour: [workflow, day, hour UTC].
+const SEMANALES = [
+  [CONSOLIDAR, SABADO, 8], // Friday-night cards
+  [CONSOLIDAR, DOMINGO, 8],
+  [CONSOLIDAR, DOMINGO, 11],
+  [CONSOLIDAR, DOMINGO, 15],
+  [ARBITROS, DOMINGO, 9],
+  [BONUS, LUNES, 8],
+  [RANKINGS, DOMINGO, 10], // the morning after the card
+  [RANKINGS, MARTES, 22], // Tuesday night; Wednesday 14:00Z is its own cron
+];
 
 const TIMEOUT_MS = 15_000;
+
+// The ping-only cron. It must match wrangler.toml CHARACTER BY CHARACTER:
+// Cloudflare hands it back as written in controller.cron (a test ties them).
+export const CRON_PING = "10,30,50 * * * *";
+// Render's free plan takes ~55 s to wake up: wait longer than that.
+export const PING_TIMEOUT_MS = 75_000;
 
 /** True inside the fight-week window: Friday 16:00Z to Saturday 04:00Z. */
 function enVentanaDeVelada(fecha) {
@@ -68,8 +149,14 @@ function enVentanaDeVelada(fecha) {
   );
 }
 
+/** True in live-results' window: Saturday 00:00Z to Sunday 08:59Z. */
+function enVentanaDeResultados(fecha) {
+  const dia = fecha.getUTCDay();
+  return dia === SABADO || (dia === DOMINGO && fecha.getUTCHours() < FIN_RESULTADOS_DOMINGO);
+}
+
 /**
- * Pure: which workflows to dispatch at this instant. The cron fires every
+ * Pure: which workflows to dispatch at this instant. Its cron fires every
  * 20 min, so "the first slot of the hour" is minute 0-19 (it tolerates a
  * trigger that arrives a few seconds late).
  * @param {Date} fecha
@@ -77,11 +164,22 @@ function enVentanaDeVelada(fecha) {
  */
 export function planDeDisparos(fecha) {
   const primeraDeLaHora = fecha.getUTCMinutes() < 20;
+  const dia = fecha.getUTCDay();
+  const hora = fecha.getUTCHours();
   const plan = [];
-  if (primeraDeLaHora && fecha.getUTCHours() === HORA_CARTELERA) plan.push(CARTELERA);
+  if (primeraDeLaHora) plan.push(CENTINELA);
+  if (fecha.getUTCMinutes() >= 40) plan.push(VIGILANTE);
+  if (primeraDeLaHora && hora === HORA_CARTELERA) plan.push(CARTELERA);
   if (enVentanaDeVelada(fecha)) {
     plan.push(CAREOS);
     if (primeraDeLaHora) plan.push(PESAJES);
+  }
+  if (enVentanaDeResultados(fecha)) plan.push(RESULTADOS);
+  if (primeraDeLaHora) {
+    for (const [workflow, d, h] of SEMANALES) {
+      if (d === dia && h === hora) plan.push(workflow);
+    }
+    if (hora === HORA_CUOTAS) plan.push(CUOTAS);
   }
   return plan;
 }
@@ -126,7 +224,12 @@ export async function despertar(fecha, env, fetchFn, log = console) {
   const plan = planDeDisparos(fecha);
   if (plan.length === 0) return [];
 
-  const token = env && env.GITHUB_DISPATCH_TOKEN;
+  // A secret pasted through PowerShell (Get-Clipboard | wrangler secret put)
+  // arrived with a UTF-8 BOM in front, and GitHub answered 401 to every
+  // dispatch (x-i11, 11-dic). Strip it and any stray whitespace or newline.
+  const token = env && typeof env.GITHUB_DISPATCH_TOKEN === "string"
+    ? env.GITHUB_DISPATCH_TOKEN.replace(/^﻿+/, "").trim()
+    : "";
   if (!token) {
     log.error(`despertador: falta el secreto GITHUB_DISPATCH_TOKEN; no se lanza ${plan.join(", ")}`);
     return plan.map((workflow) => ({ workflow, ok: false, error: "sin token" }));
@@ -157,10 +260,84 @@ export async function despertarOFallar(fecha, env, fetchFn, log = console) {
   return resultados;
 }
 
+/**
+ * Pure: the /health address of the prediction service, "" without a secret, or
+ * null if it is not a plain https address. Same cleaning as the token: a BOM or
+ * a newline pasted with the secret must not break it.
+ */
+function urlDeSalud(env) {
+  const limpia = env && typeof env.PREDICTION_SERVICE_URL === "string"
+    ? env.PREDICTION_SERVICE_URL.trim().replace(/^\uFEFF+/, "").trim()
+    : "";
+  if (!limpia) return "";
+  try {
+    const url = new URL(limpia);
+    // A query would travel to /health, and ?deep=true wakes Neon up.
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) return null;
+    return `${url.origin}${url.pathname.replace(/\/+$/, "")}/health`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * ONE GET to the prediction service's /health, so that Render does not put it to
+ * sleep. Never throws: returns {ok, status?, ms?, error?}. `error` is a fixed
+ * category, and the log line carries the HTTP status and the milliseconds, never
+ * the address, the body or an exception message. No retry: the next ping is
+ * 10 min away.
+ */
+export async function pingPrediccion(env, fetchFn, log = console) {
+  const url = urlDeSalud(env);
+  if (!url) {
+    log.error(url === ""
+      ? "despertador: falta el secreto PREDICTION_SERVICE_URL; no hay ping a la predicción"
+      : "despertador: PREDICTION_SERVICE_URL no es una dirección https válida; no hay ping a la predicción");
+    return { ok: false, error: url === "" ? "sin URL" : "URL no válida" };
+  }
+
+  const inicio = Date.now();
+  try {
+    const respuesta = await fetchFn(url, {
+      method: "GET",
+      headers: { "User-Agent": USER_AGENT },
+      redirect: "manual", // never follow it to another host
+      signal: AbortSignal.timeout(PING_TIMEOUT_MS),
+    });
+    const ms = Date.now() - inicio;
+    const { status } = respuesta;
+    // The body is not read: cancel it, or the connection stays open.
+    try {
+      await respuesta.body?.cancel();
+    } catch {
+      // The status is already known: this changes nothing.
+    }
+    if (status === 200) {
+      log.log(`despertador: ping a la predicción: HTTP 200 en ${ms} ms`);
+      return { ok: true, status, ms };
+    }
+    const error = status >= 300 && status < 400 ? "redirección" : "respuesta inesperada";
+    log.error(`despertador: FALLO del ping a la predicción: ${error}, HTTP ${status} en ${ms} ms`);
+    return { ok: false, status, ms, error };
+  } catch (e) {
+    const ms = Date.now() - inicio;
+    const tiempo = e && (e.name === "TimeoutError" || e.name === "AbortError");
+    const error = tiempo ? "sin respuesta a tiempo" : "fallo de red";
+    log.error(`despertador: FALLO del ping a la predicción: ${error} tras ${ms} ms`);
+    return { ok: false, ms, error };
+  }
+}
+
 export default {
   async scheduled(controller, env, ctx) {
     // Workers can throw "Illegal invocation" on a detached `fetch`: wrap it.
     const fetchFn = (url, init) => fetch(url, init);
-    ctx.waitUntil(despertarOFallar(new Date(controller.scheduledTime), env, fetchFn));
+    // The ping-only cron falls on minutes where planDeDisparos would repeat the
+    // dispatches of the */20 one: it must never get there.
+    if (controller.cron !== CRON_PING) {
+      ctx.waitUntil(despertarOFallar(new Date(controller.scheduledTime), env, fetchFn));
+    }
+    // Apart, so that a cold Render neither delays the dispatches nor reddens them.
+    ctx.waitUntil(pingPrediccion(env, fetchFn));
   },
 };

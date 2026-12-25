@@ -1,4 +1,7 @@
 name: Watchdog del directo
+# Los ensayos, marcados en el titulo: es lo unico por lo que notify-on-failure.yml
+# puede distinguirlos (los inputs no le llegan) y no abrir ni cerrar avisos.
+run-name: ${{ inputs.dry_run && '[ENSAYO] Watchdog del directo' || 'Watchdog del directo' }}
 
 # LA TERCERA RED, y la unica que se entera de un fallo MIENTRAS pasa.
 #
@@ -11,8 +14,9 @@ name: Watchdog del directo
 #
 # Por eso este no vigila procesos, vigila que el BUCLE ESTE VIVO Y GRABANDO. La
 # pregunta se contesta igual si el bucle nunca se lanzo, si murio por timeout a
-# mitad del estelar o si un dispatch de mas lo cancelo, que son los tres modos
-# de fallo que han pasado de verdad.
+# mitad del estelar o si un dispatch de mas lo cancelo (ya no puede: el bucle
+# lleva `queue: max` desde el 14-dic-2026), que son los tres modos de fallo que
+# han pasado de verdad.
 #
 # HASTA EL 17-AGO-2026 LA PREGUNTA ERA SOLO "¿entran muestras en 45 min?", Y ERA
 # INSUFICIENTE: las muestras las escribe tambien el cron de respaldo
@@ -29,6 +33,14 @@ name: Watchdog del directo
 # POR QUE AL MINUTO 20: para no coincidir con el centinela (en punto). Si los
 # dos miraran a la vez, el guard anti-duplicado del watchdog podria no ver aun
 # el run que el centinela acaba de encolar.
+#
+# DESDE DICIEMBRE DE 2026 LO LANZA EL DESPERTADOR AL :40 DE CADA HORA
+# (despertador/worker.js, sola-2), porque GitHub sirve este cron pocas veces al
+# dia; el cron se queda de respaldo. Las primeras muestras llegan hasta 17 min
+# despues del ancla (medido en 14 veladas): mirar antes daba un CAIDO falso, que
+# no relanza nada pero manda un correo. Lo evita GRACIA_DE_ARRANQUE_MINUTOS, en
+# scripts/live_watchdog.py, y no el minuto: este cron sigue pasando al :20 y hay
+# veladas que empiezan a y media.
 
 on:
   schedule:
@@ -56,6 +68,8 @@ permissions:
   contents: read
 
 concurrency:
+  # Cola de uno A PROPOSITO, sin `queue: max`: dos vigilantes esperando no
+  # aportan nada, el ultimo mira lo mismo que miraria el primero.
   group: live-watchdog
   cancel-in-progress: false
 
@@ -83,6 +97,15 @@ jobs:
           SIMULAR: ${{ inputs.simular_estado }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
+          # Un estado fingido mal escrito se saltaba los guards y el ensayo salia
+          # verde sin probar nada. Fuera de un ensayo ni se mira.
+          if [ -n "$SIMULAR" ] && [ "$DRY_RUN" = "true" ]; then
+            case "$SIMULAR" in
+              CAIDO|OK|TERMINADA|SIN_VELADA) ;;
+              *) echo "::error::simular_estado solo admite CAIDO, OK, TERMINADA o SIN_VELADA."; exit 1 ;;
+            esac
+          fi
+
           DIAG=$(python -m scripts.live_watchdog --json)
           echo "$DIAG"
           ESTADO=$(echo "$DIAG" | jq -r '.estado')
@@ -111,11 +134,12 @@ jobs:
           echo "$DIAG" | jq -r '.veladas[] | "- **\(.nombre)** (id \(.event_id)): `\(.estado)` — latido hace \(.latido_min // "nunca") min · \(.muestras_recientes) muestras en 45 min, \(.combates_resueltos)/\(.combates_activos) resueltos"' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Ya hay un bucle corriendo?
-        # MISMO guard que live-sentinel.yml, y por el mismo motivo: GitHub solo
-        # mantiene UN run pendiente por grupo de concurrency, asi que un
-        # dispatch de mas no se encola — CANCELA el relevo que esperaba. Es
-        # exactamente el fallo del 11-jul-2026, y aqui el riesgo es mayor
-        # porque el watchdog corre cada hora DURANTE la velada.
+        # MISMO guard que live-sentinel.yml. Hasta el 14-dic-2026 el grupo del
+        # bucle guardaba UN solo run pendiente, asi que un dispatch de mas
+        # CANCELABA el relevo que esperaba: el fallo del 11-jul-2026. Con
+        # `queue: max` ya solo se pone a la cola, pero el watchdog corre cada
+        # hora DURANTE la velada: sin este recuento apilaria un bucle de 120 min
+        # por pasada, todos para despues del estelar.
         #
         # `.status != "completed"` Y NO `== "in_progress" or == "queued"`, que
         # es lo que ponia hasta el 16-ago-2026. El relevo que la concurrency
@@ -129,8 +153,8 @@ jobs:
         # A=31908915442 en curso y B=31908916644, que estuvo 3h36 en 'pending'
         # (creado 21:15:06Z, arranco 00:51:28Z). Se salvo por contar 1 y no 0.
         # Si el watchdog llega cuando A ya ha muerto y B sigue pendiente,
-        # cuenta cero, rescata, y ese disparo de mas EXPULSA a B: el 11-jul
-        # otra vez, con la velada ya empezada.
+        # cuenta cero, rescata, y ese disparo de mas EXPULSABA a B (antes de
+        # `queue: max`): el 11-jul otra vez, con la velada ya empezada.
         # Los cancelled/skipped no cuelan como vivos: llevan status
         # 'completed' y la palabra en `.conclusion` (comprobado con los tres
         # runs cancelados del 11-jul: 29168815058, 29168817072, 29166590537).
@@ -173,11 +197,11 @@ jobs:
         # EL RESCATE TAMBIEN DISPARA LA CAPTURA, asi que tambien tiene que
         # mirar antes. Hasta el 16-ago-2026 no lo hacia: comprobaba los bucles
         # y disparaba las dos cosas a ciegas. Y `capture-live-samples.yml`
-        # tiene su PROPIO grupo de concurrency (lineas 34-36 de ese fichero,
-        # `cancel-in-progress: false`), con la misma regla del unico pendiente.
+        # tiene su PROPIO grupo de concurrency, que hasta el 14-dic-2026 tenia la
+        # misma regla del unico pendiente (hoy, `queue: max`).
         # El centinela deja siempre captura A en curso + captura B en cola
         # (su paso "Lanzar la captura cruda"), asi que el disparo extra del rescate
-        # EXPULSA a la B. La noche del UFC 330 esas dos eran A=31908917812 y
+        # EXPULSABA a la B. La noche del UFC 330 esas dos eran A=31908917812 y
         # B=31908919300, que estuvo 3h26 en 'pending' (creada 21:15:10Z,
         # arranco 00:41:22Z).
         # Duele mas que con el bucle: la captura cruda es el unico plan B real.
@@ -308,11 +332,10 @@ jobs:
         # tiene que enterarse de que su directo se cayo AUNQUE se haya
         # rescatado solo, o el fallo se vuelve invisible otra vez.
         #
-        # Un CAIDO FINGIDO no manda email: seria un simulacro indistinguible de
-        # una alarma real a las 3 de la manana. Un CAIDO de verdad si lo manda
-        # aunque el run se haya lanzado como ensayo — el `simulado` solo tapa
-        # el simulacro, nunca la alarma real.
-        if: steps.wd.outputs.estado == 'CAIDO' && steps.wd.outputs.simulado != 'true'
+        # Un ENSAYO no manda email nunca, ni con un CAIDO de verdad: tampoco
+        # rescata, asi que no es quien tiene que avisar. Eso es de la pasada de
+        # cada hora. El estado que ha visto queda en el paso de arriba.
+        if: steps.wd.outputs.estado == 'CAIDO' && inputs.dry_run != true
         run: |
           echo "Velada en marcha sin muestras en los ultimos 45 min."
           exit 1

@@ -38,8 +38,12 @@ jobs:
       - name: Run round-stats backfill
         run: |
           ARGS=""
-          if [ -n "${{ inputs.limit || '' }}" ]; then ARGS="$ARGS --limit ${{ inputs.limit }}"; fi
+          if [ -n "$IN_LIMIT" ]; then
+            if ! [[ "$IN_LIMIT" =~ ^[0-9]+$ ]]; then echo "::error::limit solo admite un número"; exit 1; fi
+            ARGS="$ARGS --limit $IN_LIMIT"
+          fi
           if [ "${{ inputs.dry_run || false }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
           python -m src.scrapers.backfill_round_stats $ARGS
         env:
+          IN_LIMIT: ${{ inputs.limit }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
