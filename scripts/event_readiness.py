@@ -12,9 +12,9 @@ bite on event day:
      This is the single highest-value check of the week.
   B. CARD DIFF, both directions. Bouts ESPN lists that we cannot map, and bouts
      we hold that ESPN no longer lists (a pulled fighter).
-  C. DUPLICATE / CANCELLED rows for the event. `find_fight_id_by_fighters` does
-     not filter `status='cancelled'`, so a cancelled twin with a lower id could
-     swallow the writes.
+  C. DUPLICATE / CANCELLED rows for the event. `find_fight_id_by_fighters`
+     prefers the active row, but it does not filter `status='cancelled'`: a
+     pair whose only row is cancelled would still get the writes.
   D. SAMPLE BASELINE. How many rows the time series holds right now, so that
      during the event "is it growing?" has something to be compared against.
 

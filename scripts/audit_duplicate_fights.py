@@ -1,6 +1,6 @@
 """Read-only audit: find PHANTOM DUPLICATE upcoming bouts across all events.
 
-Background: before the fmid-drift fix (reconcile_upcoming_fight_source_id), a
+Background: before the fmid-drift fix (reconcile_upcoming_card), a
 ufc.com bout whose per-fight fmid changed between scrapes was re-inserted as a
 new row while the old one was flipped to 'cancelled' — two rows for the same
 pairing, usually sharing a bout_order (a phantom 'cancelled' twin + the active

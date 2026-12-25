@@ -387,6 +387,8 @@ def test_event_fights_query_coalesces_names_from_linked_fighters(fakedb):
     # names must back them up so bonuses also match on completed imports.
     assert "COALESCE(fi.fighter_red_name, fr.name)" in flat
     assert "COALESCE(fi.fighter_blue_name, fb.name)" in flat
+    # [i5] A cancelled twin with a lower id would take the FOTN of the real bout.
+    assert "fi.status IS DISTINCT FROM 'cancelled'" in flat
 
 
 # ------------------- 6-dic-2026: the card that is still 'upcoming' on Monday

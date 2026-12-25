@@ -173,12 +173,8 @@ class BaseEnMemoria:
             self.eventos_escritos.append(params[12])
             return [(event_id,)]
         # _write_event_bouts
-        if plano.startswith("UPDATE fights AS holder"):
-            # [i5] Liberar la clave de un gemelo cancelado de la misma pareja.
-            # Aqui ningun combate cambia de fmid (lo vigila _reconcile): nada.
-            return []
-        if plano.startswith("UPDATE fights SET source_id"):
-            return self._reconcile(params)
+        if plano.startswith("SELECT id, event_id, source_id"):
+            return self._filas_de_la_cartelera(params)
         if plano.startswith("INSERT INTO fights"):
             return self._upsert_combate(params)
         if plano.startswith("UPDATE fights SET status = 'cancelled'"):
@@ -189,19 +185,19 @@ class BaseEnMemoria:
             return [(i,) for i in cancelados]
         raise AssertionError(f"SQL que el modelo no conoce: {plano[:100]}")
 
-    def _reconcile(self, p: dict) -> list:
-        """Aqui un combate no cambia nunca de fmid, asi que no hay nada que adoptar.
-
-        Se comprueba en vez de suponerlo: si un escenario de manana moviera un
-        fmid, el modelo revienta en vez de contestar lo que Postgres no contestaria.
-        """
-        pareja = {p["red_name"].lower(), p["blue_name"].lower()}
-        for c in self.combates.values():
-            if (c["event_id"], c["source"]) == (p["event_id"], p["source"]) and (
-                {c["rojo"].lower(), c["azul"].lower()} == pareja
-            ):
-                assert c["source_id"] == p["source_id"], f"fmid movido: {p['source_id']}"
-        return []
+    def _filas_de_la_cartelera(self, params: tuple) -> list:
+        """El SELECT de reconcile_upcoming_card. Aqui un combate no cambia nunca
+        de fmid: si un escenario lo moviera, el UPDATE de la clave no esta en el
+        modelo y el test revienta en vez de contestar lo que no toca."""
+        source, event_id, claves = params
+        return [
+            (i, c["event_id"], c["source_id"], None, None, c["rojo"], c["azul"],
+             c["status"] == "cancelled",
+             c["winner_id"] is not None or c["method"] is not None)
+            for i, c in self.combates.items()
+            if c["source"] == source
+            and (c["event_id"] == event_id or c["source_id"] in claves)
+        ]
 
     def _upsert_combate(self, params: tuple) -> list:
         event_id, _rojo_id, _azul_id, rojo, azul, *_resto, source, source_id, _titulo = params

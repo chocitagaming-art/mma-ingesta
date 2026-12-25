@@ -4,15 +4,20 @@ the fmid drifts (early-prelim fallback "<event>#<order>" -> real data-fmid, or
 UFC re-numbering). _write_event_bouts must reconcile by the fighter pairing and
 adopt the existing row in place — one active row per pairing, no phantom.
 
-Real Postgres via a session-local TEMP TABLE that SHADOWS public.fights: the
-scraper's unqualified `fights` resolves to pg_temp, so this exercises the true
-ON CONFLICT / IS DISTINCT FROM / ANY() semantics the fakedb mock cannot, while
-never touching production data (temp tables are dropped on disconnect).
-
-Skipped when DATABASE_URL is absent (e.g. CI, which is intentionally DB-less).
+Every test runs the real statements twice (the pattern of
+test_live_cards_and_pause_sql):
+  - in SQLite, always, with only the Postgres-only bits translated;
+  - in a real Postgres when DATABASE_URL is set (the CI integration step), via a
+    session-local TEMP TABLE that SHADOWS public.fights: the scraper's
+    unqualified `fights` resolves to pg_temp, so production data is never
+    touched (temp tables are dropped on disconnect).
 """
 
+import itertools
+import json
 import os
+import re
+import sqlite3
 from collections import Counter
 
 import pytest
@@ -27,10 +32,11 @@ except Exception:  # pragma: no cover
 psycopg2 = pytest.importorskip("psycopg2")
 DATABASE_URL = os.environ.get("DATABASE_URL")
 
-pytestmark = pytest.mark.skipif(
-    not DATABASE_URL, reason="needs DATABASE_URL (real Postgres integration test)"
+from src.scrapers.repositories.fights import (  # noqa: E402
+    UpcomingFightRecord,
+    find_fight_id_by_fighters,
+    upsert_upcoming_fight,
 )
-
 from src.scrapers.upcoming_events import (  # noqa: E402
     ParsedBout,
     ParsedEvent,
@@ -70,8 +76,67 @@ CREATE TEMP TABLE fights (
 """
 
 
-@pytest.fixture
-def conn():
+def _to_sqlite(sql):
+    lite = re.sub(r"= ANY\(%s\)", "IN (SELECT value FROM json_each(?))", sql)
+    lite = re.sub(r"%\((\w+)\)s", r":\1", lite).replace("%s", "?")
+    lite = lite.replace("::text", "").replace("FOR UPDATE", "")
+    # Anything Postgres-only left untranslated must fail here, not pass by luck.
+    assert not re.search(r"::|ANY\(|ARRAY|%\(", lite), lite
+    return lite
+
+
+class _LiteCursor:
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def execute(self, sql, params=()):
+        if not isinstance(params, dict):
+            params = [json.dumps(p) if isinstance(p, list) else p for p in params]
+        self._cursor.execute(_to_sqlite(sql), params)
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _LiteConnection:
+    def __init__(self):
+        self._db = sqlite3.connect(":memory:")
+        self._db.create_function("NOW", 0, lambda: "now")
+        # SQLite's own lower() is ASCII-only; Postgres' is not.
+        self._db.create_function("lower", 1, lambda s: s.lower() if s is not None else None)
+        ddl = TEMP_FIGHTS_DDL.replace("SERIAL", "INTEGER").replace("DEFAULT NOW()", "")
+        self._db.execute(ddl.replace("ON COMMIT DROP", ""))
+
+    def cursor(self):
+        return _LiteCursor(self._db.cursor())
+
+    def close(self):
+        self._db.close()
+
+
+@pytest.fixture(
+    params=[
+        "sqlite",
+        pytest.param(
+            "postgres",
+            marks=pytest.mark.skipif(
+                not DATABASE_URL, reason="needs DATABASE_URL (real Postgres integration test)"
+            ),
+        ),
+    ]
+)
+def conn(request):
+    if request.param == "sqlite":
+        lite = _LiteConnection()
+        yield lite
+        lite.close()
+        return
     c = psycopg2.connect(DATABASE_URL)
     try:
         with c.cursor() as cur:
@@ -135,6 +200,31 @@ def _run(conn, bouts, name_to_id):
     counts: Counter = Counter()
     _write_event_bouts(conn, lambda n: name_to_id.get(n), counts, _event(bouts), 7)
     return counts
+
+
+def _upsert(conn, bout, name_to_id, event_id=7):
+    """upsert_upcoming_fight on its own, without resolving the card first.
+
+    Since round 3 of [i5] the card never sends another pair to a stored row, so
+    the tests of what the conflict branch does with one call it directly: it
+    stays as the second line of defence."""
+    return upsert_upcoming_fight(
+        conn,
+        UpcomingFightRecord(
+            event_id=event_id,
+            fighter_red_id=name_to_id.get(bout.red_name),
+            fighter_blue_id=name_to_id.get(bout.blue_name),
+            fighter_red_name=bout.red_name,
+            fighter_blue_name=bout.blue_name,
+            weight_class=bout.weight_class,
+            scheduled_rounds=bout.scheduled_rounds,
+            bout_order=bout.bout_order,
+            card_segment=bout.card_segment,
+            source="ufc.com",
+            source_id=bout.fmid,
+            is_title_fight=bout.is_title,
+        ),
+    )
 
 
 # --------------------------------------------------------------- regressions
@@ -284,8 +374,7 @@ def test_unmatched_substitute_under_the_same_fmid_never_inherits_the_old_id(conn
         fighter_red_name="Mickey Gall", fighter_blue_name="Sedriques Dumas",
         bout_order=3, source="ufc.com", source_id="13152",
     )
-    _run(conn, [_bout("Luis Hernandez", "Sedriques Dumas", "13152", 3)],
-         {"Sedriques Dumas": 7131})
+    _upsert(conn, _bout("Luis Hernandez", "Sedriques Dumas", "13152", 3), {"Sedriques Dumas": 7131})
     assert _ids(conn, fid) == (None, 7131)
 
 
@@ -295,8 +384,7 @@ def test_matched_substitute_under_the_same_fmid_takes_the_new_id(conn):
         fighter_red_name="Mickey Gall", fighter_blue_name="Sedriques Dumas",
         bout_order=3, source="ufc.com", source_id="13152",
     )
-    _run(conn, [_bout("Luis Hernandez", "Sedriques Dumas", "13152", 3)],
-         {"Luis Hernandez": 9200, "Sedriques Dumas": 7131})
+    _upsert(conn, _bout("Luis Hernandez", "Sedriques Dumas", "13152", 3), {"Luis Hernandez": 9200, "Sedriques Dumas": 7131})
     assert _ids(conn, fid) == (9200, 7131)
 
 
@@ -307,8 +395,7 @@ def test_a_resolved_incoming_id_wins_over_the_stored_one_before_the_fight(conn):
         fighter_red_name="Same Name", fighter_blue_name="Other Name",
         bout_order=1, source="ufc.com", source_id="900",
     )
-    _run(conn, [_bout("Same Name", "Other Name", "900", 1)],
-         {"Same Name": 21, "Other Name": 12})
+    _upsert(conn, _bout("Same Name", "Other Name", "900", 1), {"Same Name": 21, "Other Name": 12})
     assert _ids(conn, fid) == (21, 12)
 
 
@@ -360,7 +447,7 @@ def test_tbd_is_never_identity_evidence(conn):
         fighter_red_name="Leaves Card", fighter_blue_name="Stays On",
         bout_order=1, source="ufc.com", source_id="905",
     )
-    _run(conn, [_bout("TBD", "Stays On", "905", 1)], {})
+    _upsert(conn, _bout("TBD", "Stays On", "905", 1), {})
     assert _ids(conn, fid) == (None, 42)
 
     fid2 = _seed(
@@ -432,7 +519,7 @@ def test_same_incoming_name_in_both_corners_never_duplicates_a_stored_id(conn):
         fighter_red_name="Bruno Silva", fighter_blue_name="Other Guy",
         bout_order=1, source="ufc.com", source_id="910",
     )
-    _run(conn, [_bout("Bruno Silva", "bruno silva", "910", 1)], {})
+    _upsert(conn, _bout("Bruno Silva", "bruno silva", "910", 1), {})
     assert _ids(conn, fid) == (11, None)
 
     mirror = _seed(
@@ -440,9 +527,7 @@ def test_same_incoming_name_in_both_corners_never_duplicates_a_stored_id(conn):
         fighter_red_name="Other Guy", fighter_blue_name="Bruno Silva",
         bout_order=1, source="ufc.com", source_id="911",
     )
-    counts: Counter = Counter()
-    _write_event_bouts(conn, lambda n: None, counts,
-                       _event([_bout("Bruno Silva", "Bruno Silva", "911", 1)]), 8)
+    _upsert(conn, _bout("Bruno Silva", "Bruno Silva", "911", 1), {}, event_id=8)
     assert _ids(conn, mirror) == (None, 22)
 
 
@@ -665,8 +750,7 @@ def test_pair_change_under_same_key_clears_odds(conn):
         fighter_red_name="Old Red", fighter_blue_name="Stays On",
         bout_order=1, source="ufc.com", source_id="13152", odds_red=1.5, odds_blue=2.5,
     )
-    _run(conn, [_bout("New Red", "Stays On", "13152", 1)],
-         {"New Red": 43, "Stays On": 42})
+    _upsert(conn, _bout("New Red", "Stays On", "13152", 1), {"New Red": 43, "Stays On": 42})
     assert _ids(conn, fid) == (43, 42)
     assert _odds(conn, fid) == (None, None)
 
@@ -702,8 +786,7 @@ def test_unresolved_respelling_beyond_case_clears_odds_with_the_link(conn):
         bout_order=13, source="ufc.com", source_id="13289",
         odds_red=1.448, odds_blue=2.812,
     )
-    _run(conn, [_bout("Roque Conceição", "Nilson Rojas", "13289", 13)],
-         {"Nilson Rojas": 9124})
+    _upsert(conn, _bout("Roque Conceição", "Nilson Rojas", "13289", 13), {"Nilson Rojas": 9124})
     assert _ids(conn, fid) == (None, 9124)
     assert _odds(conn, fid) == (None, None)
 
@@ -784,11 +867,10 @@ def test_unresolved_substitute_clears_odds_and_they_stay_cleared(conn):
         fighter_red_name="Old Red", fighter_blue_name="Stays On",
         bout_order=1, source="ufc.com", source_id="13152", odds_red=1.5, odds_blue=2.5,
     )
-    _run(conn, [_bout("New Red", "Stays On", "13152", 1)], {"Stays On": 42})
+    _upsert(conn, _bout("New Red", "Stays On", "13152", 1), {"Stays On": 42})
     assert _ids(conn, fid) == (None, 42)
     assert _odds(conn, fid) == (None, None)
-    _run(conn, [_bout("New Red", "Stays On", "13152", 1)],
-         {"New Red": 43, "Stays On": 42})
+    _upsert(conn, _bout("New Red", "Stays On", "13152", 1), {"New Red": 43, "Stays On": 42})
     assert _ids(conn, fid) == (43, 42)
     assert _odds(conn, fid) == (None, None)
 
@@ -801,7 +883,7 @@ def test_new_resolved_fighter_clears_odds_even_with_the_other_corner_unresolved(
         fighter_red_name="Old Red", fighter_blue_name="Stays On",
         bout_order=1, source="ufc.com", source_id="13152", odds_red=1.5, odds_blue=2.5,
     )
-    _run(conn, [_bout("New Red", "Stays On", "13152", 1)], {"New Red": 43})
+    _upsert(conn, _bout("New Red", "Stays On", "13152", 1), {"New Red": 43})
     assert _ids(conn, fid) == (43, 42)
     assert _odds(conn, fid) == (None, None)
 
@@ -867,20 +949,280 @@ def test_cancelled_twin_holding_the_incoming_key_does_not_steal_the_bout(conn):
     assert counts["bouts_cancelled"] == 0
 
 
-def test_cancelled_holder_of_another_pair_is_never_moved(conn):
-    # The key is released only from a cancelled row of the SAME pair. A
-    # cancelled row of another pair under the incoming key keeps it (and the
-    # upsert reuses it, as before): no guess about identity.
-    other = _seed(
-        conn, event_id=7, fighter_red_id=91, fighter_blue_id=92,
-        fighter_red_name="Otro Rojo", fighter_blue_name="Otro Azul",
-        bout_order=5, source="ufc.com", source_id="13399", status="cancelled",
-    )
-    _seed(
-        conn, event_id=7, fighter_red_id=61, fighter_blue_id=62,
-        fighter_red_name="Twin Red", fighter_blue_name="Twin Blue",
-        bout_order=5, source="ufc.com", source_id="13300",
-    )
-    _run(conn, [_bout("Twin Red", "Twin Blue", "13399", 5)],
-         {"Twin Red": 61, "Twin Blue": 62})
-    assert _fight(conn, other)[6] == "13399"
+# ---------------------------- Codex review 9-dic, second report (i5, round 3)
+#
+# A row (its id, and with it the frozen forecast and the preview) never passes
+# from one pair of fighters to another, whatever ufc.com does with data-fmid.
+
+
+def _pair(ids, key, event_id=7, **cols):
+    """Columns of the bout of two LETTER_ID fighters, e.g. _pair("AB", "100")."""
+    red, blue = ids
+    return dict(
+        event_id=event_id, fighter_red_id=LETTER_ID[red], fighter_blue_id=LETTER_ID[blue],
+        fighter_red_name=f"Fighter {red}", fighter_blue_name=f"Fighter {blue}",
+        bout_order=1, source="ufc.com", source_id=key,
+    ) | cols
+
+
+LETTER_ID = {letter: 60 + i for i, letter in enumerate("ABCDEFGHIJKL", start=1)}
+LETTER_NAMES = {f"Fighter {letter}": i for letter, i in LETTER_ID.items()}
+
+
+def _incoming(ids, key, order=1):
+    names = ["TBD" if c == "?" else f"Fighter {c}" for c in ids]
+    return _bout(*names, key, order)
+
+
+def _snapshot(conn, fight_id):
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM fights WHERE id = %s", (fight_id,))
+        return cur.fetchone()
+
+
+def _state(conn, event_id=7):
+    """{row id: (red name, blue name, status)}."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT id, fighter_red_name, fighter_blue_name, status FROM fights "
+            "WHERE event_id = %s",
+            (event_id,),
+        )
+        return {
+            r[0]: (r[1].removeprefix("Fighter "), r[2].removeprefix("Fighter "), r[3])
+            for r in cur.fetchall()
+        }
+
+
+def _key_of(conn, fight_id):
+    return _fight(conn, fight_id)[6]
+
+
+def test_cancelled_holder_of_another_pair_gives_the_key_back(conn):
+    # Defect 1 (Alta): '13399' is on the cancelled C-D and A-B is live under
+    # '13300'. A-B comes with '13399': the upsert turned C-D's row into A-B
+    # (with C-D's forecast, by id) and the cleanup cancelled the real A-B.
+    cd = _seed(conn, **_pair("CD", "13399", status="cancelled", odds_red=1.2, odds_blue=4.5))
+    ab = _seed(conn, **_pair("AB", "13300", odds_red=1.4, odds_blue=3.0))
+    counts = _run(conn, [_incoming("AB", "13399")], LETTER_NAMES)
+    assert _state(conn) == {ab: ("A", "B", None), cd: ("C", "D", "cancelled")}
+    assert _key_of(conn, ab) == "13399"
+    assert _odds(conn, ab) == (1.4, 3.0)
+    assert _ids(conn, cd) == (LETTER_ID["C"], LETTER_ID["D"])
+    assert _odds(conn, cd) == (1.2, 4.5)
+    assert counts["bouts_cancelled"] == 0
+
+
+@pytest.mark.parametrize(
+    "names",
+    [LETTER_NAMES, {k: v for k, v in LETTER_NAMES.items() if k != "Fighter C"}],
+    ids=["resolved", "unresolved"],
+)
+def test_substitute_under_the_same_fmid_opens_a_new_bout(conn, names):
+    # Defect 1, second half: A-B -> C-B under the same data-fmid. The row of
+    # A-B stays A-B (cancelled, with its forecast); C-B is a new bout.
+    ab = _seed(conn, **_pair("AB", "100", odds_red=1.4, odds_blue=3.0))
+    counts = _run(conn, [_incoming("CB", "100")], names)
+    state = _state(conn)
+    assert state.pop(ab) == ("A", "B", "cancelled")
+    assert _ids(conn, ab) == (LETTER_ID["A"], LETTER_ID["B"])
+    assert _odds(conn, ab) == (1.4, 3.0)
+    ((new, value),) = state.items()
+    assert value == ("C", "B", None)
+    assert _odds(conn, new) == (None, None)
+    assert _key_of(conn, new) == "100"
+    assert counts["bouts_cancelled"] == 1
+
+    # The substitution is undone: A-B gets ITS row back, not C-B's.
+    _run(conn, [_incoming("AB", "100")], names)
+    assert _state(conn) == {ab: ("A", "B", None), new: ("C", "B", "cancelled")}
+    assert _key_of(conn, ab) == "100"
+
+
+@pytest.mark.parametrize("order", [("CD", "AB"), ("AB", "CD")], ids="-".join)
+def test_key_released_by_a_twin_reaches_its_new_owner_in_any_order(conn, order):
+    # Defect 2 (Alta): A-B live '200', its cancelled twin '100', C-D live
+    # '300'; now A-B is '100' and C-D is '200'. With C-D first its adoption was
+    # blocked and never retried: new C-D row, the real one cancelled.
+    ab = _seed(conn, **_pair("AB", "200", odds_red=1.4, odds_blue=3.0))
+    twin = _seed(conn, **_pair("AB", "100", status="cancelled"))
+    cd = _seed(conn, **_pair("CD", "300", odds_red=1.8, odds_blue=2.0))
+    keys = {"AB": "100", "CD": "200"}
+    counts = _run(conn, [_incoming(p, keys[p], n) for n, p in enumerate(order, 1)],
+                  LETTER_NAMES)
+    assert _state(conn) == {
+        ab: ("A", "B", None), twin: ("A", "B", "cancelled"), cd: ("C", "D", None),
+    }
+    assert (_key_of(conn, ab), _key_of(conn, cd)) == ("100", "200")
+    assert _odds(conn, ab) == (1.4, 3.0) and _odds(conn, cd) == (1.8, 2.0)
+    assert counts["bouts_cancelled"] == 0
+
+
+@pytest.mark.parametrize("order", ["".join(p) for p in itertools.permutations("01234")])
+def test_whole_card_resolves_the_same_in_every_order(conn, order):
+    # Everything at once: A-B, C-D and E-F rotate their keys, G-H replaces a
+    # cancelled holder of its key, I-J is a substitute for I-K.
+    ab = _seed(conn, **_pair("AB", "100"))
+    cd = _seed(conn, **_pair("CD", "200"))
+    ef = _seed(conn, **_pair("EF", "300"))
+    old = _seed(conn, **_pair("KL", "400", status="cancelled"))
+    gh = _seed(conn, **_pair("GH", "ufc-329#4"))
+    ik = _seed(conn, **_pair("IK", "500"))
+    card = [("AB", "200"), ("CD", "300"), ("EF", "100"), ("HG", "400"), ("IJ", "500")]
+    bouts = [_incoming(pair, key, n) for n, (pair, key) in enumerate(card, 1)]
+    counts = _run(conn, [bouts[int(i)] for i in order], LETTER_NAMES)
+    state = _state(conn)
+    ij = max(state)
+    assert state == {
+        ab: ("A", "B", None), cd: ("C", "D", None), ef: ("E", "F", None),
+        gh: ("H", "G", None), old: ("K", "L", "cancelled"),
+        ik: ("I", "K", "cancelled"), ij: ("I", "J", None),
+    }
+    assert [_key_of(conn, i) for i in (ab, cd, ef, gh, ij)] == [k for _p, k in card]
+    assert counts["bouts_cancelled"] == 1
+
+
+def test_equal_names_never_override_two_known_different_ids(conn):
+    # Defect 3 (Media): the cancelled row and the card say (61, 62); the live
+    # row is (91, 62) under the same names. By name it passed for a twin, took
+    # the key, and the upsert changed its fighter.
+    card_pair = _seed(conn, **_pair("AB", "100", status="cancelled"))
+    namesake = _seed(conn, **_pair("AB", "200", fighter_red_id=91, odds_red=1.5, odds_blue=2.5))
+    _run(conn, [_incoming("AB", "100")], LETTER_NAMES)
+    assert _ids(conn, namesake) == (91, LETTER_ID["B"])
+    assert _ids(conn, card_pair) == (LETTER_ID["A"], LETTER_ID["B"])
+    assert _state(conn) == {card_pair: ("A", "B", None), namesake: ("A", "B", "cancelled")}
+
+
+def test_ambiguous_adoption_is_refused(conn):
+    # "Fighter A" does not resolve and two rows carry that name with different
+    # known ids: neither is taken, the bout opens its own row.
+    one = _seed(conn, **_pair("AB", "100"))
+    other = _seed(conn, **_pair("AB", "200", fighter_red_id=91))
+    names = {"Fighter B": LETTER_ID["B"]}
+    _run(conn, [_incoming("AB", "300")], names)
+    state = _state(conn)
+    assert state[one][2] == state[other][2] == "cancelled"
+    (new,) = set(state) - {one, other}
+    assert _ids(conn, new) == (None, LETTER_ID["B"])
+    # And the next pass is stable: the new row holds the key.
+    _run(conn, [_incoming("AB", "300")], names)
+    assert _state(conn) == state
+
+
+def test_ids_break_the_tie_between_a_linked_and_a_namesake_row(conn):
+    # The exact pair by ids wins over a row that only agrees by name.
+    exact = _seed(conn, **_pair("AB", "100", fighter_red_name="Old Spelling"))
+    _seed(conn, **_pair("AB", "200", fighter_red_id=None))
+    _run(conn, [_incoming("AB", "300")], LETTER_NAMES)
+    assert _state(conn)[exact] == ("A", "B", None)
+
+
+@pytest.mark.parametrize("foreign_status", [None, "cancelled"])
+def test_key_of_another_event_never_touches_its_row(conn, foreign_status, caplog):
+    # Defect 4 (Media): event 8 already holds the incoming key. The conflict
+    # branch moved that row to event 7 and rewrote its corners.
+    foreign = _seed(conn, **_pair("CD", "100", event_id=8, status=foreign_status,
+                                  odds_red=1.5, odds_blue=2.5))
+    before = _snapshot(conn, foreign)
+    ab = _seed(conn, **_pair("AB", "90", odds_red=1.4, odds_blue=3.0))
+    with caplog.at_level("WARNING"):
+        counts = _run(conn, [_incoming("AB", "100"), _incoming("EF", "300", 2)], LETTER_NAMES)
+    assert _snapshot(conn, foreign) == before
+    state = _state(conn)
+    assert state[ab] == ("A", "B", None)      # the card itself is still written
+    assert _odds(conn, ab) == (1.4, 3.0)
+    assert len(state) == 2
+    assert counts["foreign_bout_keys"] == 1
+    assert "'100'" in caplog.text and "8" in caplog.text
+    # Same answer every day: no new rows.
+    _run(conn, [_incoming("AB", "100"), _incoming("EF", "300", 2)], LETTER_NAMES)
+    assert _state(conn) == state and _snapshot(conn, foreign) == before
+
+
+def test_upsert_alone_refuses_a_row_of_another_event(conn):
+    # The last line of defence, for any caller: the conflict branch itself.
+    foreign = _seed(conn, **_pair("CD", "100", event_id=8))
+    before = _snapshot(conn, foreign)
+    with pytest.raises(ValueError, match="another event"):
+        _upsert(conn, _incoming("AB", "100"), LETTER_NAMES)
+    assert _snapshot(conn, foreign) == before
+
+
+def test_one_fmid_on_two_pairs_never_shares_a_row(conn):
+    ab, cd = ("Fighter A", "Fighter B"), ("Fighter C", "Fighter D")
+    _run(conn, _card_bouts(ab, cd, fmids=["100", "101"]), LETTER_NAMES)
+    before = _state(conn)
+    assert len(before) == 2
+    for card in ((ab, cd), (cd, ab)):
+        _run(conn, _card_bouts(*card, fmids=["100", "100"]), LETTER_NAMES)
+        assert _state(conn) == before
+
+
+def test_the_same_bout_listed_twice_keeps_one_row(conn):
+    ab = ("Fighter A", "Fighter B")
+    _run(conn, _card_bouts(ab, ab, fmids=["100", "100"]), LETTER_NAMES)
+    assert len(_state(conn)) == 1
+
+
+def test_filled_tbd_corner_keeps_the_row_under_the_same_fmid(conn):
+    # A row that never named a pair has no forecast nor odds: filling it is
+    # not a change of pair. Swapped or not.
+    one = _seed(conn, **_pair("AB", "100", fighter_red_name="TBD", fighter_red_id=None))
+    two = _seed(conn, **_pair("CD", "200", fighter_red_name="TBD", fighter_red_id=None))
+    _run(conn, [_incoming("AB", "100"), _incoming("DC", "200", 2)], LETTER_NAMES)
+    assert _state(conn) == {one: ("A", "B", None), two: ("D", "C", None)}
+
+
+def test_unresolved_respelling_under_the_same_fmid_opens_a_new_bout(conn):
+    # Accepted cost: without an id, another name is another person. The linked
+    # row is cancelled whole, never half unlinked.
+    ab = _seed(conn, **_pair("AB", "100", odds_red=1.4, odds_blue=3.0))
+    _run(conn, [_bout("Fighter Á", "Fighter B", "100", 1)], {"Fighter B": LETTER_ID["B"]})
+    state = _state(conn)
+    assert state.pop(ab) == ("A", "B", "cancelled")
+    assert _ids(conn, ab) == (LETTER_ID["A"], LETTER_ID["B"])
+    assert list(state.values()) == [("Á", "B", None)]
+
+
+def test_a_tbd_step_never_carries_a_row_from_one_pair_to_another(conn):
+    # A-B -> TBD-B -> C-B under one fmid: in two harmless-looking steps C-B
+    # ended up on the row of A-B, with its forecast.
+    ab = _seed(conn, **_pair("AB", "100"))
+    _run(conn, [_incoming("?B", "100")], LETTER_NAMES)
+    assert _state(conn)[ab] == ("A", "B", "cancelled")
+    _run(conn, [_incoming("CB", "100")], LETTER_NAMES)
+    state = _state(conn)
+    assert state.pop(ab) == ("A", "B", "cancelled")
+    assert list(state.values()) == [("C", "B", None)]
+
+
+def test_a_tbd_glitch_gives_the_row_back_to_its_pair(conn):
+    ab = _seed(conn, **_pair("AB", "100", odds_red=1.4, odds_blue=3.0))
+    _run(conn, [_incoming("?B", "100")], LETTER_NAMES)
+    _run(conn, [_incoming("AB", "100")], LETTER_NAMES)
+    assert _state(conn)[ab] == ("A", "B", None)
+    assert _odds(conn, ab) == (1.4, 3.0)
+
+
+def test_decided_bout_relisted_under_a_new_fmid_keeps_its_row(conn):
+    ab = _seed(conn, **_pair("AB", "100", winner_id=LETTER_ID["A"], method="KO/TKO"))
+    counts = _run(conn, [_incoming("AB", "200")], LETTER_NAMES)
+    assert _state(conn) == {ab: ("A", "B", None)}
+    assert counts["bouts_cancelled"] == 0
+
+
+def test_decided_bout_loses_only_its_key_to_another_pair(conn):
+    ab = _seed(conn, **_pair("AB", "100", winner_id=LETTER_ID["A"], method="KO/TKO"))
+    _run(conn, [_incoming("CD", "100")], LETTER_NAMES)
+    state = _state(conn)
+    assert state.pop(ab) == ("A", "B", None)      # a result is never cancelled
+    assert list(state.values()) == [("C", "D", None)]
+
+
+def test_live_lookup_prefers_the_active_row_over_a_cancelled_twin(conn):
+    cancelled = _seed(conn, **_pair("AB", "100", status="cancelled"))
+    pair = (LETTER_ID["B"], LETTER_ID["A"])
+    assert find_fight_id_by_fighters(conn, 7, *pair) == cancelled
+    live = _seed(conn, **_pair("AB", "200"))
+    assert find_fight_id_by_fighters(conn, 7, *pair) == live

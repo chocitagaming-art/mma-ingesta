@@ -61,7 +61,7 @@ from .repositories.fights import (
     UpcomingFightRecord,
     cancel_missing_upcoming_fights,
     count_active_upcoming_fights,
-    reconcile_upcoming_fight_source_id,
+    reconcile_upcoming_card,
     upsert_upcoming_fight,
 )
 from .repositories.fighters import (
@@ -497,13 +497,13 @@ def _bout_key(event_source_id: str, fmid: str, order: int, red: str, blue: str) 
     9-dic). "Cris Tres vs. TBD" is keyed by its pair with the placeholder,
     '<slug>#cris tres|tbd'; TBD vs. TBD, which has no identity at all, by
     '<slug>#tbd|tbd#<order>'. Neither can collide with a legacy '#N' key nor
-    with a pair of two real fighters. reconcile_upcoming_fight_source_id never
+    with a pair of two real fighters. reconcile_upcoming_card never
     adopts a row for a TBD bout (TBD is no evidence), so when the TBD is
     filled the bout opens a new row, like any other new pair.
 
     Accepted cost: without fmid the name is part of the identity. If an
     UNRESOLVED corner is respelled beyond accents/case/spacing ("Sean King" ->
-    "Sean King III"), the key changes and reconcile_upcoming_fight_source_id
+    "Sean King III"), the key changes and reconcile_upcoming_card
     cannot adopt the row (no ids, and its name match is LOWER() only), so the
     bout opens a new row and the old one is cancelled. A resolved pair is
     adopted by ids and keeps its row.
@@ -516,8 +516,28 @@ def _bout_key(event_source_id: str, fmid: str, order: int, red: str, blue: str) 
     return f"{event_source_id}#{first}|{second}"
 
 
+def _shared_fmids(soup: BeautifulSoup) -> set[str]:
+    """The data-fmid that this card gives to two or more DIFFERENT pairs [i5].
+
+    Such an fmid names no bout (two pairs would upsert onto one row, and the
+    last one listed would win), so all of its bouts go by their pair."""
+    pairs: dict[str, set[tuple[str, ...]]] = {}
+    for bout in soup.select(".c-listing-fight[data-fmid]"):
+        corners = (_corner_name(bout, "red"), _corner_name(bout, "blue"))
+        if any(corners):
+            pair = tuple(sorted(_fold_key_name(name or "TBD") for name in corners))
+            pairs.setdefault(bout["data-fmid"], set()).add(pair)
+    return {fmid for fmid, seen in pairs.items() if fmid and len(seen) > 1}
+
+
 def _parse_bouts(soup: BeautifulSoup, event_source_id: str) -> list[ParsedBout]:
     bouts: list[ParsedBout] = []
+    shared_fmids = _shared_fmids(soup)
+    if shared_fmids:
+        LOGGER.warning(
+            "%s: data-fmid repetido en parejas distintas (%s); esos combates van por pareja",
+            event_source_id, ", ".join(sorted(shared_fmids)),
+        )
     keys: set[str] = set()
     for bout in soup.select(".c-listing-fight"):
         red = _corner_name(bout, "red")
@@ -528,6 +548,8 @@ def _parse_bouts(soup: BeautifulSoup, event_source_id: str) -> list[ParsedBout]:
         class_text = _bout_class_text(bout)
         is_title = bool(class_text and re.search(r"\bTitle\b", class_text, re.IGNORECASE))
         fmid = bout.get("data-fmid") or ""
+        if fmid in shared_fmids:
+            fmid = ""
         key = _bout_key(event_source_id, fmid, order, red or "TBD", blue or "TBD")
         if not fmid and key in keys:
             # The same pair twice on one card (never seen): two bouts under one
@@ -804,6 +826,9 @@ def _write_event_bouts(connection, match, counts: Counter, event: ParsedEvent, e
     The old behaviour deleted the event's fights wholesale and re-inserted them,
     which lost fight ids (and any row pointing at them) on every run and made a
     dropped bout vanish without a trace. Now:
+      - reconcile_upcoming_card first gives each stored pair its key on this
+        card, so a row never changes pair: a substitute is a new bout, and the
+        old one is cancelled with its id, odds and forecast;
       - each scraped bout upserts by (source, fmid); the conflict branch also
         resets status to NULL, so a previously-cancelled pairing that REAPPEARS
         on the card is reactivated;
@@ -814,47 +839,44 @@ def _write_event_bouts(connection, match, counts: Counter, event: ParsedEvent, e
       - untouched bouts keep their id, results columns and photos logic intact.
     The frontend filters status='cancelled' wherever it counts or lists bouts.
     """
-    kept_ids: list[int] = []
-    resolved = [
-        (bout, match(bout.red_name), match(bout.blue_name)) for bout in event.bouts
+    card = [
+        UpcomingFightRecord(
+            event_id=event_id,
+            fighter_red_id=match(bout.red_name),
+            fighter_blue_id=match(bout.blue_name),
+            fighter_red_name=bout.red_name,
+            fighter_blue_name=bout.blue_name,
+            weight_class=bout.weight_class,
+            scheduled_rounds=bout.scheduled_rounds,
+            bout_order=bout.bout_order,
+            card_segment=bout.card_segment,
+            source=SOURCE,
+            source_id=bout.fmid,
+            is_title_fight=bout.is_title,
+        )
+        for bout in event.bouts
     ]
-    # ufc.com's per-fight fmid is not stable across scrapes: adopt any
-    # existing row of this (event, pairing) whose source_id drifted so the
-    # upsert updates it in place instead of inserting a phantom duplicate
-    # (a 'cancelled' twin sharing the bout_order — see event 1060).
-    # Every pair is relabelled BEFORE any upsert [i5], so no upsert ever lands
-    # on a key another bout of this card is about to adopt. (A TBD bout no
-    # longer uses the legacy slot key '<slug>#<order>': see _bout_key.)
-    for bout, red_id, blue_id in resolved:
-        reconcile_upcoming_fight_source_id(
-            connection, event_id, SOURCE, bout.fmid,
-            red_id, blue_id, bout.red_name, bout.blue_name,
+    # ufc.com's per-fight fmid is not stable across scrapes: the whole card is
+    # matched to its stored rows by PAIR, and the keys moved, BEFORE any upsert
+    # [i5], so no upsert ever lands on the row of another pair or event.
+    card, foreign = reconcile_upcoming_card(connection, event_id, SOURCE, card)
+    for key, other_event_id in foreign.items():
+        counts["foreign_bout_keys"] += 1
+        LOGGER.warning(
+            "%s: la clave %r ya es de un combate del evento %s; esa fila no se toca y "
+            "el combate de aqui se guarda con clave propia (mirarlo a mano)",
+            event.source_id, key, other_event_id,
         )
-    for bout, red_id, blue_id in resolved:
-        fight_id = upsert_upcoming_fight(
-            connection,
-            UpcomingFightRecord(
-                event_id=event_id,
-                fighter_red_id=red_id,
-                fighter_blue_id=blue_id,
-                fighter_red_name=bout.red_name,
-                fighter_blue_name=bout.blue_name,
-                weight_class=bout.weight_class,
-                scheduled_rounds=bout.scheduled_rounds,
-                bout_order=bout.bout_order,
-                card_segment=bout.card_segment,
-                source=SOURCE,
-                source_id=bout.fmid,
-                is_title_fight=bout.is_title,
-            ),
-        )
+    kept_ids: list[int] = []
+    for bout, fight in zip(event.bouts, card, strict=True):
+        fight_id = upsert_upcoming_fight(connection, fight)
         kept_ids.append(fight_id)
         # Standing full-body photo: newest scrape wins (UFC refreshes
         # it after every fight); the repository never writes NULL/empty
         # over an existing value.
         for fighter_id, image_url in (
-            (red_id, bout.red_image_url),
-            (blue_id, bout.blue_image_url),
+            (fight.fighter_red_id, bout.red_image_url),
+            (fight.fighter_blue_id, bout.blue_image_url),
         ):
             if fighter_id is not None and image_url:
                 if update_fighter_standing_photo(connection, fighter_id, image_url):
@@ -1085,6 +1107,8 @@ def _build_summary(counts: Counter) -> str:
         "events_skipped_detail", "cards_guarded", "cards_forced",
         # Slug numerado sin su numero en el titulo (el fantasma del Issue #155).
         "events_rejected",
+        # Claves de combate que ya eran de otro evento [i5].
+        "foreign_bout_keys",
     ]
     return json.dumps({key: counts.get(key, 0) for key in keys}, indent=2)
 

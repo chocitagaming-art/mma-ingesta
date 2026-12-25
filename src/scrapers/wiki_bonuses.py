@@ -353,6 +353,8 @@ def _get_event_fights(connection, event_id: int) -> list[EventFight]:
             LEFT JOIN fighters fr ON fr.id = fi.fighter_red_id
             LEFT JOIN fighters fb ON fb.id = fi.fighter_blue_id
             WHERE fi.event_id = %s
+              -- [i5] a cancelled twin of the pair must not take the bonus
+              AND fi.status IS DISTINCT FROM 'cancelled'
             ORDER BY fi.id
             """,
             (event_id,),

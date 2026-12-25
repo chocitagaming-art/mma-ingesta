@@ -220,12 +220,19 @@ class Base:
             }
             self.eventos_escritos.append(params[12])
             return [(event_id,)]
-        # _write_event_bouts ([i5]: la liberacion de la clave de un gemelo
-        # cancelado y el re-etiquetado; aqui ningun fmid se mueve)
-        if plano.startswith("UPDATE fights AS holder"):
-            return []
-        if plano.startswith("UPDATE fights SET source_id"):
-            return []
+        # _write_event_bouts ([i5]: las filas de la cartelera; aqui ningun fmid
+        # se mueve, asi que solo se mira la clave)
+        if plano.startswith("SELECT id, event_id, source_id"):
+            source, event_id, claves = params
+            return [
+                (i, c["event_id"], c["source_id"], None, None,
+                 f"Rojo {c['orden']}", f"Azul {c['orden']}",
+                 c["status"] == "cancelled",
+                 c["winner_id"] is not None or c["method"] is not None)
+                for i, c in self.combates.items()
+                if c["source"] == source
+                and (c["event_id"] == event_id or c["source_id"] in claves)
+            ]
         if plano.startswith("INSERT INTO fights"):
             event_id, *_resto, source, source_id, _titulo = params
             for i, c in self.combates.items():
