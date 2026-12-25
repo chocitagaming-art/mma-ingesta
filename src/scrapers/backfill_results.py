@@ -446,7 +446,7 @@ def _get_events_needing_results(
 
 
 def _get_bouts(connection, event_id: int, with_label: bool = False) -> list[_Bout]:
-    """All bouts of an event with result/stats state, so we fill whichever is missing.
+    """The live bouts of an event with result/stats state, so we fill whichever is missing.
 
     ``has_round_stats`` means the breakdown is COMPLETE, not merely present: one
     round with BOTH fighters for each of the fights.end_round rounds fought.
@@ -485,6 +485,8 @@ def _get_bouts(connection, event_id: int, with_label: bool = False) -> list[_Bou
             LEFT JOIN fighters red ON red.id = fi.fighter_red_id
             LEFT JOIN fighters blue ON blue.id = fi.fighter_blue_id
             WHERE fi.event_id = %s
+              -- [i5] a cancelled twin of the pair must not take the result
+              AND fi.status IS DISTINCT FROM 'cancelled'
             """,
             (event_id,),
         )

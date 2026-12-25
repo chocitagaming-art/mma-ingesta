@@ -552,8 +552,9 @@ def _parse_bouts(soup: BeautifulSoup, event_source_id: str) -> list[ParsedBout]:
             fmid = ""
         key = _bout_key(event_source_id, fmid, order, red or "TBD", blue or "TBD")
         if not fmid and key in keys:
-            # The same pair twice on one card (never seen): two bouts under one
-            # key would upsert onto the same row, so the second adds its slot.
+            # The same pair twice on one card (never seen): parsed keys stay
+            # unique, so the second adds its slot (reconcile_upcoming_card is
+            # the one that sees both are one bout and gives them one row).
             # Never a bare '#<order>': that is a legacy row's key (Codex 9-dic).
             key = f"{key}#{order}"
         keys.add(key)

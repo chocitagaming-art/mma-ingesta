@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from psycopg2.extensions import connection as PgConnection
 
 from ..models import FightRecord, FightStatsRecord, FightStatsRoundRecord
-from ..upcoming_card import CardBout, StoredBout, assign_rows
+from ..upcoming_card import CardBout, StoredBout, assign_rows, one_key_per_pair
 
 
 @dataclass(frozen=True)
@@ -130,6 +130,7 @@ def reconcile_upcoming_card(
 
     A key held by a row of ANOTHER event is never taken nor touched: here the
     bout goes under '<key>@<event_id>' instead, the same one on every pass.
+    A pair listed twice under two keys gets a single one, so it keeps one row.
 
     Returns the card with its final keys, and {key: other event's id} for those
     conflicts, for the caller to report.
@@ -168,16 +169,18 @@ def reconcile_upcoming_card(
             else fight
             for fight in card
         ]
+        bouts = [
+            CardBout(
+                key=fight.source_id,
+                red_id=fight.fighter_red_id, blue_id=fight.fighter_blue_id,
+                red_name=fight.fighter_red_name, blue_name=fight.fighter_blue_name,
+            )
+            for fight in card
+        ]
+        keys = one_key_per_pair(bouts)
+        card = [replace(fight, source_id=key) for fight, key in zip(card, keys, strict=True)]
         owners = assign_rows(
-            rows,
-            [
-                CardBout(
-                    key=fight.source_id,
-                    red_id=fight.fighter_red_id, blue_id=fight.fighter_blue_id,
-                    red_name=fight.fighter_red_name, blue_name=fight.fighter_blue_name,
-                )
-                for fight in card
-            ],
+            rows, [replace(bout, key=key) for bout, key in zip(bouts, keys, strict=True)]
         )
         new_key = {row_id: key for key, row_id in owners.items()}
         wanted = {fight.source_id for fight in card}
@@ -222,6 +225,22 @@ _SAME_PAIR_STRAIGHT = (
 _SAME_PAIR_SWAPPED = (
     f"({_same_corner_sql('red', 'blue')} AND {_same_corner_sql('blue', 'red')})"
 )
+# [i5] The stored row has a result, so it keeps its corners. Without any link
+# the names are all it has: the card still corrects their order or fills a TBD,
+# but never writes another pair, nor a TBD, over them.
+_PAIR_FROZEN = f"""(
+    (fights.winner_id IS NOT NULL OR fights.method IS NOT NULL)
+    AND (
+        fights.fighter_red_id IS NOT NULL OR fights.fighter_blue_id IS NOT NULL
+        OR (
+            ({_SAME_PAIR_STRAIGHT} OR {_SAME_PAIR_SWAPPED}) IS NOT TRUE
+            AND (
+                (fights.fighter_red_name <> 'TBD' AND fights.fighter_blue_name <> 'TBD')
+                OR EXCLUDED.fighter_red_name = 'TBD' OR EXCLUDED.fighter_blue_name = 'TBD'
+            )
+        )
+    )
+)"""
 
 
 def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) -> int:
@@ -267,7 +286,7 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
                 -- incoming id, so no combination can break fights_red_ne_blue
                 -- (that would roll back the whole event, every run).
                 --
-                -- A bout with a result and some link keeps its stored PAIR, and
+                -- A bout with a result keeps its stored PAIR (_PAIR_FROZEN), and
                 -- its names with it (a finished bout relisted with the corners
                 -- the other way round must not leave each name on the other
                 -- fighter's id: backfill_results matches stats by these names).
@@ -278,8 +297,7 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
                 -- Bout 16352 (event 1091) lost both corners the morning after
                 -- its fight because this branch used to write EXCLUDED blindly.
                 fighter_red_id = CASE
-                    WHEN (fights.winner_id IS NOT NULL OR fights.method IS NOT NULL)
-                     AND (fights.fighter_red_id IS NOT NULL OR fights.fighter_blue_id IS NOT NULL)
+                    WHEN {pair_frozen}
                         THEN CASE
                             WHEN fights.fighter_red_id IS NULL
                              AND EXCLUDED.fighter_red_id IS NOT NULL
@@ -305,8 +323,7 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
                     ELSE NULL
                 END,
                 fighter_blue_id = CASE
-                    WHEN (fights.winner_id IS NOT NULL OR fights.method IS NOT NULL)
-                     AND (fights.fighter_red_id IS NOT NULL OR fights.fighter_blue_id IS NOT NULL)
+                    WHEN {pair_frozen}
                         THEN CASE
                             WHEN fights.fighter_blue_id IS NULL
                              AND EXCLUDED.fighter_blue_id IS NOT NULL
@@ -332,14 +349,12 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
                     ELSE NULL
                 END,
                 fighter_red_name = CASE
-                    WHEN (fights.winner_id IS NOT NULL OR fights.method IS NOT NULL)
-                     AND (fights.fighter_red_id IS NOT NULL OR fights.fighter_blue_id IS NOT NULL)
+                    WHEN {pair_frozen}
                         THEN fights.fighter_red_name
                     ELSE EXCLUDED.fighter_red_name
                 END,
                 fighter_blue_name = CASE
-                    WHEN (fights.winner_id IS NOT NULL OR fights.method IS NOT NULL)
-                     AND (fights.fighter_red_id IS NOT NULL OR fights.fighter_blue_id IS NOT NULL)
+                    WHEN {pair_frozen}
                         THEN fights.fighter_blue_name
                     ELSE EXCLUDED.fighter_blue_name
                 END,
@@ -420,6 +435,7 @@ def upsert_upcoming_fight(connection: PgConnection, fight: UpcomingFightRecord) 
             WHERE fights.event_id = EXCLUDED.event_id
             RETURNING id
             """.format(
+                pair_frozen=_PAIR_FROZEN,
                 same_pair_straight=_SAME_PAIR_STRAIGHT,
                 same_pair_swapped=_SAME_PAIR_SWAPPED,
             ),

@@ -90,6 +90,22 @@ def _unambiguous(bout: CardBout, matches: Sequence[CardBout]) -> list[CardBout]:
     return by_ids or [m for m in matches if m.key == bout.key]
 
 
+def one_key_per_pair(bouts: Sequence[CardBout]) -> list[str]:
+    """The key of each bout, the same one for all the listings of one pair.
+
+    Nobody fights twice on a card, so a pair listed under two keys is one bout
+    and must reach one row: every listing takes the lowest key. A listing that
+    fits two different pairs (namesakes) joins neither, and keeps its own key.
+    """
+    groups = [[i for i, b in enumerate(bouts) if b is a or same_pair(a, b)] for a in bouts]
+    return [
+        min(bouts[i].key for i in group)
+        if all(groups[i] == group for i in group)
+        else bout.key
+        for bout, group in zip(bouts, groups, strict=True)
+    ]
+
+
 def _same_key_keeps_row(row: StoredBout, bout: CardBout) -> bool:
     """Whether a row whose pair is NOT provably the incoming one still keeps
     the bout that comes under its own key, without changing pair:

@@ -13,6 +13,7 @@ test_live_cards_and_pause_sql):
     touched (temp tables are dropped on disconnect).
 """
 
+import contextlib
 import itertools
 import json
 import os
@@ -32,9 +33,12 @@ except Exception:  # pragma: no cover
 psycopg2 = pytest.importorskip("psycopg2")
 DATABASE_URL = os.environ.get("DATABASE_URL")
 
+from src.scrapers import odds  # noqa: E402
+from src.scrapers.backfill_results import _get_bouts  # noqa: E402
 from src.scrapers.repositories.fights import (  # noqa: E402
     UpcomingFightRecord,
     find_fight_id_by_fighters,
+    reconcile_upcoming_card,
     upsert_upcoming_fight,
 )
 from src.scrapers.upcoming_events import (  # noqa: E402
@@ -567,15 +571,16 @@ def test_decided_bout_relisted_the_other_way_round_keeps_names_with_ids(conn):
     assert _fight(conn, fid)[:4] == (9130, 9129, "Mahammadali Osmanli", "Ilimbek Akylbek")
 
 
-def test_decided_bout_without_any_link_still_follows_the_card_names(conn):
-    # No stored id: nothing to protect, the names keep following ufc.com.
+def test_decided_bout_without_any_link_keeps_its_names(conn):
+    # No stored id: the names are the pair its result belongs to, and a new
+    # spelling is not provably the same person [i5].
     fid = _seed(
         conn, event_id=7, fighter_red_id=None, fighter_blue_id=None,
         fighter_red_name="Old Spelling", fighter_blue_name="Other One",
         bout_order=1, source="ufc.com", source_id="914", method="U-DEC",
     )
     _run(conn, [_bout("New Spelling", "Other One", "914", 1)], {})
-    assert _fight(conn, fid)[:4] == (None, None, "New Spelling", "Other One")
+    assert _fight(conn, fid)[:4] == (None, None, "Old Spelling", "Other One")
 
 
 # ------------------------------- [i5] bouts without data-fmid are keyed by pair
@@ -1226,3 +1231,123 @@ def test_live_lookup_prefers_the_active_row_over_a_cancelled_twin(conn):
     assert find_fight_id_by_fighters(conn, 7, *pair) == cancelled
     live = _seed(conn, **_pair("AB", "200"))
     assert find_fight_id_by_fighters(conn, 7, *pair) == live
+
+
+# ------------------------------ review of round 3: twins of a pair, downstream
+
+
+def _respelled_twins(conn):
+    """A-B linked by hand under '100'; ufc.com respells A and keeps the fmid, so
+    a new row opens, and link_upcoming links it to the same fighter."""
+    old = _seed(conn, **_pair("AB", "100"))
+    respelled = [_bout("Fighter Á", "Fighter B", "100", 1)]
+    names = {"Fighter B": LETTER_ID["B"]}
+    _run(conn, respelled, names)
+    (new,) = set(_state(conn)) - {old}
+    with conn.cursor() as cur:
+        cur.execute("UPDATE fights SET fighter_red_id = %s WHERE id = %s", (LETTER_ID["A"], new))
+        cur.execute("CREATE TEMP TABLE events (id INTEGER, status TEXT)")
+        cur.execute("INSERT INTO events VALUES (7, 'upcoming')")
+        cur.execute(
+            "CREATE TEMP TABLE fighters (id INTEGER, name TEXT, source_id TEXT, nickname TEXT)"
+        )
+        for name, fighter_id in LETTER_NAMES.items():
+            cur.execute("INSERT INTO fighters (id, name) VALUES (%s, %s)", (fighter_id, name))
+    _run(conn, respelled, names)
+    assert _ids(conn, old) == _ids(conn, new) == (LETTER_ID["A"], LETTER_ID["B"])
+    assert _state(conn)[old][2] == "cancelled" and _state(conn)[new][2] is None
+    return old, new
+
+
+class _DictCursor:
+    """The rows as dicts, like db.cursor's RealDictCursor."""
+
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def execute(self, sql):
+        self._cursor.execute(sql)
+
+    def fetchall(self):
+        names = [column[0] for column in self._cursor.description]
+        return [dict(zip(names, row, strict=True)) for row in self._cursor.fetchall()]
+
+
+def test_odds_go_to_the_live_row_never_to_its_cancelled_twin(conn, monkeypatch):
+    _old, new = _respelled_twins(conn)
+    monkeypatch.setattr(odds, "connect", lambda _url: contextlib.nullcontext(conn))
+    monkeypatch.setattr(
+        odds, "cursor", lambda c: contextlib.nullcontext(_DictCursor(c.cursor()))
+    )
+    fights = odds._upcoming_fights("unused")
+    assert odds.best_match({"Fighter A": 1.4, "Fighter B": 3.0}, fights)[0] == new
+    assert [fight.id for fight in fights] == [new]
+
+
+def test_results_go_to_the_live_row_never_to_its_cancelled_twin(conn):
+    # With a result, the cancelled twin would even win the pair back on the
+    # next scrape: assign_rows prefers a decided row.
+    _old, new = _respelled_twins(conn)
+    with conn.cursor() as cur:
+        cur.execute("ALTER TABLE fights ADD COLUMN end_round INTEGER")
+        cur.execute("ALTER TABLE fights ADD COLUMN referee TEXT")
+        cur.execute("CREATE TEMP TABLE fight_stats (fight_id INTEGER)")
+        cur.execute(
+            "CREATE TEMP TABLE fight_stats_rounds "
+            "(fight_id INTEGER, fighter_id INTEGER, round INTEGER)"
+        )
+        cur.execute("CREATE TEMP TABLE fight_scorecards (fight_id INTEGER)")
+    assert [bout.id for bout in _get_bouts(conn, 7)] == [new]
+
+
+@pytest.mark.parametrize("stored", ["100", "101", "90", None])
+@pytest.mark.parametrize("second", ["101", ""], ids=["two-fmids", "one-without-fmid"])
+def test_one_pair_listed_under_two_keys_keeps_one_row(conn, second, stored):
+    ab = _seed(conn, **_pair("AB", stored)) if stored else None
+    pair = ("Fighter A", "Fighter B")
+    for fmids in (["100", second], [second, "100"], ["100", second]):
+        _run(conn, _card_bouts(pair, pair[::-1], fmids=fmids), LETTER_NAMES)
+        ((row_id, (*_names, status)),) = _state(conn).items()
+        ab = ab or row_id
+        assert (row_id, status, _key_of(conn, row_id)) == (ab, None, "100")
+
+
+def test_a_listing_that_fits_two_namesakes_is_not_merged(conn):
+    card = [
+        UpcomingFightRecord(
+            event_id=7, fighter_red_id=red, fighter_blue_id=62,
+            fighter_red_name="Fighter A", fighter_blue_name="Fighter B",
+            weight_class=None, scheduled_rounds=3, bout_order=1, card_segment=None,
+            source="ufc.com", source_id=key,
+        )
+        for red, key in [(61, "102"), (None, "100"), (91, "101")]
+    ]
+    merged, _foreign = reconcile_upcoming_card(conn, 7, "ufc.com", card)
+    assert [fight.source_id for fight in merged] == ["102", "100", "101"]
+
+
+@pytest.mark.parametrize("incoming", ["AC", "CA", "A?", "?A", "??"],
+                         ids=["AC", "CA", "A-TBD", "TBD-A", "TBD-TBD"])
+def test_decided_unlinked_bout_never_takes_another_pair(conn, incoming):
+    # Without any id the names are the pair: the result of A-B is not A-C's.
+    ab = _seed(conn, **_pair("AB", "100", fighter_red_id=None, fighter_blue_id=None,
+                             method="KO/TKO"))
+    _run(conn, [_incoming(incoming, "100")], {"Fighter C": LETTER_ID["C"]})
+    assert _state(conn) == {ab: ("A", "B", None)}
+    assert _ids(conn, ab) == (None, None)
+
+
+def test_decided_unlinked_bout_still_links_its_own_pair_swapped(conn):
+    ab = _seed(conn, **_pair("AB", "100", fighter_red_id=None, fighter_blue_id=None,
+                             method="KO/TKO"))
+    _run(conn, [_incoming("BA", "100")], LETTER_NAMES)
+    assert _state(conn) == {ab: ("B", "A", None)}
+    assert _ids(conn, ab) == (LETTER_ID["B"], LETTER_ID["A"])
+
+
+def test_decided_unlinked_bout_still_fills_its_tbd_corner(conn):
+    ab = _seed(conn, **_pair("AB", "100", fighter_red_id=None, fighter_blue_id=None,
+                             fighter_blue_name="TBD", method="KO/TKO"))
+    _run(conn, [_incoming("AB", "100")], LETTER_NAMES)
+    assert _state(conn) == {ab: ("A", "B", None)}
+    assert _ids(conn, ab) == (LETTER_ID["A"], LETTER_ID["B"])
