@@ -157,15 +157,38 @@ def test_un_cron_tardio_sobre_una_velada_ya_congelada_sale_en_verde(correr):
     assert (b.codigo, b.escritas) == (0, [])
 
 
-def test_una_velada_perdida_deja_de_avisar_a_las_24_h(correr):
+def test_una_velada_perdida_deja_de_avisar_a_las_36_h(correr):
     assert correr([fila(10)], utc(2027, 1, 17, 21), "--aplicar").codigo == 1
     assert correr([fila(10)], utc(2027, 1, 22, 20), "--aplicar").codigo == 0
 
 
 @pytest.mark.parametrize("res", [{"winner": 3}, {"method": "Decision - Draw"}])
-def test_velada_con_un_resultado_no_se_congela(correr, res):
+def test_velada_con_un_resultado_no_se_congela_y_avisa(correr, res):
+    # The stored start time is still ahead: the result says it has begun.
     b = correr([fila(10), fila(11, 3, 4, **res)], VIERNES, "--aplicar")
-    assert (b.codigo, b.escritas) == (0, [])
+    assert (b.codigo, b.escritas) == (1, [])
+
+
+def test_el_domingo_avisa_del_combate_que_entro_el_sabado_por_la_tarde(correr):
+    existing = {(10, "model"): guardada(), (10, "casas"): guardada()}
+    domingo = utc(2027, 1, 17, 14)
+    hecha = fila(10, winner=1, method="KO/TKO")
+    assert correr([hecha], domingo, "--aplicar", existing=existing).codigo == 0
+    b = correr([hecha, fila(12, 5, 6)], domingo, "--aplicar", existing=existing)
+    assert (b.codigo, b.escritas) == (1, [])
+
+
+def test_el_veredicto_usa_la_hora_a_la_que_acaba(correr, monkeypatch):
+    # Starts at 09:59, ends at 10:02: the 10:00 pass is not left any more.
+    class Reloj(datetime):
+        horas = [utc(2027, 1, 16, 9, 59), utc(2027, 1, 16, 10, 2)]
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.horas.pop(0)
+
+    monkeypatch.setattr(cv, "datetime", Reloj)
+    assert correr([fila(10, odds=(None, None))], None, "--aplicar").codigo == 1
 
 
 def test_un_combate_cancelado_no_se_congela(correr):
@@ -334,6 +357,8 @@ def test_el_workflow_aplica_y_su_fallo_avisa():
     assert paso["run"] == "python -m scripts.congelar_velada --aplicar"
     assert set(paso["env"]) == {"DATABASE_URL", "DATABASE_URL_OWNER"}
     aviso = yaml.safe_load(NOTIFY.read_text(encoding="utf-8"))
+    crones = [c["cron"] for c in datos.get("on", datos.get(True))["schedule"]]
+    assert crones == ["15 20 * * 5", "15 10 * * 6", "15 10 * * 0"]
     vigilados = aviso.get("on", aviso.get(True))["workflow_run"]["workflows"]
     assert datos["name"] in vigilados
 

@@ -8,6 +8,7 @@ el despertador (Cloudflare):
 
   viernes 20:00Z  tras el pesaje, con las cuotas refrescadas a las 19:00Z
   sabado  10:00Z  segunda pasada, solo para lo que falte (cuotas a las 09:00Z)
+  domingo         repaso con el cron de GitHub: no congela, solo avisa de huecos
 
 Encuentra la velada por si mismo (las que empiezan en las proximas 48 h; si no
 hay, sale en verde sin hacer nada) y guarda en fight_forecasts el modelo
@@ -26,7 +27,8 @@ REGLAS
     si lo congelado es de OTRA pareja, o si falta algo y ya no queda otra pasada
     antes de que empiece. El viernes, lo que falta solo se apunta. El veredicto sale
     de releer la base DESPUES de escribir, y mira tambien las veladas empezadas en
-    las ultimas 24 h: si una se perdio, avisa (ya no se puede congelar).
+    las ultimas 36 h: si una se perdio, avisa (ya no se puede congelar). Para eso
+    esta la pasada del domingo: caza el combate que entro el sabado a ultima hora.
   * Una velada que empieza un viernes antes de las 20:00Z (una desde 2025, la Road
     to UFC del 28-ago-2026) no tiene pasada previa: da la alarma, y va a mano.
 
@@ -57,7 +59,7 @@ _local_predictor = cp._local_predictor
 
 DEFAULT_HOURS = 48
 # A card that started this recently is still checked (never written).
-STARTED_LOOKBACK = timedelta(hours=24)
+STARTED_LOOKBACK = timedelta(hours=36)
 # The despertador's slots, (weekday, hour UTC). tests/test_congelar_velada.py
 # ties them to despertador/worker.js.
 PASSES = ((4, 20), (5, 10))
@@ -156,16 +158,15 @@ def upcoming_cards(cards: list[Card], now: datetime, hours: int) -> list[Card]:
 
 
 def to_check(cards: list[Card], now: datetime, hours: int) -> list[Card]:
-    """The upcoming cards plus the ones that started in the last STARTED_LOOKBACK:
-    a pass that arrives late must not go green over a card that was lost."""
-    started = [
+    """Every card we answer for, started ones included: a pass that arrives late
+    (or a card with a result ahead of its time) must not go green over a loss."""
+    return [
         c
         for c in cards
         if c.start is not None
-        and now - STARTED_LOOKBACK < c.start <= now
+        and now - STARTED_LOOKBACK < c.start <= now + timedelta(hours=hours)
         and (c.alive or not c.fights)
     ]
-    return started + upcoming_cards(cards, now, hours)
 
 
 def next_pass(now: datetime) -> datetime:
@@ -338,6 +339,7 @@ def main(argv=None, now: datetime | None = None) -> int:
     if args.aplicar and args.horas > DEFAULT_HOURS:
         # A forecast frozen weeks ahead could never be corrected.
         raise SystemExit("Con --aplicar, --horas no puede pasar de %d." % DEFAULT_HOURS)
+    fixed_clock = now is not None
     now = cprev._aware(now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     # Both URLs are checked before any connection is opened.
     dsn = _dsn(owner=False)
@@ -404,6 +406,9 @@ def main(argv=None, now: datetime | None = None) -> int:
     # The verdict comes from the DB as it is NOW, not from what we meant to
     # write: a fight added, cancelled or frozen by hand meanwhile counts right.
     if args.aplicar and pending:
+        # Computing takes minutes: «is another pass left?» is asked with the time
+        # it is now, not the one it was when the run began.
+        now = now if fixed_clock else datetime.now(timezone.utc)
         cards, existing = read_state(dsn, now, args.horas)
     red = False
     for card in to_check(cards or [], now, args.horas):
@@ -411,7 +416,7 @@ def main(argv=None, now: datetime | None = None) -> int:
         if not found:
             print("COMPLETA: la velada %s." % card.event_id)
             continue
-        started = card.start <= now
+        started = card.start <= now or card.has_result
         last = started or is_last_chance(card, now)
         print()
         print(
