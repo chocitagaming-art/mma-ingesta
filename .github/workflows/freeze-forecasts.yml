@@ -1,0 +1,48 @@
+name: Freeze forecasts
+
+# Congela los pronosticos (modelo y casas) de la velada de esta semana en
+# fight_forecasts, sin que nadie abra una sesion (sola-7). Ver el docstring de
+# scripts/congelar_velada.py. Sin velada en las proximas 48 h, acaba en verde sin
+# hacer nada.
+#
+# Lo lanza EL DESPERTADOR (despertador/worker.js): viernes 20:00Z y sabado 10:00Z,
+# una hora despues de refrescar las cuotas. Los crones de aqui son la reserva por si
+# el despertador falla: GitHub los retrasa horas, pero repetir es inofensivo (nunca
+# sobrescribe) y una velada ya empezada no se congela.
+#
+# predict() corre AQUI con el modelo del repo: por eso requirements-service.txt.
+on:
+  schedule:
+    - cron: "15 20 * * 5"
+    - cron: "15 10 * * 6"
+    # Domingo: ya no congela nada; avisa si se quedo algun combate sin pronostico
+    # (p. ej. uno que entro en la cartelera el sabado por la tarde).
+    - cron: "15 10 * * 0"
+  workflow_dispatch: {}
+
+concurrency:
+  group: freeze-forecasts
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  freeze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-service.txt
+      - run: pip install -r requirements-service.txt
+      - name: Congelar los pronosticos de la velada
+        run: python -m scripts.congelar_velada --aplicar
+        env:
+          # Lee con DATABASE_URL y escribe con DATABASE_URL_OWNER, como
+          # refresh-previews. En CI es el mismo secreto.
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_OWNER: ${{ secrets.DATABASE_URL }}

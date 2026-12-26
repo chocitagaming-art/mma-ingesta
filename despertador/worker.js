@@ -31,6 +31,11 @@
 //                           scraper merges ufc.com's Meta and Media tabs and
 //                           keeps whichever has more rows, so every extra pass
 //                           could load the Meta ranking into `rankings`.
+//   Since 26-dic-2026 (sola-7), the frozen forecasts of the week's card:
+//   - refresh-odds.yml      Friday 19:00Z and Saturday 09:00Z, an hour ahead.
+//   - freeze-forecasts.yml  Friday 20:00Z (after the weigh-in) and Saturday
+//                           10:00Z (only what is missing). It finds the card by
+//                           itself, never overwrites, and does nothing with no card.
 //   Since 14-dic-2026 (sola-2), every hour of every day:
 //   - live-sentinel.yml     at :00. It reads the DB and decides by itself: no
 //                           card within 5 h, it ends green in seconds.
@@ -98,6 +103,7 @@ const ARBITROS = "refresh-officials.yml";
 const BONUS = "refresh-bonuses.yml";
 const CUOTAS = "refresh-odds.yml";
 const RANKINGS = "refresh-rankings.yml";
+const CONGELAR = "freeze-forecasts.yml";
 const CENTINELA = "live-sentinel.yml";
 const VIGILANTE = "live-watchdog.yml";
 
@@ -105,7 +111,7 @@ const VIGILANTE = "live-watchdog.yml";
 export const PERMITIDOS = Object.freeze([
   CENTINELA, VIGILANTE,
   CARTELERA, CAREOS, PESAJES, RESULTADOS, CONSOLIDAR, ARBITROS, BONUS, CUOTAS,
-  RANKINGS,
+  RANKINGS, CONGELAR,
 ]);
 
 const DOMINGO = 0;
@@ -128,6 +134,10 @@ const SEMANALES = [
   [ARBITROS, DOMINGO, 9],
   [BONUS, LUNES, 8],
   [RANKINGS, DOMINGO, 10], // the morning after the card
+  [CUOTAS, VIERNES, 19], // fresh odds, an hour before freezing
+  [CONGELAR, VIERNES, 20], // keep in step with PASSES in scripts/congelar_velada.py
+  [CUOTAS, SABADO, 9],
+  [CONGELAR, SABADO, 10],
   [RANKINGS, MARTES, 22], // Tuesday night; Wednesday 14:00Z is its own cron
 ];
 

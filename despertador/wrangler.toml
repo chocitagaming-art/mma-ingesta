@@ -50,6 +50,8 @@
 #   - Fin de semana: live-results.yml cada 20 min (sab 00:00Z a dom 08:40Z),
 #     consolidate-results.yml sab 08Z y dom 08/11/15Z, refresh-officials.yml dom
 #     09Z; refresh-bonuses.yml lun 08Z; refresh-odds.yml cada dia 12Z.
+#   - Pronosticos congelados (sola-7): refresh-odds.yml vie 19Z y sab 09Z, y
+#     freeze-forecasts.yml vie 20Z y sab 10Z.
 #   - refresh-rankings.yml dom 10Z y mar 22Z (D1, ademas de su cron del miercoles).
 #   - Un fallo de dispatch sale como ejecucion fallida del cron en el panel del
 #     Worker (Logs), con el workflow y el HTTP, nunca el token.
