@@ -24,7 +24,11 @@ REGLAS
     a los demas.
   * ROJO (y notify-on-failure abre su Issue) si falla el modelo en algun combate,
     si lo congelado es de OTRA pareja, o si falta algo y ya no queda otra pasada
-    antes de que empiece. El viernes, lo que falta solo se apunta.
+    antes de que empiece. El viernes, lo que falta solo se apunta. El veredicto sale
+    de releer la base DESPUES de escribir, y mira tambien las veladas empezadas en
+    las ultimas 24 h: si una se perdio, avisa (ya no se puede congelar).
+  * Una velada que empieza un viernes antes de las 20:00Z (una desde 2025, la Road
+    to UFC del 28-ago-2026) no tiene pasada previa: da la alarma, y va a mano.
 
 USO
   python -m scripts.congelar_velada              # en seco
@@ -52,6 +56,8 @@ _existing = cp._existing
 _local_predictor = cp._local_predictor
 
 DEFAULT_HOURS = 48
+# A card that started this recently is still checked (never written).
+STARTED_LOOKBACK = timedelta(hours=24)
 # The despertador's slots, (weekday, hour UTC). tests/test_congelar_velada.py
 # ties them to despertador/worker.js.
 PASSES = ((4, 20), (5, 10))
@@ -87,17 +93,6 @@ class Card:
     @property
     def has_result(self) -> bool:
         return any(f.winner_id or f.method for f in self.alive)
-
-
-@dataclass
-class Plan:
-    """What one card needs: rows to insert, what is missing (tolerated while
-    another pass is left) and what is broken (always red)."""
-
-    to_write: list[cp.Forecast] = field(default_factory=list)
-    already: int = 0
-    missing: list[str] = field(default_factory=list)
-    broken: list[str] = field(default_factory=list)
 
 
 def _start(event_date, start_time, prelims_time, early_prelims_time) -> datetime | None:
@@ -160,6 +155,19 @@ def upcoming_cards(cards: list[Card], now: datetime, hours: int) -> list[Card]:
     ]
 
 
+def to_check(cards: list[Card], now: datetime, hours: int) -> list[Card]:
+    """The upcoming cards plus the ones that started in the last STARTED_LOOKBACK:
+    a pass that arrives late must not go green over a card that was lost."""
+    started = [
+        c
+        for c in cards
+        if c.start is not None
+        and now - STARTED_LOOKBACK < c.start <= now
+        and (c.alive or not c.fights)
+    ]
+    return started + upcoming_cards(cards, now, hours)
+
+
 def next_pass(now: datetime) -> datetime:
     """The next automatic pass strictly after `now` (UTC)."""
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -186,52 +194,74 @@ def _label(f: cp.DbFight, source: str) -> str:
     )
 
 
+def _has_pair(f: cp.DbFight) -> bool:
+    return f.red_id is not None and f.blue_id is not None and f.red_id != f.blue_id
+
+
 def plan_card(
     card: Card,
     existing: dict[tuple[int, str], tuple],
     get_predictor: Callable[[], tuple[Callable[[int, int, int], dict], str | None]],
     origin: str,
-) -> Plan:
-    plan = Plan()
-    if not card.fights:
-        plan.missing.append("la cartelera esta vacia")
+) -> tuple[list[cp.Forecast], dict[tuple[int, str], str]]:
+    """(the rows to insert, why the model failed, by fight and source). What is
+    already frozen is not computed again, whatever it says."""
+    rows: list[cp.Forecast] = []
+    errors: dict[tuple[int, str], str] = {}
     for f in card.alive:
-        for source in SOURCES:
-            label = _label(f, source)
-            old = existing.get((f.id, source))
-            if old is not None:
-                if {old[0], old[1]} == {f.red_id, f.blue_id}:
-                    plan.already += 1
-                else:
-                    plan.broken.append("%s: lo congelado es de OTRA pareja" % label)
-                continue
-            if f.red_id is None or f.blue_id is None or f.red_id == f.blue_id:
-                plan.missing.append("%s: rival sin confirmar" % label)
-                continue
-            if source == "casas":
-                # freeze_casas returns nothing for a fight without usable odds.
-                rows = cp.freeze_casas({f.id: f}, origin)
-                if not rows:
-                    plan.missing.append("%s: sin cuota en la base" % label)
-                plan.to_write.extend(rows)
-                continue
+        if not _has_pair(f):
+            continue
+        if (f.id, "model") not in existing:
             try:
                 predictor, trained_at = get_predictor()
                 row = cp.freeze_model({f.id: f}, predictor, trained_at, origin)[0]
                 if cprev._valid_probability(row.p_red) is None:
                     raise ValueError("probabilidad imposible: %r" % row.p_red)
+                rows.append(row)
             except Exception as exc:  # noqa: BLE001 - one fight must not stop the rest
-                plan.broken.append("%s: %s: %s" % (label, type(exc).__name__, exc))
-                continue
-            plan.to_write.append(row)
-    return plan
+                errors[(f.id, "model")] = "%s: %s" % (type(exc).__name__, exc)
+        if (f.id, "casas") not in existing:
+            # Nothing for a fight without usable odds.
+            rows.extend(cp.freeze_casas({f.id: f}, origin))
+    return rows, errors
+
+
+def gaps(
+    card: Card,
+    existing: dict[tuple[int, str], tuple],
+    failed: dict[tuple[int, str], str],
+) -> list[tuple[str, bool]]:
+    """What the card has NOT frozen: (reason, broken). Broken is red at once;
+    the rest is tolerated while another pass is left."""
+    if not card.fights:
+        return [("la cartelera esta vacia", False)]
+    out: list[tuple[str, bool]] = []
+    for f in card.alive:
+        for source in SOURCES:
+            label = _label(f, source)
+            old = existing.get((f.id, source))
+            if old is not None:
+                if {old[0], old[1]} != {f.red_id, f.blue_id}:
+                    out.append(("%s: lo congelado es de OTRA pareja" % label, True))
+            elif not _has_pair(f):
+                out.append(("%s: rival sin confirmar" % label, False))
+            elif (f.id, source) in failed:
+                out.append(("%s: %s" % (label, failed[(f.id, source)]), True))
+            elif source == "casas" and cp.devig(f.odds_red, f.odds_blue) is None:
+                out.append(("%s: sin cuota en la base" % label, False))
+            else:
+                out.append(("%s: cambio mientras se calculaba" % label, False))
+    return out
 
 
 # --------------------------------------------------------------------------- SQL
 def build_guarded_insert(fc: cp.Forecast) -> tuple[str, tuple]:
     """INSERT only if NOW the fight still has the same pair and is alive, and
     its card has neither a result nor started. Never overwrites. RETURNING
-    tells whether it was written."""
+    tells whether it was written.
+
+    🪤 clock_timestamp(), not NOW(): NOW() is frozen at the start of the
+    transaction, so the last rows could be written after the card began."""
     plain, values = cp.build_insert(fc, replace=False)
     placeholders = plain[plain.index("VALUES (") + len("VALUES (") : plain.rindex(") ON CONFLICT")]
     sql = (
@@ -239,11 +269,11 @@ def build_guarded_insert(fc: cp.Forecast) -> tuple[str, tuple]:
         " WHERE EXISTS (SELECT 1 FROM fights f JOIN events e ON e.id = f.event_id"
         " WHERE f.id = %%s AND f.fighter_red_id = %%s AND f.fighter_blue_id = %%s"
         " AND f.status IS DISTINCT FROM 'cancelled'"
-        " AND NOT %s AND %s > NOW())"
+        " AND NOT %s AND %s > clock_timestamp())"
         " ON CONFLICT (fight_id, source) DO NOTHING RETURNING fight_id"
         % (
             ", ".join(cp.INSERT_COLUMNS),
-            placeholders,
+            placeholders.replace("NOW()", "clock_timestamp()"),
             cprev._EVENT_HAS_RESULT,
             cprev._event_start_sql(),
         )
@@ -251,21 +281,36 @@ def build_guarded_insert(fc: cp.Forecast) -> tuple[str, tuple]:
     return sql, values + (fc.fight_id, fc.red_fighter_id, fc.blue_fighter_id)
 
 
-def write(dsn: str, forecasts: list[cp.Forecast]) -> tuple[int, list[cp.Forecast]]:
-    """(rows written, the ones the guard or a conflict left out)."""
+def read_state(
+    dsn: str, now: datetime, hours: int
+) -> tuple[list[Card] | None, dict[tuple[int, str], tuple]]:
+    """(the cards around now, what they have frozen); None without the table."""
+    conn = _connect(dsn, readonly=True)
+    try:
+        cur = conn.cursor()
+        if not _table_exists(cur):
+            return None, {}
+        cur.execute(CARDS_SQL, cprev.date_range(now, hours // 24 + 1))
+        cards = cards_from_rows(cur.fetchall())
+        return cards, _existing(cur, sorted(i for c in cards for i in c.fights))
+    finally:
+        conn.close()
+
+
+def write(dsn: str, forecasts: list[cp.Forecast]) -> int:
+    """Rows written: the guard or a conflict may leave some out."""
     conn = _connect(dsn, readonly=False)
-    lost: list[cp.Forecast] = []
+    written = 0
     try:
         cur = conn.cursor()
         for fc in forecasts:
             cur.execute(*build_guarded_insert(fc))
-            if cur.fetchone() is None:
-                lost.append(fc)
+            written += cur.fetchone() is not None
         # 🪤 Explicit commit: psycopg2 does not autocommit (see fijar_videos_evento).
         conn.commit()
     finally:
         conn.close()
-    return len(forecasts) - len(lost), lost
+    return written
 
 
 # --------------------------------------------------------------------------- CLI
@@ -303,25 +348,17 @@ def main(argv=None, now: datetime | None = None) -> int:
             print("ABORTA: las dos URLs no apuntan a la misma base (%s)." % why)
             return 1
 
-    conn = _connect(dsn, readonly=True)
-    try:
-        cur = conn.cursor()
-        if not _table_exists(cur):
-            print("ABORTA: falta la tabla fight_forecasts (migracion 035).")
-            return 1
-        cur.execute(CARDS_SQL, cprev.date_range(now, args.horas // 24 + 1))
-        cards = upcoming_cards(cards_from_rows(cur.fetchall()), now, args.horas)
-        existing = _existing(cur, sorted(i for c in cards for i in c.fights))
-    finally:
-        conn.close()
-
+    cards, existing = read_state(dsn, now, args.horas)
+    if cards is None:
+        print("ABORTA: falta la tabla fight_forecasts (migracion 035).")
+        return 1
+    pending = upcoming_cards(cards, now, args.horas)
     print(
         "CONGELAR · %s · proximas %d h"
         % (now.strftime("%Y-%m-%d %H:%M UTC"), args.horas)
     )
-    if not cards:
-        print("No hay velada por empezar. Nada que hacer.")
-        return 0
+    if not pending:
+        print("No hay velada por empezar.")
 
     loaded: list[Any] = []
 
@@ -338,9 +375,10 @@ def main(argv=None, now: datetime | None = None) -> int:
         return loaded[0]
 
     origin = "sabado" if now.weekday() == 5 else "viernes"
-    red = False
-    for card in cards:
-        plan = plan_card(card, existing, get_predictor, origin)
+    failed: dict[tuple[int, str], str] = {}
+    for card in pending:
+        rows, errors = plan_card(card, existing, get_predictor, origin)
+        failed.update(errors)
         print()
         print(
             "VELADA %s · %s · empieza %s · %d combates vivos"
@@ -351,42 +389,48 @@ def main(argv=None, now: datetime | None = None) -> int:
                 len(card.alive),
             )
         )
-        cp._print_plan(plan.to_write, card.fights)
-        done = len(plan.to_write)
-        if args.aplicar and plan.to_write:
-            done, lost = write(write_dsn, plan.to_write)
-            plan.missing += [
-                "%s: cambio mientras se calculaba, no se escribe"
-                % _label(card.fights[fc.fight_id], fc.source)
-                for fc in lost
-            ]
-        for line in plan.broken:
-            print("  FALLO %s" % line)
-        for line in plan.missing:
-            print("  falta %s" % line)
-        print(
-            "RESUMEN: %d %s · %d ya estaban · %d faltan · %d fallos"
-            % (
-                done,
-                "escritos" if args.aplicar else "por escribir (SIMULACION)",
-                plan.already,
-                len(plan.missing),
-                len(plan.broken),
+        cp._print_plan(rows, card.fights)
+        if not args.aplicar:
+            print("SIMULACION. Nada escrito (se escribirian %d)." % len(rows))
+            existing.update(
+                {
+                    (r.fight_id, r.source): (r.red_fighter_id, r.blue_fighter_id)
+                    for r in rows
+                }
             )
+        elif rows:
+            print("ESCRITO: %d filas en fight_forecasts." % write(write_dsn, rows))
+
+    # The verdict comes from the DB as it is NOW, not from what we meant to
+    # write: a fight added, cancelled or frozen by hand meanwhile counts right.
+    if args.aplicar and pending:
+        cards, existing = read_state(dsn, now, args.horas)
+    red = False
+    for card in to_check(cards or [], now, args.horas):
+        found = gaps(card, existing, failed)
+        if not found:
+            print("COMPLETA: la velada %s." % card.event_id)
+            continue
+        started = card.start <= now
+        last = started or is_last_chance(card, now)
+        print()
+        print(
+            "VELADA %s: %d sin congelar%s"
+            % (card.event_id, len(found), " y YA HA EMPEZADO" if started else "")
         )
-        last = is_last_chance(card, now)
-        if plan.missing and not last:
+        for line, _broken in found:
+            print("  falta %s" % line)
+        if not last:
             print(
-                "  Lo que falta se reintenta el %s."
+                "  Se reintenta el %s."
                 % next_pass(now).strftime("%Y-%m-%d %H:%M UTC")
             )
-        if plan.broken or (plan.missing and last):
-            red = True
+        red = red or last or any(broken for _line, broken in found)
     if red:
         print()
         print(
-            "ROJO: hay pronosticos sin congelar (lo demas, guardado si iba con --aplicar). "
-            "A mano: scripts/congelar_pronosticos.py."
+            "ROJO: hay pronosticos sin congelar. Si la velada no ha empezado, a mano: "
+            "scripts/congelar_pronosticos.py."
         )
     return 1 if red else 0
 

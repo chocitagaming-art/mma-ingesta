@@ -54,6 +54,7 @@ class Base:
         self.filas, self.existing = filas, existing or {}
         self.tabla, self.rechaza = tabla, set(rechaza)
         self.escritas, self.commits, self.abiertas = [], 0, []
+        self.al_escribir = None
 
     def connect(self, dsn, readonly):
         self.abiertas.append((dsn, readonly))
@@ -84,6 +85,12 @@ class Conexion:
 
     def commit(self):
         self.base.commits += 1
+        self.base.existing = {
+            **self.base.existing,
+            **{(p[0], p[1]): (p[2], p[3]) for p in self.base.escritas},
+        }
+        if self.base.al_escribir:
+            self.base.al_escribir(self.base)
 
     def close(self):
         pass
@@ -91,8 +98,11 @@ class Conexion:
 
 @pytest.fixture
 def correr(monkeypatch):
-    def _correr(filas, now, *argv, existing=None, predictor=None, carga=None, **kw):
+    def _correr(
+        filas, now, *argv, existing=None, predictor=None, carga=None, al_escribir=None, **kw
+    ):
         base = Base(filas, existing, **kw)
+        base.al_escribir = al_escribir
         cargas = []
 
         def local():
@@ -135,9 +145,21 @@ def test_sin_velada_no_hace_nada_y_sale_en_verde(correr):
 
 
 @pytest.mark.parametrize("now", [utc(2027, 1, 16, 22), utc(2027, 1, 17, 0)])
-def test_velada_empezada_por_hora_no_se_congela_aunque_no_haya_resultados(correr, now):
+def test_velada_empezada_por_hora_no_se_congela_y_avisa_de_que_se_perdio(correr, now):
     b = correr([fila(10)], now, "--aplicar")
+    assert (b.codigo, b.escritas) == (1, [])
+
+
+def test_un_cron_tardio_sobre_una_velada_ya_congelada_sale_en_verde(correr):
+    existing = {(10, "model"): guardada(), (10, "casas"): guardada()}
+    filas = [fila(10, winner=1, method="KO/TKO")]
+    b = correr(filas, utc(2027, 1, 17, 3), "--aplicar", existing=existing)
     assert (b.codigo, b.escritas) == (0, [])
+
+
+def test_una_velada_perdida_deja_de_avisar_a_las_24_h(correr):
+    assert correr([fila(10)], utc(2027, 1, 17, 21), "--aplicar").codigo == 1
+    assert correr([fila(10)], utc(2027, 1, 22, 20), "--aplicar").codigo == 0
 
 
 @pytest.mark.parametrize("res", [{"winner": 3}, {"method": "Decision - Draw"}])
@@ -193,7 +215,7 @@ def test_repetir_la_pasada_ni_escribe_ni_carga_el_modelo(correr):
     existing = {(10, "model"): guardada(), (10, "casas"): guardada(2, 1)}
     b = correr([fila(10, odds=(3.0, 1.4))], SABADO, "--aplicar", existing=existing)
     assert (b.codigo, b.escritas, b.cargas) == (0, [], 0)
-    assert len(b.abiertas) == 1, "no abre la conexion de escritura"
+    assert all(ro for _dsn, ro in b.abiertas), "no abre la conexion de escritura"
 
 
 def test_velada_del_viernes_noche_no_espera_al_sabado(correr):
@@ -235,7 +257,33 @@ def test_lo_congelado_de_otra_pareja_no_se_toca_y_avisa(correr):
 def test_lo_que_cambia_mientras_se_calcula_cuenta_como_que_falta(correr, capsys):
     b = correr([fila(10)], SABADO, "--aplicar", rechaza=[(10, "model")])
     assert (b.codigo, b.claves) == (1, [(10, "casas")])
-    assert "1 escritos" in capsys.readouterr().out
+    assert "ESCRITO: 1 filas" in capsys.readouterr().out
+
+
+def test_si_otro_lo_congelo_mientras_tanto_no_hay_falsa_alarma(correr):
+    def a_mano(base):
+        base.existing[(10, "model")] = guardada()
+
+    b = correr([fila(10)], SABADO, "--aplicar", rechaza=[(10, "model")], al_escribir=a_mano)
+    assert b.codigo == 0
+
+
+def test_si_se_cancela_mientras_tanto_no_hay_falsa_alarma(correr):
+    def cancela(base):
+        base.filas = [fila(10), fila(11, 3, 4, status="cancelled")]
+
+    b = correr([fila(10), fila(11, 3, 4)], SABADO, "--aplicar",
+               rechaza=[(11, "model"), (11, "casas")], al_escribir=cancela)
+    assert b.codigo == 0
+
+
+def test_un_combate_anadido_mientras_se_calcula_no_se_pierde_en_silencio(correr):
+    def anade(base):
+        base.filas = [fila(10), fila(12, 5, 6)]
+
+    assert correr([fila(10)], SABADO, "--aplicar", al_escribir=anade).codigo == 1
+    # On Friday the Saturday pass will pick it up.
+    assert correr([fila(10)], VIERNES, "--aplicar", al_escribir=anade).codigo == 0
 
 
 def test_sin_la_tabla_aborta(correr):
@@ -338,6 +386,15 @@ def test_pg_escribe_una_vez_y_nunca_sobrescribe(pg):
     pg.execute("SELECT p_red, origin, detail->>'a', frozen_at IS NOT NULL FROM fight_forecasts")
     (p, origen, detalle, hora), = pg.fetchall()
     assert (float(p), origen, detalle, hora) == (0.6, "viernes", "50 %", True)
+
+
+def test_pg_la_hora_no_se_queda_parada_dentro_de_la_transaccion(pg):
+    # NOW() is the start of the transaction; the card begins 200 ms after it.
+    pg.execute(
+        "UPDATE events SET prelims_time = NULL, start_time = NOW() + INTERVAL '200 ms';"
+        " SELECT pg_sleep(0.4)"
+    )
+    assert _congela(pg) is None
 
 
 @pytest.mark.parametrize("cambio", [
